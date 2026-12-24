@@ -93,7 +93,7 @@ func TestRunPassesEverythingOn(t *testing.T) {
 		return output{Host: call.Params.Host, Text: "a<b \xff", Hidden: "x"}, nil
 	})
 	out, err := node.Run(ctx, sdk.Request{
-		Params: []byte(`{"host": "app-1", "port": 22, "tags": ["a"]}`),
+		Params: []byte(`{"host": "app-1", "HOST": "another name", "port": 22, "tags": ["a"]}`),
 		Credentials: map[string][]byte{
 			"login": []byte(`{"user": "` + user + `"}`),
 			"token": []byte(`{"value": "` + token + `"}`),
