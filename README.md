@@ -1,1 +1,40 @@
 # patchbay
+
+A self-hosted workflow engine in Go and Postgres. The plan is in [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md) and the contract is in [spec/](spec/).
+
+## Development
+
+You need Go 1.27 or newer and Docker with Compose. `go.work` pins the exact Go version, which the `go` command downloads by itself.
+
+| Command | What it does |
+| --- | --- |
+| `make db-up` | Starts Postgres 16 and waits until it is ready |
+| `make migrate` | Starts Postgres and brings the development database up to date |
+| `make test` | Starts Postgres and runs every test |
+| `make vet` | Runs `go vet` on every module |
+| `make db-down` | Stops Postgres and keeps its data |
+| `make db-reset` | Stops Postgres and deletes its data |
+
+### Settings
+
+The Makefile gives each of these a default for development. `engine migrate` itself has no defaults.
+
+| Variable | Default | What it is |
+| --- | --- | --- |
+| `PATCHBAY_DB_HOST` | `127.0.0.1` | Where Postgres is |
+| `PATCHBAY_DB_PORT` | `54316` | Its port. Each port is a separate server with its own data |
+| `PATCHBAY_DB_NAME` | `patchbay_dev` | The database that `make migrate` works on |
+| `PATCHBAY_TEST_DB_NAME` | `patchbay_test` | The start of every test database's name. It must contain `test` |
+| `PATCHBAY_DB_ADMIN_USER`, `PATCHBAY_DB_ADMIN_PASSWORD` | `postgres` | The superuser that applies `000_roles.sql`. Leave the user unset if you ran that file by hand |
+| `PATCHBAY_DB_OWNER_PASSWORD` | | The password of `wf_owner` |
+| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created |
+
+### Several sessions side by side
+
+Every test makes its own database, with a random ending on its name, and drops it afterwards, so sessions can share one server. To give a session a server of its own, pick another port:
+
+```bash
+PATCHBAY_DB_PORT=54317 PATCHBAY_TEST_DB_NAME=session2_test make test
+```
+
+A test gets a migrated database from `testdb.New(t)` in `core/testdb`.

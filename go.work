@@ -1,0 +1,13 @@
+go 1.27.0
+
+toolchain go1.27.5
+
+use (
+	./cmd/engine
+	./core
+	./nodes/discord
+	./nodes/ssh
+	./nodes/testkit
+	./sdk
+	./spec
+)
