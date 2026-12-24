@@ -24,9 +24,17 @@ go run ./cmd/engine validate spec/examples/disk-cleanup.workflow.json
 
 It prints one line for each mistake: the step, the rule it breaks, the field and what is wrong. Until M2 it knows the nodes in `spec/examples/`. To check against other manifests, put `--manifests <dir>` before the file; it reads every `*.manifest.json` there.
 
+### Saving a workflow
+
+```bash
+PATCHBAY_DB_HOST=127.0.0.1 PATCHBAY_DB_PORT=54316 PATCHBAY_DB_NAME=patchbay_dev PATCHBAY_DB_ENGINE_PASSWORD=dev-engine go run ./cmd/engine apply spec/examples/disk-cleanup.workflow.json
+```
+
+It checks the file as `validate` does, takes `--manifests` too, and then stores it. Run `make migrate` first. A definition that differs from all the saved ones makes a new version. One that was saved before makes that version current again. The `ui` blocks are stored apart and never make a version.
+
 ### Settings
 
-The Makefile gives each of these a default for development. `engine migrate` itself has no defaults.
+The Makefile gives each of these a default for development. `engine migrate` and `engine apply` themselves have no defaults. `apply` signs in as `wf_engine` and needs only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -36,7 +44,7 @@ The Makefile gives each of these a default for development. `engine migrate` its
 | `PATCHBAY_TEST_DB_NAME` | `patchbay_test` | The start of every test database's name. It must contain `test` |
 | `PATCHBAY_DB_ADMIN_USER`, `PATCHBAY_DB_ADMIN_PASSWORD` | `postgres` | The superuser that applies `000_roles.sql`. Leave the user unset if you ran that file by hand |
 | `PATCHBAY_DB_OWNER_PASSWORD` | | The password of `wf_owner` |
-| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created |
+| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created and by `engine apply` |
 
 ### Several sessions side by side
 

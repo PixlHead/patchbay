@@ -19,6 +19,7 @@ const usage = `usage: engine <command>
 commands:
   migrate                              create the roles and the database if needed, then apply the SQL files that have not run
   validate [--manifests <dir>] <file>  check a workflow definition and list everything wrong with it
+  apply [--manifests <dir>] <file>     check a workflow definition and save it
 `
 
 func main() {
@@ -39,6 +40,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, out io.
 		return runMigrate(ctx, args, getenv, out)
 	case "validate":
 		return runValidate(args, out)
+	case "apply":
+		return runApply(ctx, args, getenv, out)
 	}
 	return errors.New(usage)
 }

@@ -42,7 +42,7 @@ The check only has to know whether a line ever comes, which a short parser in `s
 The owner has accepted the choices on cron lines, text around an expression, and other drafts.
 
 - **Cron lines** are read as in crontab(5): numbers, `*`, lists, ranges, steps, and English names for months and weekdays. Both 0 and 7 are Sunday. `@daily`, `?`, `L` and `5/15` are refused.
-- **Two kinds of day.** With both a day of the month and a day of the week, either one is enough. So `0 0 30 2 mon` is accepted: it comes every Monday in February.
+- **Two kinds of day.** With both a day of the month and a day of the week, either one is enough. So `0 0 30 2 mon` is accepted: it comes every Monday in February. Since [m1-saving.md](m1-saving.md), both must match when either field starts with `*`.
 - **A trigger that is not enabled** is checked too, because its row in `trigger_state` needs a next slot.
 - **Text around an expression** in `until`, such as `${input.day}T09:00:00Z`, is refused. Write `${input.day + 'T09:00:00Z'}`.
 - **Another draft** named in `$schema` is refused, because the spec asks for draft 2020-12.

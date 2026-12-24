@@ -1,8 +1,8 @@
 # Saving a definition
 
-As of 23 December 2026. The owner has approved the design, except the SQL. Nothing here is built.
+As of 23 December 2026. The owner has approved the whole design, with the SQL, and it is built. What was built and how it was checked is in [the report](../status/m1-saving.md).
 
-This covers the saving half of M1: `engine apply <file>`, and later the API's save (M8). The SQL it needs is in [m1-saving.patch](m1-saving.patch), with a test plan for each statement.
+This covers the saving half of M1: `engine apply <file>`, and later the API's save (M8). The SQL it needed came in [m1-saving.patch](m1-saving.patch), with a test plan for each statement. It is now part of `spec/db/queries.sql`.
 
 ## In short
 
@@ -21,7 +21,9 @@ The owner decided these on 23 December 2026:
 3. **Layout saves write no event.** Layout is not engine state and never affects a run, so D10 does not cover it.
 4. **More checks in `engine validate`:** approved. `m1-checks` already refuses a cron line that never matches and the time zone `Local`, so only the other three are new; see "What must be refused first".
 
-**Not decided yet:** the eight statements in the patch. They get a review before they enter `spec/`, and `m0-typed-queries`, which changes the same SQL file and generated code, merges first.
+5. **The eight statements in the patch:** approved as written, casts included.
+6. **Two day fields in a cron line:** if either starts with `*`, both must match, also for a step such as `*/2`. See "What a cron line means".
+7. **A schedule that is off before and after,** with the same `cron` and `timezone`, keeps its row and writes no event. See "Which slot a schedule gets".
 
 ## How a save works
 
@@ -147,7 +149,8 @@ They are rebuilt only when another version becomes current. The old settings com
 | Case | Next slot |
 | --- | --- |
 | Same id, `cron` and `timezone`, enabled before and after | **Kept**, even if it is in the past |
-| Anything else: new, changed, or enabled after being disabled | The first slot after `DatabaseNow` |
+| Same id, `cron` and `timezone`, disabled before and after | **Kept**. The row does not change, so there is no event |
+| Anything else: new, changed, switched on or switched off | The first slot after `DatabaseNow` |
 
 **Why keep a slot that is past:** suppose the engine was down at 02:00 and someone saves an unrelated change at 03:00, before it is back. Computing a new slot would drop the 02:00 run, which D16 says must be caught up.
 
@@ -161,7 +164,7 @@ One function: given `cron`, `timezone` and an instant, it returns the first slot
 
 - Five fields: minute, hour, day of month, month, day of week. Each takes `*`, numbers, ranges `1-5`, lists `1,15` and steps `*/10` or `8-18/2`.
 - Months and days of the week may also be names, such as `JAN` and `MON`. Sunday is 0 or 7.
-- If both day fields are limited, either one matching is enough: `0 9 1 * 1` runs on the 1st and on every Monday. If one of them starts with `*`, both must match. This is how cron has always worked.
+- If both day fields are limited, either one matching is enough: `0 9 1 * 1` runs on the 1st and on every Monday. If one of them starts with `*`, both must match, so `0 0 30 2 */2` never comes and is refused. This is how cron has always worked.
 - Nothing else is accepted, such as `?`, `L`, `#` or a seconds field.
 
 ### How it is found
@@ -197,7 +200,7 @@ Two set times that land on the same moment give one slot, because a slot is an i
 
 ### Write it, or use a library
 
-Recommended: write it, in a small package of its own with only the standard library. The usual choice, `robfig/cron`, documents that it does not run jobs in a skipped hour, so the rule above would have to be built around it anyway.
+It is written here, in `core/internal/cron`, with only the standard library. The usual choice, `robfig/cron`, documents that it does not run jobs in a skipped hour, so the rule above would have to be built around it anyway.
 
 The binary should include Go's `time/tzdata`, so that time zones work on a machine that has no zone files.
 
@@ -213,7 +216,7 @@ I ran `engine validate` on one file with the first four of these problems, and i
 | `\u0000` in any text | Postgres does not accept it in `jsonb` |
 | A fraction or exponent too large for a 64-bit number, such as `1e400` | Go's `Canonicalize` turns it into 1.8e308 without an error |
 
-I ran it before `m1-checks`, which now refuses the first two. The last three are still to be built.
+I ran it before `m1-checks`, which refuses the first two. The build of saving added the last three. It refuses every number too large for 64 bits, also one written with all its digits, so that `1e400` gets one answer however it is written.
 
 ## Tests for the build
 

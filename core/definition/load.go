@@ -24,12 +24,16 @@ func Load(b []byte, nodes *catalog.Catalog) (*Workflow, error) {
 	if problems := checkSchema(doc); len(problems) > 0 {
 		return nil, problems
 	}
+	problems := checkStorable(doc)
 	w := new(Workflow)
 	if err := schemas.Decode(b, w); err != nil {
-		return nil, Problems{decodeProblem(b, doc, err)}
+		if len(problems) == 0 { // otherwise it may be the same number again
+			problems = Problems{decodeProblem(b, doc, err)}
+		}
+		return nil, problems
 	}
 	w.setDefaults()
-	if problems := checkRules(w, nodes); len(problems) > 0 {
+	if problems = append(problems, checkRules(w, nodes)...); len(problems) > 0 {
 		return nil, problems
 	}
 	return w, nil

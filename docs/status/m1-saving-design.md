@@ -1,11 +1,13 @@
 # M1 saving, the design
 
-As of 23 December 2026, on branch `m1-saving-design`. This is a design only. Saving is not built, so M1 is not finished.
+As of 23 December 2026, on branch `m1-saving-design`. This is a design only.
+
+**Since then:** the owner has approved the whole note and the patch, and answered questions 1 and 2 below. Saving is built; see [m1-saving.md](m1-saving.md).
 
 ## What was written
 
 - [m1-saving.md](../design/m1-saving.md): how a save works, which version becomes current, the event types, and how the next schedule slot is computed.
-- [m1-saving.patch](../design/m1-saving.patch): eight statements for `spec/db/queries.sql`, with a test plan for each. It is **not applied**.
+- [m1-saving.patch](../design/m1-saving.patch): eight statements for `spec/db/queries.sql`, with a test plan for each. It was not applied on this branch.
 
 No engine code was written, and nothing under `spec/` was changed.
 
@@ -22,7 +24,7 @@ No engine code was written, and nothing under `spec/` was changed.
 | `engine validate` on a file with four of the problems in "What must be refused first" | It called the file valid, so the gaps are real |
 | `make test`, `make vet`, `make generate-check` in this branch | Not run; no code or SQL changed |
 
-The throwaway program and the tests of the new statements are not in the repository. The tests should be written into it when the patch is approved.
+The throwaway program and the tests of the new statements are not in the repository. They were written into it with the build.
 
 ## Blocked commands
 
@@ -45,8 +47,8 @@ On 23 December 2026, and recorded in the note:
 
 ## Open questions
 
-1. The eight statements wait for a review. `m0-typed-queries` merges first. `origin/master`, as last fetched, already has it (9fd5e8b), and the patch still applies there. That work removed casts such as `$2::jsonb`, so that the Go fields get real names. The review should decide whether the casts in `SaveLayout` and `DeleteTriggers` go too. The patch was tested only on the older file.
-2. The note and `m1-checks` read one kind of cron line differently: a day of the week that starts with `*` but is not a plain `*`, together with a day of the month. For `0 0 30 2 */2`, the note says both must match, so it never comes. `checkCron` says either is enough, and accepts it. One rule is needed before the slot function is written. This is from reading the code, not from running it.
+1. **Answered: approved as written, casts included.** The eight statements wait for a review. `m0-typed-queries` merges first. `origin/master`, as last fetched, already has it (9fd5e8b), and the patch still applies there. That work removed casts such as `$2::jsonb`, so that the Go fields get real names. The review should decide whether the casts in `SaveLayout` and `DeleteTriggers` go too. The patch was tested only on the older file.
+2. **Answered: both must match, so it is refused.** The note and `m1-checks` read one kind of cron line differently: a day of the week that starts with `*` but is not a plain `*`, together with a day of the month. For `0 0 30 2 */2`, the note says both must match, so it never comes. `checkCron` says either is enough, and accepts it. One rule is needed before the slot function is written. This is from reading the code, not from running it.
 3. The four questions in [m0-scaffold.md](m0-scaffold.md) and question 2 in [m1-validation.md](m1-validation.md), on `now()` in expressions, are still open.
 
 ## Good to know

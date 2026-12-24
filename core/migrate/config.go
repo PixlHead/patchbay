@@ -8,6 +8,9 @@ import (
 	"strconv"
 )
 
+// EngineUser is the role that the running engine signs in as (D11).
+const EngineUser = "wf_engine"
+
 // Config says which database to migrate and how to sign in to it.
 type Config struct {
 	Host     string
@@ -25,9 +28,26 @@ type Config struct {
 	EnginePassword string
 }
 
-// ConfigFromEnv reads the PATCHBAY_DB_* variables listed in the README. It has
-// no default for a password, so a real deployment cannot end up with a known one.
+// ConfigFromEnv reads the PATCHBAY_DB_* variables listed in the README, for the
+// migration command. It has no default for a password, so a real deployment cannot end
+// up with a known one.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
+	required := []string{"PATCHBAY_DB_OWNER_PASSWORD"}
+	if getenv("PATCHBAY_DB_ADMIN_USER") != "" {
+		required = append(required, "PATCHBAY_DB_ENGINE_PASSWORD")
+	}
+	return fromEnv(getenv, required)
+}
+
+// EngineConfigFromEnv reads the same variables for everything that signs in as
+// EngineUser. It leaves out the passwords of the owner and the superuser.
+func EngineConfigFromEnv(getenv func(string) string) (Config, error) {
+	c, err := fromEnv(getenv, []string{"PATCHBAY_DB_ENGINE_PASSWORD"})
+	c.AdminUser, c.AdminPassword, c.OwnerPassword = "", "", ""
+	return c, err
+}
+
+func fromEnv(getenv func(string) string, required []string) (Config, error) {
 	c := Config{
 		Host:           getenv("PATCHBAY_DB_HOST"),
 		Database:       getenv("PATCHBAY_DB_NAME"),
@@ -37,16 +57,10 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		EnginePassword: getenv("PATCHBAY_DB_ENGINE_PASSWORD"),
 	}
 	var errs []error
-	required := func(name, value string) {
-		if value == "" {
+	for _, name := range append([]string{"PATCHBAY_DB_HOST", "PATCHBAY_DB_NAME"}, required...) {
+		if getenv(name) == "" {
 			errs = append(errs, fmt.Errorf("%s is not set", name))
 		}
-	}
-	required("PATCHBAY_DB_HOST", c.Host)
-	required("PATCHBAY_DB_NAME", c.Database)
-	required("PATCHBAY_DB_OWNER_PASSWORD", c.OwnerPassword)
-	if c.AdminUser != "" {
-		required("PATCHBAY_DB_ENGINE_PASSWORD", c.EnginePassword)
 	}
 	port, err := ParsePort(getenv("PATCHBAY_DB_PORT"))
 	if err != nil {

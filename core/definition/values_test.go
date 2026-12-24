@@ -39,6 +39,7 @@ func TestSchedule(t *testing.T) {
 		// The schema counts a no-break space as part of a field, other readers do not.
 		{"a space that is not one", trigger("0\u00a02 * * * *", ""), []string{cron("\"0\\u00a02 * * * *\" must have five fields, such as 0 2 * * *")}},
 		{"30 February", trigger("0 0 30 2 *", ""), []string{cron(`"0 0 30 2 *" never comes: no month it names has a day 30`)}},
+		{"30 February and a step from *", trigger("0 0 30 2 */2", ""), []string{cron(`"0 0 30 2 */2" never comes: no month it names has a day 30`)}},
 		{"the 31st of short months", trigger("0 0 31 2,4,6,9,11 *", ""), []string{cron(`"0 0 31 2,4,6,9,11 *" never comes: no month it names has a day 31`)}},
 
 		{"an unknown time zone", trigger("0 2 * * *", `, "timezone": "Europe/Berlim"`), zone("Europe/Berlim")},
@@ -62,7 +63,7 @@ func TestSchedule(t *testing.T) {
 	}
 	for _, line := range []string{
 		"* * * * *", "0 2 * * *", "59 23 31 12 7", "0 0 * * 0", "*/15 9-17 * * mon-fri", "0,30 0-23/2 1,15 JAN,jul Sun",
-		"0 0 29 2 *", "0 0 30,31 1-2 *", "0 0 31 4,5 *", "*/90 0 * * *", "0 0 30 2 mon", "05 02 * * *", `0\t2  * * *`,
+		"0 0 29 2 *", "0 0 30,31 1-2 *", "0 0 31 4,5 *", "*/90 0 * * *", "0 0 30 2 mon", "0 0 30 2 0-6/2", "0 0 */30 2 mon", "05 02 * * *", `0\t2  * * *`,
 	} {
 		cases = append(cases, wrong{"fine: " + line, trigger(line, ""), nil})
 	}
