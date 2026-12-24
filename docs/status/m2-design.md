@@ -1,12 +1,14 @@
 # M2 design note
 
-As of 23 December 2026, on branch `m2-design`. This is the design gate of M2 only. No code was written, and M2 waits for a review of the note and then the owner's approval.
+As of 23 December 2026, on branch `m2-design`. This is the design gate of M2 only. No code was written.
+
+**Since then:** the owner has approved the note and the patch, with the changes under `spec/`. The first part is built; see [m2-sdk.md](m2-sdk.md).
 
 ## What was written
 
 [docs/design/node-interface.md](../design/node-interface.md) covers the Go interface, registration, the embedded manifest, how parameters and credentials reach a node, the credentials store, the error type, and `discord.send_message` as the example. It ends with what was chosen and what was rejected, and a table that maps each constraint under M2 to its place in the note.
 
-[docs/design/m2-node-interface.patch](../design/m2-node-interface.patch) holds every change the note proposes under `spec/`. **It is not applied.**
+[docs/design/m2-node-interface.patch](../design/m2-node-interface.patch) holds every change the note proposes under `spec/`. It was not applied on this branch.
 
 - `queries.sql`: `InsertCredential`, `GetCredential`, `ListCredentials`, `UpdateCredential`, `DeleteCredential` and `InsertStepLogs`, and three lines in the header on which of them share a transaction.
 - `ssh.manifest.json`: the required credential field `known_hosts`, and the required output field `truncated`.
@@ -41,9 +43,9 @@ The throwaway code is not in the repository. The filter, the start-up checks and
 
 ## Open questions
 
-The owner has answered these provisionally, to be confirmed against the patch:
+All three are answered. The owner confirmed them with the patch:
 
-1. Six new statements in `queries.sql`: yes, in principle.
+1. Six new statements in `queries.sql`: yes.
 2. A required field `known_hosts` in the credential type `ssh.key`: yes.
 3. Cutting long output of `ssh.exec`, with a flag `truncated`: yes.
 
@@ -51,7 +53,5 @@ The owner has answered these provisionally, to be confirmed against the patch:
 
 - `TestEveryStatement` fails once the patch is applied, until it calls the six statements.
 - `db_test.py` prepares every statement it finds, so it covers the new ones without a change, but it does not run them.
-
-M2 depends on M1, and saving definitions is not merged yet, so the build of M2 has to wait for that as well as for the approval.
 
 The note also lists three gaps that M3 will meet. The questions in [m0-scaffold.md](m0-scaffold.md) and [m1-validation.md](m1-validation.md) are still open.

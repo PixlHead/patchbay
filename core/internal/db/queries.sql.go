@@ -566,6 +566,26 @@ func (q *Queries) DecideApproval(ctx context.Context, arg DecideApprovalParams) 
 	return i, err
 }
 
+const deleteCredential = `-- name: DeleteCredential :one
+DELETE FROM credentials
+WHERE name = $1
+RETURNING id, type, key_id
+`
+
+type DeleteCredentialRow struct {
+	ID    pgtype.UUID
+	Type  string
+	KeyID string
+}
+
+// $1 name
+func (q *Queries) DeleteCredential(ctx context.Context, name string) (DeleteCredentialRow, error) {
+	row := q.db.QueryRow(ctx, deleteCredential, name)
+	var i DeleteCredentialRow
+	err := row.Scan(&i.ID, &i.Type, &i.KeyID)
+	return i, err
+}
+
 const deleteTriggers = `-- name: DeleteTriggers :exec
 DELETE FROM trigger_state
 WHERE workflow_id = $1 AND trigger_id = ANY($2::text[])
@@ -991,6 +1011,35 @@ func (q *Queries) FinishWaitingStep(ctx context.Context, arg FinishWaitingStepPa
 	return i, err
 }
 
+const getCredential = `-- name: GetCredential :one
+SELECT id, name, type, ciphertext, key_id
+FROM credentials
+WHERE name = $1
+`
+
+type GetCredentialRow struct {
+	ID         pgtype.UUID
+	Name       string
+	Type       string
+	Ciphertext []byte
+	KeyID      string
+}
+
+// Read by a worker just before each attempt, and by the command that replaces a value.
+// $1 name
+func (q *Queries) GetCredential(ctx context.Context, name string) (GetCredentialRow, error) {
+	row := q.db.QueryRow(ctx, getCredential, name)
+	var i GetCredentialRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Type,
+		&i.Ciphertext,
+		&i.KeyID,
+	)
+	return i, err
+}
+
 const getWorkflow = `-- name: GetWorkflow :one
 
 
@@ -1039,6 +1088,9 @@ type GetWorkflowRow struct {
 //	                   and the same follow-up as "Report a result"
 //	Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
 //	                   and AdvanceSchedule
+//	Credentials        InsertCredential, UpdateCredential or DeleteCredential, and AppendEvent.
+//	                   To move every credential to a new key: ListCredentials, then
+//	                   UpdateCredential and AppendEvent for each, all in one transaction
 //
 // Rules for the code that calls these
 //   - A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
@@ -1151,6 +1203,41 @@ func (q *Queries) InsertApproval(ctx context.Context, arg InsertApprovalParams) 
 	return err
 }
 
+const insertCredential = `-- name: InsertCredential :one
+
+INSERT INTO credentials (name, type, ciphertext, key_id, created_by)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (name) DO NOTHING
+RETURNING id
+`
+
+type InsertCredentialParams struct {
+	Name       string
+	Type       string
+	Ciphertext []byte
+	KeyID      string
+	CreatedBy  pgtype.UUID
+}
+
+// =====================================================================
+// Credentials
+// The engine encrypts and decrypts. The database only ever sees ciphertext.
+// =====================================================================
+// Returns no row when the name is taken.
+// $1 name, $2 type, $3 ciphertext, $4 key id, $5 user id
+func (q *Queries) InsertCredential(ctx context.Context, arg InsertCredentialParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, insertCredential,
+		arg.Name,
+		arg.Type,
+		arg.Ciphertext,
+		arg.KeyID,
+		arg.CreatedBy,
+	)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const insertNotification = `-- name: InsertNotification :exec
 
 INSERT INTO notifications (kind, payload, approval_id, run_id)
@@ -1238,6 +1325,32 @@ func (q *Queries) InsertStep(ctx context.Context, arg InsertStepParams) error {
 	return err
 }
 
+const insertStepLogs = `-- name: InsertStepLogs :exec
+INSERT INTO step_logs (step_id, attempt, stream, line)
+SELECT $1::uuid, $2::integer, unnest($3::text[]), unnest($4::text[])
+`
+
+type InsertStepLogsParams struct {
+	Column1 pgtype.UUID
+	Column2 int32
+	Column3 []string
+	Column4 []string
+}
+
+// Stores a batch of lines in the order given. The two arrays have the same length: the
+// first line belongs to the first stream, and so on. In a transaction of its own, since
+// step logs are not part of the audit log.
+// $1 step id, $2 attempt, $3 streams (stdout | stderr | engine), $4 lines
+func (q *Queries) InsertStepLogs(ctx context.Context, arg InsertStepLogsParams) error {
+	_, err := q.db.Exec(ctx, insertStepLogs,
+		arg.Column1,
+		arg.Column2,
+		arg.Column3,
+		arg.Column4,
+	)
+	return err
+}
+
 const insertWebhook = `-- name: InsertWebhook :one
 INSERT INTO trigger_state (workflow_id, trigger_id, type, enabled, webhook_method, webhook_path)
 VALUES ($1, $2, 'webhook', $3, $4, $5)
@@ -1315,6 +1428,49 @@ func (q *Queries) IsCancelRequested(ctx context.Context, id pgtype.UUID) (bool, 
 	var cancel_requested bool
 	err := row.Scan(&cancel_requested)
 	return cancel_requested, err
+}
+
+const listCredentials = `-- name: ListCredentials :many
+SELECT id, name, type, ciphertext, key_id
+FROM credentials
+ORDER BY name
+FOR UPDATE
+`
+
+type ListCredentialsRow struct {
+	ID         pgtype.UUID
+	Name       string
+	Type       string
+	Ciphertext []byte
+	KeyID      string
+}
+
+// Every credential, locked, for encrypting them again with another key. Without the
+// lock, a value replaced at the same moment could be overwritten with the old one.
+func (q *Queries) ListCredentials(ctx context.Context) ([]ListCredentialsRow, error) {
+	rows, err := q.db.Query(ctx, listCredentials)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCredentialsRow
+	for rows.Next() {
+		var i ListCredentialsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Type,
+			&i.Ciphertext,
+			&i.KeyID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listStepsInScope = `-- name: ListStepsInScope :many
@@ -1946,6 +2102,42 @@ func (q *Queries) TryClockLock(ctx context.Context) (bool, error) {
 	var locked bool
 	err := row.Scan(&locked)
 	return locked, err
+}
+
+const updateCredential = `-- name: UpdateCredential :one
+UPDATE credentials
+SET ciphertext = $2,
+    key_id     = $3,
+    rotated_at = CASE WHEN $4::boolean THEN now() ELSE rotated_at END
+WHERE id = $1
+RETURNING name, type
+`
+
+type UpdateCredentialParams struct {
+	ID         pgtype.UUID
+	Ciphertext []byte
+	KeyID      string
+	Column4    bool
+}
+
+type UpdateCredentialRow struct {
+	Name string
+	Type string
+}
+
+// By id, so that a credential deleted and added again under the same name is left
+// alone. No row means it is gone.
+// $1 id, $2 ciphertext, $3 key id, $4 whether the value changed, not only the key
+func (q *Queries) UpdateCredential(ctx context.Context, arg UpdateCredentialParams) (UpdateCredentialRow, error) {
+	row := q.db.QueryRow(ctx, updateCredential,
+		arg.ID,
+		arg.Ciphertext,
+		arg.KeyID,
+		arg.Column4,
+	)
+	var i UpdateCredentialRow
+	err := row.Scan(&i.Name, &i.Type)
+	return i, err
 }
 
 const upsertSchedule = `-- name: UpsertSchedule :exec
