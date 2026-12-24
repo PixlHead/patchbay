@@ -73,7 +73,10 @@ Not tested: the one-second limit on sending `TERM` over a connection that is stu
 - `docs/STATUS.md` is unchanged, as asked.
 - The rest of M2: `nodes/discord`, the credentials store and the filter.
 
+## Decided by the owner
+
+**A root command may run on after a time limit.** The node cannot change it without a terminal, which would mix stdout and stderr. The install guide (M10) should say to log in as an ordinary user.
+
 ## Open questions
 
-1. **Is it acceptable that a root command runs on after a time limit?** The node cannot change it without a terminal, which would mix stdout and stderr. Proposed: accept it, and say in the install guide to log in as an ordinary user.
-2. **Should `cmd/engine/go.mod` and `core/go.mod` name `x/text` v0.45.0 too?** Proposed: yes, in the session that registers the module.
+1. **Should `cmd/engine/go.mod` and `core/go.mod` name `x/text` v0.45.0 too?** Proposed: yes, in the session that registers the module.
