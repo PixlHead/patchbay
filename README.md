@@ -16,6 +16,14 @@ You need Go 1.27 or newer and Docker with Compose. `go.work` pins the exact Go v
 | `make db-down` | Stops Postgres and keeps its data |
 | `make db-reset` | Stops Postgres and deletes its data |
 
+### Checking a workflow
+
+```bash
+go run ./cmd/engine validate spec/examples/disk-cleanup.workflow.json
+```
+
+It prints one line for each mistake: the step, the rule it breaks, the field and what is wrong. Until M2 it knows the nodes in `spec/examples/`. To check against other manifests, put `--manifests <dir>` before the file; it reads every `*.manifest.json` there.
+
 ### Settings
 
 The Makefile gives each of these a default for development. `engine migrate` itself has no defaults.

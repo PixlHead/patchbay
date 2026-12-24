@@ -1,0 +1,76 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/PixlHead/patchbay/spec"
+)
+
+// save writes a file for one test and returns its path.
+func save(t *testing.T, dir, name string, b []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func validate(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var out strings.Builder
+	err := run(t.Context(), append([]string{"validate"}, args...), func(string) string { return "" }, &out)
+	return out.String(), err
+}
+
+func specFile(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := spec.FS.ReadFile("examples/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestValidateCommand(t *testing.T) {
+	dir := t.TempDir()
+	good := save(t, dir, "good.json", specFile(t, "disk-cleanup.workflow.json"))
+	out, err := validate(t, good)
+	if want := "good.json is valid: workflow disk_cleanup, checked against discord 0.1.0, ssh 0.1.0\n"; err != nil || out != want {
+		t.Errorf("printed %q, error %v", out, err)
+	}
+
+	bad := save(t, dir, "bad.json", []byte(strings.Replace(string(specFile(t, "disk-cleanup.workflow.json")), `"needs": ["triage"]`, `"needs": ["tirage"]`, 1)))
+	out, err = validate(t, bad)
+	if err == nil || err.Error() != "bad.json is not valid: 1 found" ||
+		out != "settle: needs: needs: there is no step \"tirage\" in the same list\n" {
+		t.Errorf("printed %q, error %v", out, err)
+	}
+}
+
+func TestValidateWithOtherManifests(t *testing.T) {
+	dir := t.TempDir()
+	flow := save(t, dir, "flow.json", specFile(t, "minimal.workflow.json"))
+	save(t, dir, "ssh.manifest.json", specFile(t, "ssh.manifest.json"))
+	out, err := validate(t, "--manifests", dir, flow)
+	if err == nil || out != "greet: node: node: there is no node \"discord.send_message\"\n" {
+		t.Errorf("printed %q, error %v", out, err)
+	}
+	if _, err := validate(t, "--manifests", t.TempDir(), flow); err == nil || !strings.Contains(err.Error(), "no *.manifest.json files") {
+		t.Errorf("an empty directory: %v", err)
+	}
+}
+
+func TestValidateUsage(t *testing.T) {
+	for _, args := range [][]string{nil, {"a.json", "b.json"}, {"--nope", "a.json"}} {
+		if _, err := validate(t, args...); err == nil || !strings.Contains(err.Error(), "usage: engine") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	if _, err := validate(t, filepath.Join(t.TempDir(), "missing.json")); !os.IsNotExist(err) {
+		t.Errorf("a missing file: %v", err)
+	}
+}
