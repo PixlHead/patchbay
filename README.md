@@ -11,6 +11,7 @@ You need Go 1.27 or newer and Docker with Compose. `go.work` pins the exact Go v
 | `make db-up` | Starts Postgres 16 and waits until it is ready |
 | `make migrate` | Starts Postgres and brings the development database up to date |
 | `make test` | Starts Postgres and runs every test |
+| `make generate` | Writes the Go code in `core/internal/db` from `spec/db/queries.sql` |
 | `make vet` | Runs `go vet` on every module |
 | `make db-down` | Stops Postgres and keeps its data |
 | `make db-reset` | Stops Postgres and deletes its data |

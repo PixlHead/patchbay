@@ -1,0 +1,10 @@
+version: "2"
+sql:
+  - engine: postgresql
+    schema: ../spec/db/001_init.sql
+    queries: ../spec/db/queries.sql
+    gen:
+      go:
+        package: db
+        out: internal/db
+        sql_package: pgx/v5

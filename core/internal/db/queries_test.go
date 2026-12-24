@@ -1,0 +1,381 @@
+package db_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"reflect"
+	"regexp"
+	"testing"
+	"time"
+
+	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/PixlHead/patchbay/core/testdb"
+	"github.com/PixlHead/patchbay/spec"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// These tests need the development Postgres: make db-up.
+//
+// They show that each generated function sends and reads its values correctly.
+// What the statements guarantee is tested by the port of spec/checks/db_test.py.
+
+var statementName = regexp.MustCompile(`-- name: (\w+) :`)
+
+// recorder notes the name of every statement that goes through it.
+type recorder struct {
+	*pgx.Conn
+	ran map[string]bool
+}
+
+func (r recorder) note(sql string) {
+	if m := statementName.FindStringSubmatch(sql); m != nil {
+		r.ran[m[1]] = true
+	}
+}
+
+func (r recorder) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	r.note(sql)
+	return r.Conn.Exec(ctx, sql, args...)
+}
+
+func (r recorder) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	r.note(sql)
+	return r.Conn.Query(ctx, sql, args...)
+}
+
+func (r recorder) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	r.note(sql)
+	return r.Conn.QueryRow(ctx, sql, args...)
+}
+
+func text(s string) pgtype.Text { return pgtype.Text{String: s, Valid: true} }
+
+func at(t time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: t, Valid: true} }
+
+func span(d time.Duration) pgtype.Interval {
+	return pgtype.Interval{Microseconds: d.Microseconds(), Valid: true}
+}
+
+func int8(n int64) pgtype.Int8 { return pgtype.Int8{Int64: n, Valid: true} }
+
+func TestEveryStatement(t *testing.T) {
+	ctx := t.Context()
+	conn := testdb.Engine(t, testdb.New(t))
+	rec := recorder{conn, map[string]bool{}}
+	q := db.New(rec)
+
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	equal := func(what string, got, want any) {
+		t.Helper()
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %v, want %v", what, got, want)
+		}
+	}
+	sameJSON := func(what string, got []byte, want string) {
+		t.Helper()
+		var g, w any
+		if err := errors.Join(json.Unmarshal(got, &g), json.Unmarshal([]byte(want), &w)); err != nil || !reflect.DeepEqual(g, w) {
+			t.Errorf("%s: got %s, want %s (%v)", what, got, want, err)
+		}
+	}
+	raw := func(sql string, args ...any) {
+		t.Helper()
+		_, err := conn.Exec(ctx, sql, args...)
+		ok(err)
+	}
+	newID := func() (id pgtype.UUID) {
+		t.Helper()
+		ok(conn.QueryRow(ctx, `SELECT gen_random_uuid()`).Scan(&id))
+		return id
+	}
+
+	// Definitions
+	const wf = "disk_cleanup"
+	var user pgtype.UUID
+	var policy int64
+	ok(conn.QueryRow(ctx, `INSERT INTO users (username) VALUES ('admin') RETURNING id`).Scan(&user))
+	ok(conn.QueryRow(ctx, `INSERT INTO policy_versions (version, document) VALUES (1, '{}') RETURNING id`).Scan(&policy))
+	ok(q.UpsertWorkflow(ctx, wf))
+	ok(q.LockWorkflow(ctx, wf))
+	version, err := q.InsertWorkflowVersion(ctx, db.InsertWorkflowVersionParams{
+		WorkflowID: wf, Column2: []byte(`{"id": "disk_cleanup"}`), Sha256: "sha-1", Column4: []byte(`{"ssh": "0.1.0"}`), Column5: user,
+	})
+	ok(err)
+	equal("version", version.Version, int32(1))
+	var definition, nodeVersions []byte
+	ok(conn.QueryRow(ctx, `SELECT definition, node_versions FROM workflow_versions WHERE id = $1`, version.ID).Scan(&definition, &nodeVersions))
+	sameJSON("definition", definition, `{"id": "disk_cleanup"}`)
+	sameJSON("node versions", nodeVersions, `{"ssh": "0.1.0"}`)
+	ok(q.SetCurrentVersion(ctx, db.SetCurrentVersionParams{ID: wf, CurrentVersionID: int8(version.ID)}))
+
+	// Starting a run
+	slot := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	newRun := func(status, dedupe string) (pgtype.UUID, error) {
+		return q.CreateRun(ctx, db.CreateRunParams{
+			ID: newID(), WorkflowID: wf, VersionID: version.ID, PolicyVersionID: policy, Status: status, Lane: "default",
+			Priority: 50, TriggerID: text("nightly"), DedupeKey: text(dedupe), ScheduledFor: at(slot), Column11: []byte(`{"n": 1}`), CreatedBy: user,
+		})
+	}
+	run, err := newRun("running", "slot-1")
+	ok(err)
+	_, err = newRun("running", "slot-1")
+	equal("the same dedupe key again", err, pgx.ErrNoRows)
+	running, err := q.CountRunningRuns(ctx, wf)
+	ok(err)
+	equal("running runs", running, int64(1))
+	newScope := func(run, parent pgtype.UUID, path string, vars []byte) pgtype.UUID {
+		t.Helper()
+		id := newID()
+		ok(q.CreateScope(ctx, db.CreateScopeParams{ID: id, RunID: run, ParentStepID: parent, Path: path, Column5: vars}))
+		return id
+	}
+	top := newScope(run, pgtype.UUID{}, "", nil)
+	locked, err := q.LockScope(ctx, top)
+	ok(err)
+	if locked.RunID != run || locked.ParentStepID.Valid || locked.Vars != nil || locked.Status != "running" {
+		t.Errorf("top scope: %+v", locked)
+	}
+	newStep := func(run, scope pgtype.UUID, key, kind, status string, change func(*db.InsertStepParams)) pgtype.UUID {
+		t.Helper()
+		p := db.InsertStepParams{
+			ID: newID(), ScopeID: scope, RunID: run, StepKey: key, Path: key, Kind: kind, Status: status,
+			MaxAttempts: 1, Lane: "default", Priority: 50,
+		}
+		if kind == "node" {
+			p.Node, p.NodeVersion = text("ssh.exec"), text("0.1.0")
+		}
+		if change != nil {
+			change(&p)
+		}
+		ok(q.InsertStep(ctx, p))
+		return p.ID
+	}
+	claim := func(want pgtype.UUID) db.ClaimStepRow {
+		t.Helper()
+		c, err := q.ClaimStep(ctx, db.ClaimStepParams{WorkerID: text("w1"), Column2: []string{"default", "timed"}})
+		ok(err)
+		equal("claimed step", c.ID, want)
+		return c
+	}
+
+	// One step from queue to result
+	df := newStep(run, top, "df", "node", "pending", func(p *db.InsertStepParams) { p.Column13 = span(30 * time.Second) })
+	_, err = q.QueueStep(ctx, db.QueueStepParams{ID: df, Column2: []byte(`{"command": "df -P /"}`)})
+	ok(err)
+	c := claim(df)
+	sameJSON("claimed input", c.Input, `{"command": "df -P /"}`)
+	equal("node, attempt and deadline", []any{c.Node, c.Attempt, c.TimeoutAt.Valid}, []any{text("ssh.exec"), int32(1), true})
+	beat, err := q.Heartbeat(ctx, db.HeartbeatParams{ID: df, WorkerID: text("w1"), Attempt: 1})
+	ok(err)
+	equal("cancel requested", beat, any(false))
+	done, err := q.CompleteStep(ctx, db.CompleteStepParams{ID: df, WorkerID: text("w1"), Attempt: 1, Column4: []byte(`{"exit_code": 0}`)})
+	ok(err)
+	equal("completed step", done, db.CompleteStepRow{ScopeID: top, RunID: run, Path: "df"})
+	_, err = q.CompleteStep(ctx, db.CompleteStepParams{ID: df, WorkerID: text("w1"), Attempt: 1})
+	equal("a fenced statement on a finished step", err, pgx.ErrNoRows)
+	steps, err := q.ListStepsInScope(ctx, top)
+	ok(err)
+	if len(steps) != 1 || steps[0].Status != "success" || steps[0].Error != nil {
+		t.Errorf("steps in scope: %+v", steps)
+	}
+	sameJSON("output", steps[0].Output, `{"exit_code": 0}`)
+
+	// Failing, losing a worker, running out of time
+	flaky := newStep(run, top, "flaky", "node", "queued", func(p *db.InsertStepParams) { p.RerunSafe, p.MaxAttempts = true, 3 })
+	claim(flaky)
+	failed, err := q.FailStep(ctx, db.FailStepParams{ID: flaky, WorkerID: text("w1"), Attempt: 1, Column4: []byte(`{"code": "busy"}`), Column5: true, Column6: span(0)})
+	ok(err)
+	equal("after a retryable error", failed.Status, "queued")
+	claim(flaky)
+	raw(`UPDATE steps SET last_ping = now() - interval '5 minutes' WHERE id = $1`, flaky)
+	lost, err := q.ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: span(30 * time.Second), Column2: 3})
+	ok(err)
+	if len(lost) != 1 || lost[0].LostWorker != text("w1") || lost[0].Restarts != 1 || lost[0].Status != "queued" {
+		t.Errorf("lost steps: %+v", lost)
+	}
+	claim(flaky)
+	raw(`UPDATE steps SET timeout_at = now() - interval '1 minute' WHERE id = $1`, flaky)
+	overdue, err := q.ExpireOverdueSteps(ctx, span(10*time.Second))
+	ok(err)
+	equal("overdue steps", overdue, []db.ExpireOverdueStepsRow{{ID: flaky, ScopeID: top, RunID: run, Path: "flaky", Kind: "node"}})
+	_, err = q.SkipStep(ctx, newStep(run, top, "optional", "node", "pending", nil))
+	ok(err)
+
+	// Containers and timers
+	each := newStep(run, top, "each", "foreach", "pending", nil)
+	_, err = q.StartContainer(ctx, db.StartContainerParams{ID: each, ExpectedChildren: pgtype.Int4{Int32: 1, Valid: true}, Column3: []byte(`{"items": 1}`)})
+	ok(err)
+	item := newScope(run, each, "each[0]", []byte(`{"index": 0}`))
+	opened, err := q.CountScopesOpened(ctx, each)
+	ok(err)
+	equal("scopes opened", opened, int64(1))
+	finished, err := q.FinishScope(ctx, db.FinishScopeParams{ID: item, Status: "failed", Column3: []byte(`"out"`), Column4: []byte(`"err"`)})
+	ok(err)
+	equal("finished scope", finished, db.FinishScopeRow{ParentStepID: each, RunID: run, Path: "each[0]"})
+	children, err := q.ChildFinished(ctx, db.ChildFinishedParams{ID: each, Column2: true})
+	ok(err)
+	equal("children", children, db.ChildFinishedRow{DoneChildren: 1, FailedChildren: 1, ExpectedChildren: pgtype.Int4{Int32: 1, Valid: true}, ScopeID: top})
+	_, err = q.FinishWaitingStep(ctx, db.FinishWaitingStepParams{ID: each, WaitingFor: text("children"), Status: "failed", Column4: []byte(`"out"`), Column5: []byte(`"err"`)})
+	ok(err)
+	for table, id := range map[string]pgtype.UUID{"scopes": item, "steps": each} {
+		var output, failure []byte
+		ok(conn.QueryRow(ctx, `SELECT output, error FROM `+table+` WHERE id = $1`, id).Scan(&output, &failure))
+		sameJSON(table+" output", output, `"out"`)
+		sameJSON(table+" error", failure, `"err"`)
+	}
+	settle := newStep(run, top, "settle", "wait", "pending", nil)
+	_, err = q.StartTimer(ctx, db.StartTimerParams{ID: settle, Column2: at(slot)})
+	ok(err)
+	timers, err := q.DueTimers(ctx, 10)
+	ok(err)
+	equal("due timers", timers, []db.DueTimersRow{{ID: settle, ScopeID: top, RunID: run, Kind: "wait"}})
+
+	// Approvals and pings
+	hold := func(run, scope pgtype.UUID, key string) (step, approval pgtype.UUID) {
+		t.Helper()
+		step, approval = newStep(run, scope, key, "node", "pending", nil), newID()
+		_, err := q.HoldStepForApproval(ctx, db.HoldStepForApprovalParams{ID: step, Column2: []byte(`{}`)})
+		ok(err)
+		ok(q.InsertApproval(ctx, db.InsertApprovalParams{
+			ID: approval, StepID: step, RunID: run, ByPolicy: true, Column6: []string{"remote.exec"}, Column7: []string{"admin"},
+			Message: "Run it?", Column9: []byte(`{"node": "ssh.exec"}`), Column10: span(time.Hour),
+		}))
+		return step, approval
+	}
+	gated, yes := hold(run, top, "gated")
+	decided, err := q.DecideApproval(ctx, db.DecideApprovalParams{ID: yes, Status: "approved", DecidedBy: user, Comment: text("fine")})
+	ok(err)
+	equal("decided", decided, db.DecideApprovalRow{StepID: gated, RunID: run})
+	released, err := q.ReleaseApprovedStep(ctx, gated)
+	ok(err)
+	equal("released step", released.Status, "queued")
+	claim(gated)
+	slow, late := hold(run, top, "slow")
+	raw(`UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = $1`, late)
+	expired, err := q.ExpireApprovals(ctx)
+	ok(err)
+	equal("expired approvals", expired, []db.ExpireApprovalsRow{{ID: late, StepID: slow, RunID: run}})
+	_, err = q.RejectStep(ctx, db.RejectStepParams{ID: slow, Column2: "timed_out"})
+	ok(err)
+	for _, approval := range []pgtype.UUID{yes, {}} {
+		ok(q.InsertNotification(ctx, db.InsertNotificationParams{Kind: "worker_lost", Column2: []byte(`{"n": 1}`), ApprovalID: approval, RunID: run}))
+	}
+	pings, err := q.ClaimNotifications(ctx, db.ClaimNotificationsParams{Limit: 10, Column2: span(time.Minute)})
+	ok(err)
+	if len(pings) != 2 || pings[0].Channel != "discord" || pings[0].Attempts != 1 {
+		t.Fatalf("pings: %+v", pings)
+	}
+	sameJSON("ping", pings[0].Payload, `{"n": 1}`)
+	ok(q.MarkNotificationSent(ctx, pings[0].ID))
+	ok(q.MarkNotificationFailed(ctx, db.MarkNotificationFailedParams{ID: pings[1].ID, LastError: text("503"), Column3: span(0), Column4: 1}))
+
+	// Schedules
+	next := slot.AddDate(1, 0, 0)
+	ok(q.UpsertSchedule(ctx, db.UpsertScheduleParams{WorkflowID: wf, TriggerID: "nightly", Enabled: true, NextFireAt: at(slot)}))
+	clock, err := q.TryClockLock(ctx)
+	ok(err)
+	equal("clock lock", clock, true)
+	due, err := q.DueSchedules(ctx, 10)
+	ok(err)
+	if len(due) != 1 || !due[0].NextFireAt.Time.Equal(slot) || !due[0].DbNow.Valid {
+		t.Errorf("due schedules: %+v", due)
+	}
+	ok(q.AdvanceSchedule(ctx, db.AdvanceScheduleParams{WorkflowID: wf, TriggerID: "nightly", NextFireAt: at(next), LastFireAt: at(slot)}))
+
+	// Cancelling, on a run that waited for its turn
+	second, err := newRun("queued", "slot-2")
+	ok(err)
+	nextRun, err := q.NextQueuedRun(ctx, wf)
+	ok(err)
+	equal("next queued run", nextRun, second)
+	_, err = q.StartQueuedRun(ctx, second)
+	ok(err)
+	secondTop := newScope(second, pgtype.UUID{}, "", nil)
+	busy := newStep(second, secondTop, "busy", "node", "queued", nil)
+	claim(busy)
+	open, _ := hold(second, secondTop, "open")
+	_, err = q.RequestCancel(ctx, second)
+	ok(err)
+	canceled, err := q.CancelOpenSteps(ctx, second)
+	ok(err)
+	equal("canceled steps", canceled, []db.CancelOpenStepsRow{{ID: open, ScopeID: secondTop, Path: "open", Kind: "node"}})
+	ok(q.CancelPendingApprovals(ctx, second))
+	ok(q.CancelOpenScopes(ctx, second))
+	requested, err := q.IsCancelRequested(ctx, second)
+	ok(err)
+	equal("IsCancelRequested", requested, any(true))
+	beat, err = q.Heartbeat(ctx, db.HeartbeatParams{ID: busy, WorkerID: text("w1"), Attempt: 1})
+	ok(err)
+	equal("cancel requested", beat, any(true))
+	left, err := q.CountRunningSteps(ctx, second)
+	ok(err)
+	equal("running steps", left, int64(1))
+	_, err = q.CancelStep(ctx, db.CancelStepParams{ID: busy, WorkerID: text("w1"), Attempt: 1})
+	ok(err)
+	owner, err := q.FinishRun(ctx, db.FinishRunParams{ID: second, Status: "canceled", Column3: []byte(`"out"`), Column4: []byte(`"err"`)})
+	ok(err)
+	equal("workflow of the finished run", owner, wf)
+	var output, failure []byte
+	ok(conn.QueryRow(ctx, `SELECT output, error FROM runs WHERE id = $1`, second).Scan(&output, &failure))
+	sameJSON("run output", output, `"out"`)
+	sameJSON("run error", failure, `"err"`)
+
+	// Events, workers, retention
+	ok(q.AppendEvent(ctx, db.AppendEventParams{Type: "run.created", RunID: second, ActorType: "user", ActorID: text("admin"), Column7: []byte(`{"n": 1}`)}))
+	made, err := q.EnsureEventPartitions(ctx, 4)
+	ok(err)
+	equal("partitions made", made, int32(1))
+	ok(q.RegisterWorker(ctx, db.RegisterWorkerParams{ID: "w1", Hostname: "box", EngineVersion: "0.1.0", Column5: []string{"default"}}))
+	ok(q.WorkerSeen(ctx, "w1"))
+	ok(q.WorkerStopped(ctx, "w1"))
+	raw(`UPDATE runs SET finished_at = now() - interval '90 days' WHERE id = $1`, second)
+	pruned, err := q.PruneRuns(ctx, db.PruneRunsParams{Column1: span(30 * 24 * time.Hour), Limit: 10})
+	ok(err)
+	equal("pruned runs", pruned, []pgtype.UUID{second})
+	history, err := q.RunHistory(ctx, second)
+	ok(err)
+	if len(history) != 1 || history[0].Type != "run.created" || history[0].StepID.Valid {
+		t.Fatalf("history: %+v", history)
+	}
+	sameJSON("event data", history[0].Data, `{"n": 1}`)
+
+	// Agent budgets
+	agent := newStep(run, top, "triage", "agent", "pending", nil)
+	_, err = q.StartContainer(ctx, db.StartContainerParams{ID: agent})
+	ok(err)
+	talk := newScope(run, agent, "triage", nil)
+	turn := newStep(run, talk, "turn_1", "model_turn", "queued", nil)
+	claim(turn)
+	var cost pgtype.Numeric
+	ok(cost.Scan("0.004500"))
+	_, err = q.CompleteStep(ctx, db.CompleteStepParams{ID: turn, WorkerID: text("w1"), Attempt: 1, TokensIn: int8(1200), TokensOut: int8(300), CostUsd: cost})
+	ok(err)
+	usage, err := q.AgentUsage(ctx, talk)
+	ok(err)
+	equal("agent usage", usage, db.AgentUsageRow{Turns: 1, Tokens: 1500, CostUsd: cost})
+	raw(`UPDATE steps SET tokens_in = 3000000000 WHERE id = $1`, turn)
+	usage, err = q.AgentUsage(ctx, talk)
+	if err != nil {
+		t.Errorf("a token total above 2,147,483,647: %v", err)
+	}
+	equal("large token total", usage.Tokens, int64(3000000300))
+
+	b, err := fs.ReadFile(spec.FS, "db/queries.sql")
+	ok(err)
+	names := regexp.MustCompile(`(?m)^-- name: (\w+) :`).FindAllStringSubmatch(string(b), -1)
+	for _, m := range names {
+		if !rec.ran[m[1]] {
+			t.Errorf("%s was not run", m[1])
+		}
+	}
+	equal("statements run", len(rec.ran), len(names))
+}
