@@ -1,12 +1,12 @@
 package definition
 
 import (
+	_ "embed"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
-	_ "time/tzdata" // so that a machine without zone files does not refuse every zone
+	_ "time/tzdata" // so that every zone in zones.txt loads on a machine without zone files
 )
 
 // cronField is what one of the five fields of a cron line may hold.
@@ -27,13 +27,20 @@ var cronFields = [5]cronField{
 // longest is the most days each month can have.
 var longest = [12]int{31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 
+// zoneList holds the name of every zone in Go's own copy of the IANA database, sorted.
+// time.LoadLocation alone will not do as the check: it asks the machine's files
+// first, so its answer differs between machines, and macOS ignores case.
+//
+//go:embed zones.txt
+var zoneList string
+var zones = strings.Fields(zoneList)
+
 func (c *checker) checkSchedule(path string, t Trigger) {
 	for _, err := range checkCron(t.Cron) {
 		c.add(path, "cron", RuleSchedule, "%v", err)
 	}
-	// "Local" is whatever zone the engine's machine is in, not the name of one.
-	if _, err := time.LoadLocation(t.Timezone); err != nil || t.Timezone == "Local" {
-		c.add(path, "timezone", RuleSchedule, "%q is not a time zone: write an IANA name, such as Europe/Berlin", t.Timezone)
+	if _, found := slices.BinarySearch(zones, t.Timezone); !found {
+		c.add(path, "timezone", RuleSchedule, "%q is not a time zone: write an IANA name with its exact spelling, such as Europe/Berlin", t.Timezone)
 	}
 }
 

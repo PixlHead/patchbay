@@ -1,6 +1,14 @@
 package definition
 
-import "testing"
+import (
+	"archive/zip"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
 
 // A schedule must have a next slot.
 func TestSchedule(t *testing.T) {
@@ -9,7 +17,7 @@ func TestSchedule(t *testing.T) {
 	}
 	cron := func(message string) string { return "trigger t: schedule: cron: " + message }
 	zone := func(name string) []string {
-		return []string{`trigger t: schedule: timezone: "` + name + `" is not a time zone: write an IANA name, such as Europe/Berlin`}
+		return []string{`trigger t: schedule: timezone: "` + name + `" is not a time zone: write an IANA name with its exact spelling, such as Europe/Berlin`}
 	}
 	cases := []wrong{
 		{"values out of range", trigger("99 99 * * *", ""), []string{
@@ -37,6 +45,13 @@ func TestSchedule(t *testing.T) {
 		{"an offset", trigger("0 2 * * *", `, "timezone": "+02:00"`), zone("+02:00")},
 		{"a path", trigger("0 2 * * *", `, "timezone": "../UTC"`), zone("../UTC")},
 		{"the zone of the machine", trigger("0 2 * * *", `, "timezone": "Local"`), zone("Local")},
+		{"lower case", trigger("0 2 * * *", `, "timezone": "europe/berlin"`), zone("europe/berlin")},
+		{"upper case", trigger("0 2 * * *", `, "timezone": "EUROPE/BERLIN"`), zone("EUROPE/BERLIN")},
+		{"utc in lower case", trigger("0 2 * * *", `, "timezone": "utc"`), zone("utc")},
+		// These are files next to the zones on some machines.
+		{"a file of macOS", trigger("0 2 * * *", `, "timezone": "posixrules"`), zone("posixrules")},
+		{"a folder of Linux", trigger("0 2 * * *", `, "timezone": "posix/Europe/Berlin"`), zone("posix/Europe/Berlin")},
+		{"UTC", trigger("0 2 * * *", `, "timezone": "UTC"`), nil},
 		{"a known time zone", trigger("0 2 * * *", `, "timezone": "America/Argentina/Buenos_Aires"`), nil},
 
 		// It is stored with a next slot all the same.
@@ -52,6 +67,35 @@ func TestSchedule(t *testing.T) {
 		cases = append(cases, wrong{"fine: " + line, trigger(line, ""), nil})
 	}
 	check(t, cases)
+}
+
+// The list of zones is the one that this version of Go carries, and each one loads.
+// After an update of Go that changes the zones, write zones.txt again from the zip.
+func TestZoneList(t *testing.T) {
+	root, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.OpenReader(filepath.Join(strings.TrimSpace(string(root)), "lib", "time", "zoneinfo.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	var want []string
+	for _, f := range z.File {
+		if !strings.HasSuffix(f.Name, "/") {
+			want = append(want, f.Name)
+		}
+	}
+	slices.Sort(want)
+	if !slices.Equal(zones, want) {
+		t.Errorf("zones.txt has %d zones and Go has %d, or they differ", len(zones), len(want))
+	}
+	for _, name := range zones {
+		if _, err := time.LoadLocation(name); err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 // The schema calls a trigger's input static, so an expression in it is plain text.
