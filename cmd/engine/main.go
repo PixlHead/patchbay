@@ -17,7 +17,8 @@ import (
 const usage = `usage: engine <command>
 
 commands:
-  migrate   create the roles and the database if needed, then apply the SQL files that have not run
+  migrate                              create the roles and the database if needed, then apply the SQL files that have not run
+  validate [--manifests <dir>] <file>  check a workflow definition and list everything wrong with it
 `
 
 func main() {
@@ -30,7 +31,20 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, out io.Writer) error {
-	if len(args) != 1 || args[0] != "migrate" {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	switch command, args := args[0], args[1:]; command {
+	case "migrate":
+		return runMigrate(ctx, args, getenv, out)
+	case "validate":
+		return runValidate(args, out)
+	}
+	return errors.New(usage)
+}
+
+func runMigrate(ctx context.Context, args []string, getenv func(string) string, out io.Writer) error {
+	if len(args) != 0 {
 		return errors.New(usage)
 	}
 	cfg, err := migrate.ConfigFromEnv(getenv)
