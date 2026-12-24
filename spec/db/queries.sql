@@ -386,7 +386,7 @@ RETURNING scope_id, run_id, path;
 -- $1 the agent's scope id
 SELECT count(*) FILTER (WHERE kind = 'model_turn')              AS turns,
        count(*) FILTER (WHERE kind = 'tool_call')               AS tool_calls,
-       COALESCE(sum(tokens_in), 0) + COALESCE(sum(tokens_out), 0) AS tokens,
+       (COALESCE(sum(tokens_in), 0) + COALESCE(sum(tokens_out), 0))::bigint AS tokens,
        COALESCE(sum(cost_usd), 0)                               AS cost_usd
 FROM steps
 WHERE scope_id = $1;

@@ -362,6 +362,12 @@ func TestEveryStatement(t *testing.T) {
 	usage, err := q.AgentUsage(ctx, talk)
 	ok(err)
 	equal("agent usage", usage, db.AgentUsageRow{Turns: 1, Tokens: 1500, CostUsd: cost})
+	raw(`UPDATE steps SET tokens_in = 3000000000 WHERE id = $1`, turn)
+	usage, err = q.AgentUsage(ctx, talk)
+	if err != nil {
+		t.Errorf("a token total above 2,147,483,647: %v", err)
+	}
+	equal("large token total", usage.Tokens, int64(3000000300))
 
 	b, err := fs.ReadFile(spec.FS, "db/queries.sql")
 	ok(err)
