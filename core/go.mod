@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/PixlHead/patchbay/spec v0.0.0
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 )
 
 require (
