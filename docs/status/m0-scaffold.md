@@ -34,7 +34,7 @@ All on macOS (arm64) with Go 1.27.5 and Postgres 16.16.
 | `go vet` for Linux | Pass |
 | Tests with no server running | Fail with a message, as they should; they do not skip |
 | No existing file under `spec/` changed | Pass |
-| The CI workflow on GitHub | **Not run.** The branch has not been pushed. Only the file's syntax and its two `make` commands were checked |
+| The CI workflow on GitHub | Pass, on the pull request and on `master` after the merge (added later) |
 
 ## Not done
 

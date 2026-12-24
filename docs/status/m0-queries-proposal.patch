@@ -1,0 +1,166 @@
+diff --git a/spec/db/queries.sql b/spec/db/queries.sql
+index 47c6104..daa2a6c 100644
+--- a/spec/db/queries.sql
++++ b/spec/db/queries.sql
+@@ -92,7 +92,7 @@ INSERT INTO runs (id, workflow_id, version_id, policy_version_id, status, lane,
+                   priority, trigger_id, dedupe_key, scheduled_for, input, created_by,
+                   started_at, finished_at)
+ VALUES ($1, $2, $3, $4, $5, $6,
+-        $7, $8, $9, $10, $11::jsonb, $12,
++        $7, $8, $9, $10, $11, $12,
+         CASE WHEN $5 = 'running' THEN now() END,
+         CASE WHEN $5 = 'skipped' THEN now() END)
+ ON CONFLICT (dedupe_key) DO NOTHING
+@@ -118,13 +118,13 @@ RETURNING id;
+ -- Called when the run's top scope (and its on_failure scope, if one ran) has finished.
+ -- $1 run id, $2 status (success | failed | canceled), $3 output, $4 error
+ UPDATE runs
+-SET status = $2, output = $3::jsonb, error = $4::jsonb, finished_at = now()
++SET status = $2, output = $3, error = $4, finished_at = now()
+ WHERE id = $1 AND status = 'running'
+ RETURNING workflow_id;
+ 
+ -- name: IsCancelRequested :one
+ -- $1 run id
+-SELECT cancel_requested_at IS NOT NULL AS cancel_requested FROM runs WHERE id = $1;
++SELECT (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested FROM runs WHERE id = $1;
+ 
+ 
+ -- =====================================================================
+@@ -135,7 +135,7 @@ SELECT cancel_requested_at IS NOT NULL AS cancel_requested FROM runs WHERE id =
+ -- The top scope when a run starts ($3 NULL, $4 ''), or one opened by a container step.
+ -- $1 id, $2 run id, $3 parent step id, $4 path, $5 vars
+ INSERT INTO scopes (id, run_id, parent_step_id, path, vars)
+-VALUES ($1, $2, $3, $4, $5::jsonb);
++VALUES ($1, $2, $3, $4, $5);
+ 
+ -- name: LockScope :one
+ -- Taken before deciding what a scope does next, so two workers that finish
+@@ -160,7 +160,7 @@ ORDER BY seq;
+ -- follow with ChildFinished on it; if not, this was the run's own scope: FinishRun.
+ -- $1 scope id, $2 status (success | failed | canceled), $3 output, $4 error
+ UPDATE scopes
+-SET status = $2, output = $3::jsonb, error = $4::jsonb, finished_at = now()
++SET status = $2, output = $3, error = $4, finished_at = now()
+ WHERE id = $1 AND status = 'running'
+ RETURNING parent_step_id, run_id, path;
+ 
+@@ -186,13 +186,13 @@ INSERT INTO steps (id, scope_id, run_id, step_key, path, kind, node, node_versio
+                    status, waiting_for, rerun_safe, max_attempts, timeout, lane,
+                    priority, input)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+-        $9, $10, $11, $12, $13::interval, $14,
+-        $15, $16::jsonb);
++        $9, $10, $11, $12, $13, $14,
++        $15, $16);
+ 
+ -- name: QueueStep :one
+ -- $1 step id, $2 input with expressions resolved
+ UPDATE steps
+-SET status = 'queued', input = $2::jsonb, run_at = now()
++SET status = 'queued', input = $2, run_at = now()
+ WHERE id = $1 AND status = 'pending'
+ RETURNING id;
+ 
+@@ -239,14 +239,14 @@ SET last_ping = now()
+ WHERE s.id = $1 AND s.worker_id = $2 AND s.attempt = $3 AND s.status = 'running'
+ RETURNING (SELECT r.cancel_requested_at IS NOT NULL
+            FROM runs r
+-           WHERE r.id = s.run_id) AS cancel_requested;
++           WHERE r.id = s.run_id)::boolean AS cancel_requested;
+ 
+ -- name: CompleteStep :one
+ -- Fenced by worker and attempt, so a late result from a worker that was presumed
+ -- dead cannot overwrite the result of the attempt that replaced it.
+ -- $1 step id, $2 worker id, $3 attempt, $4 output, $5 tokens in, $6 tokens out, $7 cost
+ UPDATE steps
+-SET status = 'success', output = $4::jsonb, error = NULL, finished_at = now(),
++SET status = 'success', output = $4, error = NULL, finished_at = now(),
+     timeout_at = NULL, tokens_in = $5, tokens_out = $6, cost_usd = $7
+ WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+ RETURNING scope_id, run_id, path;
+@@ -262,7 +262,7 @@ SET status      = CASE WHEN $5::boolean AND attempt - restarts < max_attempts TH
+     run_at      = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN now() + $6::interval ELSE run_at END,
+     finished_at = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN NULL ELSE now() END,
+     worker_id   = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN NULL ELSE worker_id END,
+-    error       = $4::jsonb,
++    error       = $4,
+     last_ping   = NULL,
+     timeout_at  = NULL
+ WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+@@ -356,7 +356,7 @@ RETURNING done_children, failed_children, expected_children, scope_id;
+ -- A wait step, or the delay between two loop iterations.
+ -- $1 step id, $2 when to wake
+ UPDATE steps
+-SET status = 'waiting', waiting_for = 'timer', run_at = $2::timestamptz,
++SET status = 'waiting', waiting_for = 'timer', run_at = $2,
+     started_at = COALESCE(started_at, now())
+ WHERE id = $1
+   AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'children'))
+@@ -376,7 +376,7 @@ FOR UPDATE SKIP LOCKED;
+ -- children are done, an approval step that was decided.
+ -- $1 step id, $2 what it was waiting for, $3 status (success | failed), $4 output, $5 error
+ UPDATE steps
+-SET status = $3, waiting_for = NULL, output = $4::jsonb, error = $5::jsonb,
++SET status = $3, waiting_for = NULL, output = $4, error = $5,
+     finished_at = now(), timeout_at = NULL
+ WHERE id = $1 AND status = 'waiting' AND waiting_for = $2
+ RETURNING scope_id, run_id, path;
+@@ -386,8 +386,8 @@ RETURNING scope_id, run_id, path;
+ -- $1 the agent's scope id
+ SELECT count(*) FILTER (WHERE kind = 'model_turn')              AS turns,
+        count(*) FILTER (WHERE kind = 'tool_call')               AS tool_calls,
+-       COALESCE(sum(tokens_in), 0) + COALESCE(sum(tokens_out), 0) AS tokens,
+-       COALESCE(sum(cost_usd), 0)                               AS cost_usd
++       (COALESCE(sum(tokens_in), 0) + COALESCE(sum(tokens_out), 0))::bigint AS tokens,
++       COALESCE(sum(cost_usd), 0)::numeric                      AS cost_usd
+ FROM steps
+ WHERE scope_id = $1;
+ 
+@@ -401,7 +401,7 @@ WHERE scope_id = $1;
+ -- so what the approver is shown is what will run.
+ -- $1 step id, $2 input with expressions resolved
+ UPDATE steps
+-SET status = 'waiting', waiting_for = 'approval', input = $2::jsonb, started_at = now()
++SET status = 'waiting', waiting_for = 'approval', input = $2, started_at = now()
+ WHERE id = $1 AND status = 'pending'
+ RETURNING id;
+ 
+@@ -410,8 +410,8 @@ RETURNING id;
+ -- $7 approvers, $8 message, $9 details, $10 how long until it expires
+ INSERT INTO approvals (id, step_id, run_id, by_policy, by_flow, capabilities,
+                        approvers, message, details, expires_at)
+-VALUES ($1, $2, $3, $4, $5, $6::text[],
+-        $7::text[], $8, $9::jsonb, now() + $10::interval);
++VALUES ($1, $2, $3, $4, $5, $6,
++        $7, $8, $9, now() + $10::interval);
+ 
+ -- name: DecideApproval :one
+ -- No row means the decision did not count: already decided, expired, or this user
+@@ -541,7 +541,7 @@ SELECT ensure_event_partitions($1::int) AS created;
+ -- name: AppendEvent :exec
+ -- $1 type, $2 run id, $3 scope id, $4 step id, $5 actor type, $6 actor id, $7 data
+ INSERT INTO events (type, run_id, scope_id, step_id, actor_type, actor_id, data)
+-VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb);
++VALUES ($1, $2, $3, $4, $5, $6, $7);
+ 
+ -- name: RunHistory :many
+ -- Everything that happened in one run, oldest first. Still answers after the run is pruned.
+@@ -559,7 +559,7 @@ ORDER BY id;
+ -- name: InsertNotification :exec
+ -- $1 kind, $2 payload, $3 approval id, $4 run id
+ INSERT INTO notifications (kind, payload, approval_id, run_id)
+-VALUES ($1, $2::jsonb, $3, $4);
++VALUES ($1, $2, $3, $4);
+ 
+ -- name: ClaimNotifications :many
+ -- Takes a batch and pushes its next attempt into the future, which acts as a lease:
+@@ -599,7 +599,7 @@ WHERE id = $1;
+ -- name: RegisterWorker :exec
+ -- $1 worker id, $2 hostname, $3 pid, $4 engine version, $5 lanes
+ INSERT INTO workers (id, hostname, pid, engine_version, lanes)
+-VALUES ($1, $2, $3, $4, $5::text[])
++VALUES ($1, $2, $3, $4, $5)
+ ON CONFLICT (id) DO UPDATE
+ SET hostname = EXCLUDED.hostname, pid = EXCLUDED.pid, engine_version = EXCLUDED.engine_version,
+     lanes = EXCLUDED.lanes, started_at = now(), last_seen_at = now(), stopped_at = NULL;
