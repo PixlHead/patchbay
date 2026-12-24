@@ -514,6 +514,18 @@ func (q *Queries) CreateScope(ctx context.Context, arg CreateScopeParams) error 
 	return err
 }
 
+const databaseNow = `-- name: DatabaseNow :one
+SELECT now()::timestamptz AS db_now
+`
+
+// The instant that the first slot of a schedule must come after.
+func (q *Queries) DatabaseNow(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, databaseNow)
+	var db_now pgtype.Timestamptz
+	err := row.Scan(&db_now)
+	return db_now, err
+}
+
 const decideApproval = `-- name: DecideApproval :one
 UPDATE approvals a
 SET status = $2, decided_at = now(), decided_by = $3, comment = $4
@@ -552,6 +564,24 @@ func (q *Queries) DecideApproval(ctx context.Context, arg DecideApprovalParams) 
 	var i DecideApprovalRow
 	err := row.Scan(&i.StepID, &i.RunID)
 	return i, err
+}
+
+const deleteTriggers = `-- name: DeleteTriggers :exec
+DELETE FROM trigger_state
+WHERE workflow_id = $1 AND trigger_id = ANY($2::text[])
+`
+
+type DeleteTriggersParams struct {
+	WorkflowID string
+	Column2    []string
+}
+
+// Call before UpsertSchedule and InsertWebhook, so that a route or an id given up by one
+// trigger is free for another.
+// $1 workflow id, $2 trigger ids
+func (q *Queries) DeleteTriggers(ctx context.Context, arg DeleteTriggersParams) error {
+	_, err := q.db.Exec(ctx, deleteTriggers, arg.WorkflowID, arg.Column2)
+	return err
 }
 
 const dueSchedules = `-- name: DueSchedules :many
@@ -807,6 +837,59 @@ func (q *Queries) FailStep(ctx context.Context, arg FailStepParams) (FailStepRow
 	return i, err
 }
 
+const findVersion = `-- name: FindVersion :one
+SELECT id, version
+FROM workflow_versions
+WHERE workflow_id = $1 AND sha256 = $2
+ORDER BY version DESC
+LIMIT 1
+`
+
+type FindVersionParams struct {
+	WorkflowID string
+	Sha256     string
+}
+
+type FindVersionRow struct {
+	ID      int64
+	Version int32
+}
+
+// The version that already holds this definition. No row: the definition is new.
+// Call after LockWorkflow, so two saves of one definition cannot both find nothing.
+// $1 workflow id, $2 sha256
+func (q *Queries) FindVersion(ctx context.Context, arg FindVersionParams) (FindVersionRow, error) {
+	row := q.db.QueryRow(ctx, findVersion, arg.WorkflowID, arg.Sha256)
+	var i FindVersionRow
+	err := row.Scan(&i.ID, &i.Version)
+	return i, err
+}
+
+const findWebhook = `-- name: FindWebhook :one
+SELECT workflow_id, trigger_id, enabled
+FROM trigger_state
+WHERE type = 'webhook' AND webhook_method = $1 AND webhook_path = $2
+`
+
+type FindWebhookParams struct {
+	WebhookMethod pgtype.Text
+	WebhookPath   pgtype.Text
+}
+
+type FindWebhookRow struct {
+	WorkflowID string
+	TriggerID  string
+	Enabled    bool
+}
+
+// $1 method, $2 path
+func (q *Queries) FindWebhook(ctx context.Context, arg FindWebhookParams) (FindWebhookRow, error) {
+	row := q.db.QueryRow(ctx, findWebhook, arg.WebhookMethod, arg.WebhookPath)
+	var i FindWebhookRow
+	err := row.Scan(&i.WorkflowID, &i.TriggerID, &i.Enabled)
+	return i, err
+}
+
 const finishRun = `-- name: FinishRun :one
 UPDATE runs
 SET status = $2, output = $3, error = $4, finished_at = now()
@@ -905,6 +988,78 @@ func (q *Queries) FinishWaitingStep(ctx context.Context, arg FinishWaitingStepPa
 	)
 	var i FinishWaitingStepRow
 	err := row.Scan(&i.ScopeID, &i.RunID, &i.Path)
+	return i, err
+}
+
+const getWorkflow = `-- name: GetWorkflow :one
+
+
+
+SELECT w.current_version_id, v.version, v.definition
+FROM workflows w
+LEFT JOIN workflow_versions v ON v.id = w.current_version_id
+WHERE w.id = $1
+`
+
+type GetWorkflowRow struct {
+	CurrentVersionID pgtype.Int8
+	Version          pgtype.Int4
+	Definition       []byte
+}
+
+// queries.sql
+// The statements the engine runs against 001_init.sql. Reference, not a migration.
+//
+// Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec"),
+// so this file can later be given to sqlc to generate the Go functions.
+// Parameters are positional and described above each statement.
+//
+// Which statements share a transaction
+//
+//	Save a definition  LockWorkflow, GetWorkflow, FindVersion. Then only what differs:
+//	                   UpsertWorkflow (no row yet), InsertWorkflowVersion (no version with
+//	                   this hash), and, when another version becomes current,
+//	                   SetCurrentVersion, DatabaseNow, ListTriggers, DeleteTriggers,
+//	                   UpsertSchedule and InsertWebhook. SaveLayout if there are ui blocks.
+//	                   One AppendEvent per change, except the layout.
+//	Start a run        LockWorkflow, CountRunningRuns, CreateRun, CreateScope (the top scope),
+//	                   InsertStep (once per step of the scope), QueueStep (the steps with
+//	                   nothing to wait for), AppendEvent
+//	Worker loop        ClaimStep in its own short transaction. The node runs outside any
+//	                   transaction, with Heartbeat every few seconds.
+//	Report a result    CompleteStep or FailStep, then LockScope, ListStepsInScope, and whatever
+//	                   follows from the definition: QueueStep, SkipStep, HoldStepForApproval,
+//	                   StartTimer, or StartContainer with CreateScope and InsertStep for what
+//	                   it opens. When the scope has no open steps left: FinishScope, then
+//	                   ChildFinished on the step that opened it, and so on upward; at the
+//	                   top, FinishRun. One AppendEvent per change. All of it in one transaction.
+//	Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
+//	                   InsertNotification, AppendEvent
+//	Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
+//	                   and the same follow-up as "Report a result"
+//	Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
+//	                   and AdvanceSchedule
+//
+// Rules for the code that calls these
+//   - A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
+//     row means the worker no longer owns the step. Throw the result away and move on.
+//   - Take locks from the inside out: a scope, then the step that opened it, then that
+//     step's scope. Cancelling works from the top down, so it can deadlock with a result being
+//     reported. Postgres aborts one side (SQLSTATE 40P01); run that transaction again.
+//   - Never compare against a clock other than now().
+//   - Use the default isolation level, READ COMMITTED. The statements rely on each one
+//     seeing what was committed just before it, in particular after LockScope.
+//
+// =====================================================================
+// Definitions
+// =====================================================================
+// The workflow and its current version. No row: it has never been saved.
+// Call after LockWorkflow.
+// $1 workflow id
+func (q *Queries) GetWorkflow(ctx context.Context, id string) (GetWorkflowRow, error) {
+	row := q.db.QueryRow(ctx, getWorkflow, id)
+	var i GetWorkflowRow
+	err := row.Scan(&i.CurrentVersionID, &i.Version, &i.Definition)
 	return i, err
 }
 
@@ -1083,6 +1238,37 @@ func (q *Queries) InsertStep(ctx context.Context, arg InsertStepParams) error {
 	return err
 }
 
+const insertWebhook = `-- name: InsertWebhook :one
+INSERT INTO trigger_state (workflow_id, trigger_id, type, enabled, webhook_method, webhook_path)
+VALUES ($1, $2, 'webhook', $3, $4, $5)
+ON CONFLICT (webhook_method, webhook_path) WHERE type = 'webhook' DO NOTHING
+RETURNING trigger_id
+`
+
+type InsertWebhookParams struct {
+	WorkflowID    string
+	TriggerID     string
+	Enabled       bool
+	WebhookMethod pgtype.Text
+	WebhookPath   pgtype.Text
+}
+
+// No row means another trigger has this route: FindWebhook says which. Roll the save back.
+// A webhook that changes is deleted and inserted again.
+// $1 workflow id, $2 trigger id, $3 enabled, $4 method, $5 path
+func (q *Queries) InsertWebhook(ctx context.Context, arg InsertWebhookParams) (string, error) {
+	row := q.db.QueryRow(ctx, insertWebhook,
+		arg.WorkflowID,
+		arg.TriggerID,
+		arg.Enabled,
+		arg.WebhookMethod,
+		arg.WebhookPath,
+	)
+	var trigger_id string
+	err := row.Scan(&trigger_id)
+	return trigger_id, err
+}
+
 const insertWorkflowVersion = `-- name: InsertWorkflowVersion :one
 INSERT INTO workflow_versions (workflow_id, version, definition, sha256, node_versions, created_by)
 SELECT $1, COALESCE(max(version), 0) + 1, $2::jsonb, $3, $4::jsonb, $5::uuid
@@ -1168,6 +1354,52 @@ func (q *Queries) ListStepsInScope(ctx context.Context, scopeID pgtype.UUID) ([]
 			&i.WaitingFor,
 			&i.Output,
 			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTriggers = `-- name: ListTriggers :many
+SELECT trigger_id, type, enabled, next_fire_at, webhook_method, webhook_path
+FROM trigger_state
+WHERE workflow_id = $1
+ORDER BY trigger_id
+FOR UPDATE
+`
+
+type ListTriggersRow struct {
+	TriggerID     string
+	Type          string
+	Enabled       bool
+	NextFireAt    pgtype.Timestamptz
+	WebhookMethod pgtype.Text
+	WebhookPath   pgtype.Text
+}
+
+// Locks the rows, so the clock cannot advance a schedule between this and UpsertSchedule.
+// $1 workflow id
+func (q *Queries) ListTriggers(ctx context.Context, workflowID string) ([]ListTriggersRow, error) {
+	rows, err := q.db.Query(ctx, listTriggers, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListTriggersRow
+	for rows.Next() {
+		var i ListTriggersRow
+		if err := rows.Scan(
+			&i.TriggerID,
+			&i.Type,
+			&i.Enabled,
+			&i.NextFireAt,
+			&i.WebhookMethod,
+			&i.WebhookPath,
 		); err != nil {
 			return nil, err
 		}
@@ -1576,6 +1808,29 @@ func (q *Queries) RunHistory(ctx context.Context, runID pgtype.UUID) ([]RunHisto
 	return items, nil
 }
 
+const saveLayout = `-- name: SaveLayout :one
+INSERT INTO workflow_layouts (version_id, ui)
+VALUES ($1, $2::jsonb)
+ON CONFLICT (version_id) DO UPDATE
+SET ui = EXCLUDED.ui, updated_at = now()
+WHERE workflow_layouts.ui IS DISTINCT FROM EXCLUDED.ui
+RETURNING version_id
+`
+
+type SaveLayoutParams struct {
+	VersionID int64
+	Column2   []byte
+}
+
+// No row means the stored layout was already the same, so nothing changed.
+// $1 version id, $2 the ui blocks
+func (q *Queries) SaveLayout(ctx context.Context, arg SaveLayoutParams) (int64, error) {
+	row := q.db.QueryRow(ctx, saveLayout, arg.VersionID, arg.Column2)
+	var version_id int64
+	err := row.Scan(&version_id)
+	return version_id, err
+}
+
 const setCurrentVersion = `-- name: SetCurrentVersion :exec
 UPDATE workflows SET current_version_id = $2, updated_at = now() WHERE id = $1
 `
@@ -1720,53 +1975,10 @@ func (q *Queries) UpsertSchedule(ctx context.Context, arg UpsertScheduleParams) 
 }
 
 const upsertWorkflow = `-- name: UpsertWorkflow :exec
-
-
-
 INSERT INTO workflows (id) VALUES ($1)
 ON CONFLICT (id) DO UPDATE SET updated_at = now()
 `
 
-// queries.sql
-// The statements the engine runs against 001_init.sql. Reference, not a migration.
-//
-// Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec"),
-// so this file can later be given to sqlc to generate the Go functions.
-// Parameters are positional and described above each statement.
-//
-// Which statements share a transaction
-//
-//	Start a run        LockWorkflow, CountRunningRuns, CreateRun, CreateScope (the top scope),
-//	                   InsertStep (once per step of the scope), QueueStep (the steps with
-//	                   nothing to wait for), AppendEvent
-//	Worker loop        ClaimStep in its own short transaction. The node runs outside any
-//	                   transaction, with Heartbeat every few seconds.
-//	Report a result    CompleteStep or FailStep, then LockScope, ListStepsInScope, and whatever
-//	                   follows from the definition: QueueStep, SkipStep, HoldStepForApproval,
-//	                   StartTimer, or StartContainer with CreateScope and InsertStep for what
-//	                   it opens. When the scope has no open steps left: FinishScope, then
-//	                   ChildFinished on the step that opened it, and so on upward; at the
-//	                   top, FinishRun. One AppendEvent per change. All of it in one transaction.
-//	Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
-//	                   InsertNotification, AppendEvent
-//	Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
-//	                   and the same follow-up as "Report a result"
-//	Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
-//	                   and AdvanceSchedule
-//
-// Rules for the code that calls these
-//   - A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
-//     row means the worker no longer owns the step. Throw the result away and move on.
-//   - Take locks from the inside out: a scope, then the step that opened it, then that
-//     step's scope. Cancelling works from the top down, so it can deadlock with a result being
-//     reported. Postgres aborts one side (SQLSTATE 40P01); run that transaction again.
-//   - Never compare against a clock other than now().
-//   - Use the default isolation level, READ COMMITTED. The statements rely on each one
-//     seeing what was committed just before it, in particular after LockScope.
-//
-// =====================================================================
-// Definitions
-// =====================================================================
 // $1 workflow id
 func (q *Queries) UpsertWorkflow(ctx context.Context, id string) error {
 	_, err := q.db.Exec(ctx, upsertWorkflow, id)

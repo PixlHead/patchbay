@@ -116,6 +116,16 @@ func TestEveryStatement(t *testing.T) {
 	sameJSON("definition", definition, `{"id": "disk_cleanup"}`)
 	sameJSON("node versions", nodeVersions, `{"ssh": "0.1.0"}`)
 	ok(q.SetCurrentVersion(ctx, db.SetCurrentVersionParams{ID: wf, CurrentVersionID: int8(version.ID)}))
+	saved, err := q.GetWorkflow(ctx, wf)
+	ok(err)
+	equal("current version", []any{saved.CurrentVersionID, saved.Version}, []any{int8(version.ID), pgtype.Int4{Int32: 1, Valid: true}})
+	sameJSON("current definition", saved.Definition, `{"id": "disk_cleanup"}`)
+	found, err := q.FindVersion(ctx, db.FindVersionParams{WorkflowID: wf, Sha256: "sha-1"})
+	ok(err)
+	equal("found version", found, db.FindVersionRow{ID: version.ID, Version: 1})
+	laidOut, err := q.SaveLayout(ctx, db.SaveLayoutParams{VersionID: version.ID, Column2: []byte(`{"steps": {}}`)})
+	ok(err)
+	equal("version with a layout", laidOut, version.ID)
 
 	// Starting a run
 	slot := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
@@ -277,6 +287,21 @@ func TestEveryStatement(t *testing.T) {
 	sameJSON("ping", pings[0].Payload, `{"n": 1}`)
 	ok(q.MarkNotificationSent(ctx, pings[0].ID))
 	ok(q.MarkNotificationFailed(ctx, db.MarkNotificationFailedParams{ID: pings[1].ID, LastError: text("503"), Column3: span(0), Column4: 1}))
+
+	// Triggers
+	dbNow, err := q.DatabaseNow(ctx)
+	ok(err)
+	equal("the database has a time", dbNow.Valid && !dbNow.Time.IsZero(), true)
+	hook, err := q.InsertWebhook(ctx, db.InsertWebhookParams{WorkflowID: wf, TriggerID: "alert", Enabled: true, WebhookMethod: text("POST"), WebhookPath: text("/x")})
+	ok(err)
+	equal("inserted webhook", hook, "alert")
+	holder, err := q.FindWebhook(ctx, db.FindWebhookParams{WebhookMethod: text("POST"), WebhookPath: text("/x")})
+	ok(err)
+	equal("webhook with the route", holder, db.FindWebhookRow{WorkflowID: wf, TriggerID: "alert", Enabled: true})
+	triggers, err := q.ListTriggers(ctx, wf)
+	ok(err)
+	equal("triggers", triggers, []db.ListTriggersRow{{TriggerID: "alert", Type: "webhook", Enabled: true, WebhookMethod: text("POST"), WebhookPath: text("/x")}})
+	ok(q.DeleteTriggers(ctx, db.DeleteTriggersParams{WorkflowID: wf, Column2: []string{"alert"}}))
 
 	// Schedules
 	next := slot.AddDate(1, 0, 0)

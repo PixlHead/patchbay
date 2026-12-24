@@ -7,6 +7,12 @@
 --
 -- Which statements share a transaction
 --
+--   Save a definition  LockWorkflow, GetWorkflow, FindVersion. Then only what differs:
+--                      UpsertWorkflow (no row yet), InsertWorkflowVersion (no version with
+--                      this hash), and, when another version becomes current,
+--                      SetCurrentVersion, DatabaseNow, ListTriggers, DeleteTriggers,
+--                      UpsertSchedule and InsertWebhook. SaveLayout if there are ui blocks.
+--                      One AppendEvent per change, except the layout.
 --   Start a run        LockWorkflow, CountRunningRuns, CreateRun, CreateScope (the top scope),
 --                      InsertStep (once per step of the scope), QueueStep (the steps with
 --                      nothing to wait for), AppendEvent
@@ -40,6 +46,25 @@
 -- Definitions
 -- =====================================================================
 
+-- name: GetWorkflow :one
+-- The workflow and its current version. No row: it has never been saved.
+-- Call after LockWorkflow.
+-- $1 workflow id
+SELECT w.current_version_id, v.version, v.definition
+FROM workflows w
+LEFT JOIN workflow_versions v ON v.id = w.current_version_id
+WHERE w.id = $1;
+
+-- name: FindVersion :one
+-- The version that already holds this definition. No row: the definition is new.
+-- Call after LockWorkflow, so two saves of one definition cannot both find nothing.
+-- $1 workflow id, $2 sha256
+SELECT id, version
+FROM workflow_versions
+WHERE workflow_id = $1 AND sha256 = $2
+ORDER BY version DESC
+LIMIT 1;
+
 -- name: UpsertWorkflow :exec
 -- $1 workflow id
 INSERT INTO workflows (id) VALUES ($1)
@@ -58,6 +83,36 @@ RETURNING id, version;
 -- $1 workflow id, $2 version id
 UPDATE workflows SET current_version_id = $2, updated_at = now() WHERE id = $1;
 
+-- name: SaveLayout :one
+-- No row means the stored layout was already the same, so nothing changed.
+-- $1 version id, $2 the ui blocks
+INSERT INTO workflow_layouts (version_id, ui)
+VALUES ($1, $2::jsonb)
+ON CONFLICT (version_id) DO UPDATE
+SET ui = EXCLUDED.ui, updated_at = now()
+WHERE workflow_layouts.ui IS DISTINCT FROM EXCLUDED.ui
+RETURNING version_id;
+
+-- name: DatabaseNow :one
+-- The instant that the first slot of a schedule must come after.
+SELECT now()::timestamptz AS db_now;
+
+-- name: ListTriggers :many
+-- Locks the rows, so the clock cannot advance a schedule between this and UpsertSchedule.
+-- $1 workflow id
+SELECT trigger_id, type, enabled, next_fire_at, webhook_method, webhook_path
+FROM trigger_state
+WHERE workflow_id = $1
+ORDER BY trigger_id
+FOR UPDATE;
+
+-- name: DeleteTriggers :exec
+-- Call before UpsertSchedule and InsertWebhook, so that a route or an id given up by one
+-- trigger is free for another.
+-- $1 workflow id, $2 trigger ids
+DELETE FROM trigger_state
+WHERE workflow_id = $1 AND trigger_id = ANY($2::text[]);
+
 -- name: UpsertSchedule :exec
 -- $1 workflow id, $2 trigger id, $3 enabled, $4 next slot
 INSERT INTO trigger_state (workflow_id, trigger_id, type, enabled, next_fire_at)
@@ -65,6 +120,21 @@ VALUES ($1, $2, 'schedule', $3, $4)
 ON CONFLICT (workflow_id, trigger_id) DO UPDATE
 SET type = 'schedule', enabled = EXCLUDED.enabled, next_fire_at = EXCLUDED.next_fire_at,
     webhook_method = NULL, webhook_path = NULL;
+
+-- name: InsertWebhook :one
+-- No row means another trigger has this route: FindWebhook says which. Roll the save back.
+-- A webhook that changes is deleted and inserted again.
+-- $1 workflow id, $2 trigger id, $3 enabled, $4 method, $5 path
+INSERT INTO trigger_state (workflow_id, trigger_id, type, enabled, webhook_method, webhook_path)
+VALUES ($1, $2, 'webhook', $3, $4, $5)
+ON CONFLICT (webhook_method, webhook_path) WHERE type = 'webhook' DO NOTHING
+RETURNING trigger_id;
+
+-- name: FindWebhook :one
+-- $1 method, $2 path
+SELECT workflow_id, trigger_id, enabled
+FROM trigger_state
+WHERE type = 'webhook' AND webhook_method = $1 AND webhook_path = $2;
 
 
 -- =====================================================================
