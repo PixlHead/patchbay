@@ -1,0 +1,632 @@
+package db_test
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// Constraints.
+func TestConstraints(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		r := e.run()
+		a := e.step(e.q, r.top, "a", pending)
+		insert := func(key, path, kind string, node any, status string, waitingFor any) string {
+			return e.raises(e.conn, `INSERT INTO steps (id, scope_id, run_id, step_key, path, kind, node, status, waiting_for)
+				VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8)`, r.top.id, r.id, key, path, kind, node, status, waitingFor)
+		}
+		e.check("same step key twice in one scope refused", insert("a", "other", "node", "x.y", "pending", nil) == uniqueViolation)
+		e.check("same path twice in one run refused", insert("b", "a", "node", "x.y", "pending", nil) == uniqueViolation)
+		e.check("waiting without a reason refused", insert("c", "c", "wait", nil, "waiting", nil) == checkViolation)
+		e.check("a reason without waiting refused", insert("d", "d", "wait", nil, "pending", "timer") == checkViolation)
+		e.check("running without a worker refused", insert("e", "e", "node", "x.y", "running", nil) == checkViolation)
+		e.check("node step without a node refused", insert("f", "f", "node", nil, "pending", nil) == checkViolation)
+		e.check("unknown status refused", insert("g", "g", "node", "x.y", "exploded", nil) == checkViolation)
+		e.check("unknown kind refused", insert("h", "h", "teleport", nil, "pending", nil) == checkViolation)
+
+		open := func(parent any, path string) string {
+			return e.raises(e.conn, `INSERT INTO scopes (id, run_id, parent_step_id, path) VALUES (gen_random_uuid(), $1, $2, $3)`,
+				r.id, parent, path)
+		}
+		e.check("a second top scope for one run refused", open(nil, "") == uniqueViolation)
+		e.check("a scope that no step opened must be the top or the on_failure scope", open(nil, "each[0]") == checkViolation)
+		e.check("a scope opened by a step cannot take a reserved path", open(a, "@on_failure") == checkViolation)
+		e.check("the on_failure scope is accepted, once",
+			open(nil, "@on_failure") == "" && open(nil, "@on_failure") == uniqueViolation)
+		set := func(status string) string {
+			return e.raises(e.conn, `UPDATE scopes SET status = $2 WHERE run_id = $1 AND path = '@on_failure'`, r.id, status)
+		}
+		e.check("a finished scope cannot be reopened", set("canceled") == "" && set("running") == restrict)
+		e.check("workflow id with capitals refused", e.raises(e.conn, `INSERT INTO workflows (id) VALUES ('Bad Id')`) == checkViolation)
+		e.check("priority outside 0-100 refused", e.raises(e.conn, `UPDATE runs SET priority = 101 WHERE id = $1`, r.id) == checkViolation)
+	})
+}
+
+// Finished stays finished; input is fixed once set.
+func TestNoReopenAndFrozenInput(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		r := e.run()
+		s := e.step(e.q, r.top, "done", pending)
+		queue := db.QueueStepParams{ID: s, Column2: []byte(`{"command": "df -h"}`)}
+		e.check("queued with its input", maybe(e.q.QueueStep(e.ctx, queue)) != nil)
+		e.check("changing the input of a queued step refused",
+			e.raises(e.conn, `UPDATE steps SET input = '{"command": "rm -rf /"}' WHERE id = $1`, s) == restrict)
+		c := e.claim("w")
+		e.check("changing the input of a running step refused",
+			e.raises(e.conn, `UPDATE steps SET input = '{}' WHERE id = $1`, s) == restrict)
+		e.complete(c, "w", `{}`)
+		e.check("a finished step cannot be queued again",
+			e.raises(e.conn, `UPDATE steps SET status = 'queued' WHERE id = $1`, s) == restrict)
+		e.check("the worker still received the original input", sameJSON(c.Input, `{"command": "df -h"}`), string(c.Input))
+		must(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "success"}))
+		e.check("a finished run cannot be set running again",
+			e.raises(e.conn, `UPDATE runs SET status = 'running' WHERE id = $1`, r.id) == restrict)
+		e.check("FinishRun on a finished run returns no row",
+			maybe(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "failed"})) == nil)
+	})
+}
+
+// Approvals.
+func TestApprovals(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		r := e.run()
+		gated := e.step(e.q, r.top, "cleanup", pending)
+		const input = `{"host": "db1", "command": "journalctl --vacuum-size=500M"}`
+
+		// All or nothing: the step, the request and the ping are one transaction.
+		ask := func(q *db.Queries) pgtype.UUID {
+			id := e.hold(q, gated, r, []byte(input))
+			done(q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "approval_requested", Column2: []byte(`{}`), ApprovalID: id, RunID: r.id}))
+			done(q.AppendEvent(e.ctx, db.AppendEventParams{Type: "approval.requested", RunID: r.id, ScopeID: r.top.id, StepID: gated, ActorType: "engine", Column7: []byte(`{}`)}))
+			return id
+		}
+		tx, q := e.begin(e.conn)
+		ask(q)
+		done(tx.Rollback(e.ctx))
+		e.check("a crash mid-request leaves no half state", e.stepStatus(gated) == "pending" && val[bool](e, e.conn,
+			`SELECT NOT EXISTS (SELECT 1 FROM approvals) AND NOT EXISTS (SELECT 1 FROM notifications) AND NOT EXISTS (SELECT 1 FROM events)`))
+		tx, q = e.begin(e.conn)
+		first := ask(q)
+		done(tx.Commit(e.ctx))
+		e.check("step is waiting for approval, and a ping is queued", e.waitsFor(gated) == "waiting:approval" &&
+			val[int](e, e.conn, `SELECT count(*) FROM notifications WHERE approval_id = $1 AND status = 'pending'`, first) == 1)
+		e.check("a waiting step is not handed to a worker", e.claim("w") == nil)
+		e.check("its input cannot be swapped while it waits",
+			e.raises(e.conn, `UPDATE steps SET input = '{"command": "rm -rf /"}' WHERE id = $1`, gated) == restrict)
+		e.check("a second request for the same step refused",
+			code(e.q.InsertApproval(e.ctx, approval(gated, r))) == uniqueViolation)
+
+		e.check("unknown user cannot decide", e.decide(first, "approved", uuid()) == nil)
+		off := val[pgtype.UUID](e, e.conn, `INSERT INTO users (username, disabled_at) VALUES ('old_admin', now()) RETURNING id`)
+		e.check("disabled user cannot decide", e.decide(first, "approved", off) == nil)
+		e.check("only approved or denied are accepted as decisions", e.decide(first, "canceled", e.user) == nil)
+		d := e.decide(first, "approved", e.user)
+		e.check("admin approves", d != nil && d.StepID == gated)
+		e.check("a second decision does not count", e.decide(first, "denied", e.user) == nil)
+		released := maybe(e.q.ReleaseApprovedStep(e.ctx, gated))
+		e.check("approved node step goes to the queue", released != nil && released.Status == "queued")
+		c := e.claim("w")
+		e.check("the worker receives exactly the approved input", c != nil && c.ID == gated && sameJSON(c.Input, input))
+		e.complete(c, "w", `{}`)
+
+		// Denial
+		s2 := e.step(e.q, r.top, "cleanup2", pending)
+		e.decide(e.hold(e.q, s2, r, []byte(input)), "denied", e.user)
+		rejected := maybe(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: s2, Column2: "denied"}))
+		e.check("denied step fails with code denied and never runs", rejected != nil &&
+			e.stepStatus(s2) == "failed" && e.stepError(s2) == "denied" && e.claim("w") == nil)
+
+		// Expiry
+		s3 := e.step(e.q, r.top, "cleanup3", pending)
+		slow := e.hold(e.q, s3, r, []byte(input))
+		e.check("not expired yet: sweep finds nothing", len(must(e.q.ExpireApprovals(e.ctx))) == 0)
+		e.exec(e.conn, `UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = $1`, slow)
+		e.check("approving after the deadline does not count", e.decide(slow, "approved", e.user) == nil)
+		expired := must(e.q.ExpireApprovals(e.ctx))
+		e.check("sweep marks it timed out", len(expired) == 1 && expired[0].StepID == s3, expired)
+		must(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: s3, Column2: "timed_out"}))
+		e.check("timed-out step fails with code timed_out", e.stepError(s3) == "timed_out")
+
+		// Approve and deny clicked at the same instant
+		s5 := e.step(e.q, r.top, "cleanup5", pending)
+		race := e.hold(e.q, s5, r, []byte(input))
+		c1, _ := e.engine()
+		_, q2 := e.engine()
+		tx, q = e.begin(c1)
+		yes := maybe(q.DecideApproval(e.ctx, db.DecideApprovalParams{ID: race, Status: "approved", DecidedBy: e.user}))
+		deny := start(func() (db.DecideApprovalRow, error) {
+			return q2.DecideApproval(e.ctx, db.DecideApprovalParams{ID: race, Status: "denied", DecidedBy: e.user})
+		})
+		blocked := waiting(deny)
+		done(tx.Commit(e.ctx))
+		no := maybe(finish(deny))
+		e.check("approve and deny at the same instant: the first one counts, the second does not",
+			yes != nil && blocked && no == nil &&
+				val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, race) == "approved")
+
+		// The approval step kind
+		s4 := e.step(e.q, r.top, "confirm", kind("approval"), pending)
+		confirm := e.hold(e.q, s4, r, nil)
+		e.decide(confirm, "approved", e.user)
+		e.check("an approval step succeeds when approved (it is not queued)",
+			must(e.q.ReleaseApprovedStep(e.ctx, s4)).Status == "success")
+		// The original asks this for a step that already has a request, which could
+		// be refused for that reason instead.
+		noReason := approval(e.step(e.q, r.top, "no_reason", pending), r)
+		noReason.ByPolicy = false
+		e.check("approval with neither policy nor flow as its reason refused",
+			code(e.q.InsertApproval(e.ctx, noReason)) == checkViolation)
+		e.check("an approved row must name who decided",
+			e.raises(e.conn, `UPDATE approvals SET decided_by = NULL WHERE id = $1`, confirm) == checkViolation)
+	})
+}
+
+// Deciding what runs next: two steps of one scope finish at the same moment.
+func TestAdvance(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		connA, _ := e.engine()
+		connB, _ := e.engine()
+		type pair struct {
+			r      *run
+			z, opt pgtype.UUID
+			ca, cb *db.ClaimStepRow
+			qa, qb *db.Queries
+			endA   func()
+			endB   func()
+		}
+		// begin has x and y both reported as done, in two transactions still open.
+		begin := func() pair {
+			var p pair
+			p.r = e.run()
+			e.step(e.q, p.r.top, "x")
+			e.step(e.q, p.r.top, "y")
+			p.z = e.step(e.q, p.r.top, "z", pending)     // needs x and y
+			p.opt = e.step(e.q, p.r.top, "opt", pending) // needs x and y; its "if" is false
+			p.ca, p.cb = e.claim("wx"), e.claim("wy")
+			ta, qa := e.begin(connA)
+			tb, qb := e.begin(connB)
+			p.qa, p.qb = qa, qb
+			p.endA = func() { done(ta.Commit(e.ctx)) }
+			p.endB = func() { done(tb.Commit(e.ctx)) }
+			must(qa.CompleteStep(e.ctx, completion(p.ca, "wx", `{}`)))
+			must(qb.CompleteStep(e.ctx, completion(p.cb, "wy", `{}`)))
+			return p
+		}
+		statuses := func(q *db.Queries, r *run) (map[string]string, error) {
+			rows, err := q.ListStepsInScope(e.ctx, r.top.id)
+			out := map[string]string{}
+			for _, s := range rows {
+				out[s.StepKey] = s.Status
+			}
+			return out, err
+		}
+		// decide queues z if this worker can see that both x and y are done.
+		decide := func(q *db.Queries, p pair) (bool, error) {
+			st, err := statuses(q, p.r)
+			if err != nil || st["x"] != "success" || st["y"] != "success" {
+				return false, err
+			}
+			if _, err := q.QueueStep(e.ctx, db.QueueStepParams{ID: p.z, Column2: []byte(`{"from": "advance"}`)}); err != nil {
+				return false, err
+			}
+			_, err = q.SkipStep(e.ctx, p.opt)
+			return true, err
+		}
+
+		p := begin()
+		didA, didB := must(decide(p.qa, p)), must(decide(p.qb, p))
+		p.endA()
+		p.endB()
+		e.check("without LockScope the next step is never queued (this is the bug the lock prevents)",
+			!didA && !didB && e.stepStatus(p.z) == "pending", didA, didB)
+
+		p = begin()
+		must(p.qa.LockScope(e.ctx, p.r.top.id))
+		didA = must(decide(p.qa, p))
+		second := start(func() (bool, error) {
+			if _, err := p.qb.LockScope(e.ctx, p.r.top.id); err != nil {
+				return false, err
+			}
+			return decide(p.qb, p)
+		})
+		e.check("the second worker waits its turn", waiting(second))
+		// Another scope of the same run must not be held up by the lock.
+		other, otherQ := e.engine()
+		each := e.step(e.q, p.r.top, "each", kind("foreach"), pending)
+		began := time.Now()
+		child := e.scope(otherQ, p.r, each, "each[0]", []byte(`{"item": "db1", "index": 0}`))
+		tx, q := e.begin(other)
+		must(q.LockScope(e.soon(), child.id))
+		e.step(q, child, "df", path("each[0]/df"))
+		done(tx.Commit(e.ctx))
+		took := time.Since(began)
+		e.check("meanwhile, another scope of the same run can be locked and worked on", took < time.Second && len(second) == 0, took)
+		e.check("the container knows how many scopes it has opened", must(otherQ.CountScopesOpened(e.ctx, each)) == 1)
+		p.endA()
+		didB = must(finish(second))
+		p.endB()
+		st := must(statuses(e.q, p.r))
+		e.check("with LockScope the second worker sees both results and queues the next step, once",
+			!didA && didB && st["z"] == "queued", didA, didB, st)
+		e.check("the step whose condition was false is skipped", st["opt"] == "skipped")
+		e.check("queueing it a second time returns no row",
+			maybe(e.q.QueueStep(e.ctx, db.QueueStepParams{ID: p.z, Column2: []byte(`{"again": true}`)})) == nil)
+	})
+}
+
+// Fan-in: 40 children finishing at once.
+func TestFanIn(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		r := e.run()
+		each := e.step(e.q, r.top, "each", kind("foreach"), pending)
+		must(e.q.StartContainer(e.ctx, db.StartContainerParams{ID: each, ExpectedChildren: count(40), Column3: []byte(`{"items": 40}`)}))
+		e.check("container waits for its children", e.waitsFor(each) == "waiting:children")
+		var workers []<-chan result[[]int32]
+		for n := range 8 {
+			_, q := e.engine()
+			workers = append(workers, start(func() (seen []int32, err error) {
+				for i := n; i < 40; i += 8 {
+					c, err := q.ChildFinished(e.ctx, db.ChildFinishedParams{ID: each, Column2: i%4 == 0})
+					if err != nil {
+						return seen, err
+					}
+					seen = append(seen, c.DoneChildren)
+				}
+				return seen, nil
+			}))
+		}
+		var seen, want []int32
+		for _, w := range workers {
+			seen = append(seen, must(finish(w))...)
+		}
+		slices.Sort(seen)
+		for i := range int32(40) {
+			want = append(want, i+1)
+		}
+		counts := val[[]int32](e, e.conn, `SELECT ARRAY[done_children, failed_children] FROM steps WHERE id = $1`, each)
+		e.check("done counter is exactly 40", counts[0] == 40, counts)
+		e.check("failed counter is exactly 10", counts[1] == 10, counts)
+		e.check("each caller saw a different count, so exactly one saw the last", slices.Equal(seen, want), seen)
+		e.check("container completes", maybe(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{
+			ID: each, WaitingFor: text("children"), Status: "success", Column4: []byte(`{"results": []}`),
+		})) != nil)
+		e.check("a child reporting after that is ignored",
+			maybe(e.q.ChildFinished(e.ctx, db.ChildFinishedParams{ID: each})) == nil)
+	})
+}
+
+// Timers.
+func TestTimers(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		r := e.run()
+		settle := e.step(e.q, r.top, "settle", kind("wait"), pending)
+		soon := e.step(e.q, r.top, "soon", kind("wait"), pending)
+		now := val[time.Time](e, e.conn, `SELECT now()`)
+		timer := func(id pgtype.UUID, when time.Time) {
+			must(e.q.StartTimer(e.ctx, db.StartTimerParams{ID: id, Column2: at(when)}))
+		}
+		timer(settle, now.Add(10*time.Minute))
+		timer(soon, now.Add(-time.Second))
+		other, _ := e.engine()
+		tx, q := e.begin(e.conn)
+		due := must(q.DueTimers(e.ctx, 50))
+		e.check("only the due timer is returned", len(due) == 1 && due[0].ID == soon, due)
+		otherTx, otherQ := e.begin(other)
+		e.check("a second clock sees nothing while the first holds it", len(must(otherQ.DueTimers(e.soon(), 50))) == 0)
+		done(otherTx.Commit(e.ctx))
+		must(q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{ID: soon, WaitingFor: text("timer"), Status: "success"}))
+		done(tx.Commit(e.ctx))
+		e.check("the wait step succeeded", e.stepStatus(soon) == "success")
+		e.check("the other is still waiting", e.stepStatus(settle) == "waiting")
+
+		// A loop: its delay, then the next iteration
+		loop := e.step(e.q, r.top, "verify", kind("loop"), pending)
+		must(e.q.StartContainer(e.ctx, db.StartContainerParams{ID: loop}))
+		timer(loop, now.Add(-time.Second))
+		e.check("loop pauses on a timer between iterations", e.waitsFor(loop) == "waiting:timer")
+		must(e.q.StartContainer(e.ctx, db.StartContainerParams{ID: loop}))
+		e.check("and goes back to waiting for the next iteration", e.waitsFor(loop) == "waiting:children")
+	})
+}
+
+// Schedules: two clocks, one start per slot.
+func TestSchedules(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		slot := val[time.Time](e, e.conn, `SELECT date_trunc('minute', now()) - interval '1 minute'`)
+		upsert := func(trigger string, enabled bool, next time.Time) {
+			done(e.q.UpsertSchedule(e.ctx, db.UpsertScheduleParams{WorkflowID: workflow, TriggerID: trigger, Enabled: enabled, NextFireAt: at(next)}))
+		}
+		upsert("nightly", true, slot)
+		upsert("paused", false, slot)
+		upsert("future", true, slot.AddDate(0, 0, 1))
+		connA, _ := e.engine()
+		connB, b := e.engine()
+		ta, qa := e.begin(connA)
+		lockA := must(qa.TryClockLock(e.ctx))
+		dueA := must(qa.DueSchedules(e.ctx, 10))
+		tb, qb := e.begin(connB)
+		lockB := must(qb.TryClockLock(e.ctx))
+		dueB := must(qb.DueSchedules(e.soon(), 10))
+		e.check("first clock gets the lock, second does not", lockA && !lockB)
+		e.check("first clock sees the one due, enabled schedule", len(dueA) == 1 && dueA[0].TriggerID == "nightly", dueA)
+		e.check("second clock sees nothing even if it ignores the lock", len(dueB) == 0, dueB)
+		fire := func(p *db.CreateRunParams) {
+			p.DedupeKey = text("sched:" + workflow + ":nightly:" + slot.UTC().Format(time.RFC3339))
+			p.Lane, p.TriggerID, p.ScheduledFor = "timed", text("nightly"), at(slot)
+		}
+		r1 := must(e.tryRun(qa, fire))
+		done(qa.AdvanceSchedule(e.ctx, db.AdvanceScheduleParams{WorkflowID: workflow, TriggerID: "nightly", NextFireAt: at(slot.AddDate(0, 0, 1)), LastFireAt: at(slot)}))
+		done(ta.Commit(e.ctx))
+		done(tb.Commit(e.ctx))
+		r2 := must(e.tryRun(b, fire))
+		e.check("the slot starts one run", r1 != nil && r2 == nil)
+		e.check("after advancing, nothing is due", len(must(b.DueSchedules(e.ctx, 10))) == 0)
+		e.check("the run records its slot and its actual start, in the timed lane", val[bool](e, e.conn,
+			`SELECT scheduled_for = $2 AND started_at IS NOT NULL AND lane = 'timed' FROM runs WHERE id = $1`, r1.id, slot))
+		e.exec(e.conn, `UPDATE trigger_state SET next_fire_at = now() - interval '1 minute' WHERE trigger_id = 'nightly'`)
+		dueBefore := len(must(b.DueSchedules(e.ctx, 10)))
+		e.exec(e.conn, `UPDATE workflows SET enabled = false WHERE id = $1`, workflow)
+		e.check("a disabled workflow's schedules do not fire", dueBefore == 1 && len(must(b.DueSchedules(e.ctx, 10))) == 0, dueBefore)
+		e.check("two webhooks cannot share a route",
+			e.raises(e.conn, `INSERT INTO trigger_state (workflow_id, trigger_id, type, webhook_method, webhook_path)
+				VALUES ($1, 'h1', 'webhook', 'POST', '/hooks/disk'), ($1, 'h2', 'webhook', 'POST', '/hooks/disk')`, workflow) == uniqueViolation)
+	})
+}
+
+// A concurrency limit of 1: two starts at the same instant.
+func TestConcurrencySlot(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		const single = "single"
+		done(e.q.UpsertWorkflow(e.ctx, single))
+		as := func(status string) func(*db.CreateRunParams) {
+			return func(p *db.CreateRunParams) { p.WorkflowID, p.Status = single, status }
+		}
+		type started struct {
+			id     pgtype.UUID
+			status string
+		}
+		a, _ := e.engine()
+		b, _ := e.engine()
+		var starts []<-chan result[started]
+		for _, c := range []*pgx.Conn{a, b} {
+			starts = append(starts, start(func() (s started, err error) {
+				tx, err := c.Begin(e.ctx)
+				if err != nil {
+					return s, err
+				}
+				defer tx.Rollback(e.ctx)
+				q := db.New(tx)
+				if err := q.LockWorkflow(e.ctx, single); err != nil {
+					return s, err
+				}
+				n, err := q.CountRunningRuns(e.ctx, single)
+				if err != nil {
+					return s, err
+				}
+				s.status = "running"
+				if n > 0 {
+					s.status = "queued"
+				}
+				r, err := e.tryRun(q, as(s.status))
+				if err != nil {
+					return s, err
+				}
+				s.id = r.id
+				time.Sleep(300 * time.Millisecond) // long enough for the other to be waiting
+				return s, tx.Commit(e.ctx)
+			}))
+		}
+		s1, s2 := must(finish(starts[0])), must(finish(starts[1]))
+		if s1.status == "queued" {
+			s1, s2 = s2, s1
+		}
+		e.check("one runs, the other queues", s1.status == "running" && s2.status == "queued", s1, s2)
+		tx, q := e.begin(a)
+		done(q.LockWorkflow(e.ctx, single))
+		must(q.FinishRun(e.ctx, db.FinishRunParams{ID: s1.id, Status: "success"}))
+		next := must(q.NextQueuedRun(e.ctx, single))
+		moved := maybe(q.StartQueuedRun(e.ctx, next))
+		done(tx.Commit(e.ctx))
+		e.check("when the first finishes, the queued run starts", next == s2.id && moved != nil &&
+			val[string](e, e.conn, `SELECT status FROM runs WHERE id = $1`, s2.id) == "running")
+		skipped := must(e.tryRun(e.q, as("skipped")))
+		e.check("a skipped run is recorded as finished",
+			val[bool](e, e.conn, `SELECT finished_at IS NOT NULL FROM runs WHERE id = $1`, skipped.id))
+	})
+}
+
+// Version numbers under concurrent saves.
+func TestVersions(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		const id = "versioned"
+		done(e.q.UpsertWorkflow(e.ctx, id))
+		var saves []<-chan result[int32]
+		for i := range 5 {
+			c, _ := e.engine()
+			saves = append(saves, start(func() (int32, error) {
+				tx, err := c.Begin(e.ctx)
+				if err != nil {
+					return 0, err
+				}
+				defer tx.Rollback(e.ctx)
+				q := db.New(tx)
+				if err := q.LockWorkflow(e.ctx, id); err != nil {
+					return 0, err
+				}
+				v, err := q.InsertWorkflowVersion(e.ctx, db.InsertWorkflowVersionParams{
+					WorkflowID: id, Column2: fmt.Appendf(nil, `{"n": %d}`, i), Sha256: fmt.Sprintf("sha-%d", i), Column4: []byte(`{}`), Column5: e.user,
+				})
+				if err != nil {
+					return 0, err
+				}
+				if err := q.SetCurrentVersion(e.ctx, db.SetCurrentVersionParams{ID: id, CurrentVersionID: int8(v.ID)}); err != nil {
+					return 0, err
+				}
+				return v.Version, tx.Commit(e.ctx)
+			}))
+		}
+		var got []int32
+		for _, s := range saves {
+			got = append(got, must(finish(s)))
+		}
+		slices.Sort(got)
+		e.check("five concurrent saves get versions 1 to 5", slices.Equal(got, []int32{1, 2, 3, 4, 5}), got)
+	})
+}
+
+// Cancelling a run.
+func TestCancel(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		r := e.run()
+		running := e.step(e.q, r.top, "running_one")
+		c := e.claim("w")
+		queued := e.step(e.q, r.top, "queued_one")
+		waits := e.step(e.q, r.top, "pending_one", pending)
+		gated := e.step(e.q, r.top, "gated_one", pending)
+		ask := e.hold(e.q, gated, r, []byte(`{}`))
+		beat := e.heartbeat(c, "w")
+		e.check("heartbeat before the request: no cancel flag", beat != nil && *beat == any(false))
+		tx, q := e.begin(e.conn)
+		requested := maybe(q.RequestCancel(e.ctx, r.id))
+		gone := map[pgtype.UUID]bool{}
+		for _, s := range must(q.CancelOpenSteps(e.ctx, r.id)) {
+			gone[s.ID] = true
+		}
+		done(q.CancelPendingApprovals(e.ctx, r.id))
+		done(q.CancelOpenScopes(e.ctx, r.id))
+		done(tx.Commit(e.ctx))
+		e.check("everything not yet started is cancelled at once",
+			requested != nil && len(gone) == 3 && gone[queued] && gone[waits] && gone[gated], gone)
+		e.check("the pending approval is closed and can no longer be approved",
+			val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, ask) == "canceled" && e.decide(ask, "approved", e.user) == nil)
+		beat = e.heartbeat(c, "w")
+		e.check("the running step is told at its next heartbeat",
+			beat != nil && *beat == any(true) && must(e.q.CountRunningSteps(e.ctx, r.id)) == 1)
+		stopped := maybe(e.q.CancelStep(e.ctx, db.CancelStepParams{ID: running, WorkerID: text("w"), Attempt: c.Attempt}))
+		e.check("the worker reports it stopped", stopped != nil && e.stepStatus(running) == "canceled")
+		e.check("nothing from the run can be claimed", e.claim("w") == nil)
+		e.check("with no step left running, the run is finished as canceled",
+			must(e.q.CountRunningSteps(e.ctx, r.id)) == 0 &&
+				maybe(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "canceled"})) != nil &&
+				val[string](e, e.conn, `SELECT status FROM scopes WHERE id = $1`, r.top.id) == "canceled")
+		e.check("a second cancel request returns no row", maybe(e.q.RequestCancel(e.ctx, r.id)) == nil)
+		e.check("IsCancelRequested agrees", must(e.q.IsCancelRequested(e.ctx, r.id)) == any(true))
+	})
+}
+
+// Agent budget accounting.
+func TestAgentUsage(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		number := func(s string) (n pgtype.Numeric) {
+			done(n.Scan(s))
+			return n
+		}
+		r := e.run()
+		agent := e.step(e.q, r.top, "triage", kind("agent"), pending)
+		must(e.q.StartContainer(e.ctx, db.StartContainerParams{ID: agent, ExpectedChildren: count(1)}))
+		talk := e.scope(e.q, r, agent, "triage", nil)
+		for i, turn := range []struct {
+			in, out int64
+			cost    string
+		}{{1200, 300, "0.004500"}, {1800, 150, "0.005100"}} {
+			key := fmt.Sprintf("turn_%d", i+1)
+			e.step(e.q, talk, key, path("triage/"+key), kind("model_turn"), rerunSafe)
+			p := completion(e.claim("w"), "w", `{"role": "assistant"}`)
+			p.TokensIn, p.TokensOut, p.CostUsd = int8(turn.in), int8(turn.out), number(turn.cost)
+			must(e.q.CompleteStep(e.ctx, p))
+			key = fmt.Sprintf("call_%d_1", i+1)
+			e.step(e.q, talk, key, path("triage/"+key), kind("tool_call"))
+			e.complete(e.claim("w"), "w", `{"stdout": ""}`)
+		}
+		u := must(e.q.AgentUsage(e.ctx, talk.id))
+		e.check("turns, tool calls, tokens and cost add up",
+			reflect.DeepEqual(u, db.AgentUsageRow{Turns: 2, ToolCalls: 2, Tokens: 3450, CostUsd: number("0.009600")}), u)
+		var order []string
+		for _, s := range must(e.q.ListStepsInScope(e.ctx, talk.id)) {
+			order = append(order, s.StepKey)
+		}
+		e.check("the conversation reads back in order", slices.Equal(order, []string{"turn_1", "call_1_1", "turn_2", "call_2_1"}), order)
+		e.check("paths are unique across the whole run",
+			code(e.q.InsertStep(e.ctx, newStep(r.top, "dup", path("triage/turn_1"), pending))) == uniqueViolation)
+	})
+}
+
+// The outbox for pings.
+func TestNotifications(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		for i := range 6 {
+			done(e.q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "worker_lost", Column2: fmt.Appendf(nil, `{"n": %d}`, i)}))
+		}
+		claim := func(q *db.Queries, n int32, lease time.Duration) (ids []int64, tries []int32) {
+			for _, p := range must(q.ClaimNotifications(e.soon(), db.ClaimNotificationsParams{Limit: n, Column2: span(lease)})) {
+				ids, tries = append(ids, p.ID), append(tries, p.Attempts)
+			}
+			slices.Sort(ids)
+			return ids, tries
+		}
+		a, _ := e.engine()
+		_, qb := e.engine()
+		tx, qa := e.begin(a)
+		idsA, _ := claim(qa, 4, time.Minute)
+		idsB, _ := claim(qb, 4, time.Minute)
+		done(tx.Commit(e.ctx))
+		overlap := slices.ContainsFunc(idsA, func(id int64) bool { return slices.Contains(idsB, id) })
+		e.check("two senders take different rows", len(idsA) == 4 && len(idsB) == 2 && !overlap, idsA, idsB)
+		leased, _ := claim(e.q, 10, time.Minute)
+		e.check("claimed rows are not handed out again while leased", len(leased) == 0, leased)
+		done(e.q.MarkNotificationSent(e.ctx, idsA[0]))
+		second := idsA[1]
+		fail := func() {
+			done(e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("discord 503"), Column3: span(0), Column4: 3}))
+		}
+		fail()
+		again, tries := claim(e.q, 10, time.Minute)
+		e.check("a failed send comes back for another try; a sent one does not",
+			slices.Equal(again, []int64{second}) && tries[0] == 2, again, tries)
+		fail()
+		claim(e.q, 10, time.Minute)
+		fail()
+		left, _ := claim(e.q, 10, 0)
+		e.check("after the last attempt it is marked failed and left alone",
+			val[string](e, e.conn, `SELECT status FROM notifications WHERE id = $1`, second) == "failed" && len(left) == 0, left)
+		e.exec(e.conn, `UPDATE notifications SET next_attempt_at = now() - interval '1 second' WHERE status = 'pending'`)
+		due, _ := claim(e.q, 10, time.Minute)
+		e.check("a lease that runs out makes the row due again (sender died mid-send)", len(due) == 4, due)
+	})
+}
+
+// The worker registry.
+func TestWorkers(t *testing.T) {
+	t.Parallel()
+	scenario(t, func(e *env) {
+		const id = "box-1:4242"
+		register := func(pid int32, version string, lanes ...string) {
+			done(e.q.RegisterWorker(e.ctx, db.RegisterWorkerParams{ID: id, Hostname: "box", Pid: count(pid), EngineVersion: version, Column5: lanes}))
+		}
+		register(4242, "0.1.0", "default", "timed")
+		register(4243, "0.1.1", "timed")
+		done(e.q.WorkerSeen(e.ctx, id))
+		e.check("registering again updates the row", val[bool](e, e.conn,
+			`SELECT pid = 4243 AND engine_version = '0.1.1' AND lanes = '{timed}' AND stopped_at IS NULL FROM workers WHERE id = $1`, id))
+		done(e.q.WorkerStopped(e.ctx, id))
+		e.check("a clean stop is recorded", val[bool](e, e.conn, `SELECT stopped_at IS NOT NULL FROM workers WHERE id = $1`, id))
+	})
+}
