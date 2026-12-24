@@ -8,14 +8,18 @@ require (
 )
 
 require (
+	github.com/PixlHead/patchbay/sdk v0.0.0 // indirect
+	github.com/expr-lang/expr v1.18.2 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/pgx/v5 v5.13.0 // indirect
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )
 
 // The modules of this repository are never published on their own.
 replace (
 	github.com/PixlHead/patchbay/core => ../../core
+	github.com/PixlHead/patchbay/sdk => ../../sdk
 	github.com/PixlHead/patchbay/spec => ../../spec
 )
