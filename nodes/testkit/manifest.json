@@ -1,0 +1,57 @@
+{
+  "manifest_version": "v1alpha1",
+  "module": "testkit",
+  "version": "0.1.0",
+  "title": "Test kit",
+  "description": "Nodes for the engine's own tests. They need no network. Only a build with the tag testkit has them.",
+  "nodes": [
+    {
+      "name": "echo",
+      "title": "Echo",
+      "description": "Returns its parameters as its output.",
+      "params": { "type": "object" },
+      "output": { "type": "object" },
+      "capabilities": [],
+      "idempotency": "safe"
+    },
+    {
+      "name": "fail",
+      "title": "Fail",
+      "description": "Fails with the error it is given.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "code": { "type": "string", "title": "Error code", "default": "failed" },
+          "message": { "type": "string", "title": "Message", "default": "failed as asked" },
+          "retryable": { "type": "boolean", "title": "Retryable", "default": false }
+        }
+      },
+      "capabilities": [],
+      "idempotency": "safe"
+    },
+    {
+      "name": "sleep",
+      "title": "Sleep",
+      "description": "Waits for a while, or until it is cancelled.",
+      "params": {
+        "type": "object",
+        "required": ["for"],
+        "additionalProperties": false,
+        "properties": {
+          "for": { "type": "string", "title": "How long", "description": "A whole number and a unit, such as 250ms or 5s.", "pattern": "^[1-9][0-9]*(ms|s|m|h|d)$" }
+        }
+      },
+      "capabilities": [],
+      "idempotency": "safe"
+    },
+    {
+      "name": "crash",
+      "title": "Crash",
+      "description": "Ends the whole worker at once, as a crash would. Every step on that worker is lost.",
+      "params": { "type": "object", "additionalProperties": false },
+      "capabilities": [],
+      "idempotency": "unsafe"
+    }
+  ]
+}

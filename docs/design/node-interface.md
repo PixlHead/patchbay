@@ -1,22 +1,22 @@
 # The node interface
 
-Design note for M2, as of 23 December 2026. **Waiting for the owner's approval.** Nothing in it is built.
+Design note for M2, as of 24 December 2026. The owner has approved it, with the changes under `spec/`. The build is split over several sessions; [the status page](../STATUS.md) says what is done.
 
 A node is a Go function. It receives one typed value holding its parameters, its credentials, an idempotency key and a log, and it returns a typed output or an error. Its manifest sits next to it in the same module. The engine checks at start-up that the two agree, and does everything else: defaults, validation, decryption, time limits, retries, and keeping secrets out of the database.
 
-## Your decisions
+## The owner's decisions
 
-Approving this note approves the choices in [Chosen and rejected](#chosen-and-rejected). Three things also need a change under `spec/`. The exact changes are in [m2-node-interface.patch](m2-node-interface.patch), which is **not applied**. The owner's answers are provisional until they are confirmed against the patch.
+The owner approved this note, and with it the choices in [Chosen and rejected](#chosen-and-rejected). Three things also needed a change under `spec/`. The exact changes are in [m2-node-interface.patch](m2-node-interface.patch), which the owner approved as written and which is now applied.
 
-| # | Question | Proposed | Provisional answer |
+| # | Question | Proposed | Answer |
 | --- | --- | --- | --- |
-| 1 | `queries.sql` has no statement for credentials or step logs. May M2 add some? | Six statements, listed under [The store](#the-store) and [The log](#the-log) | Yes, in principle |
+| 1 | `queries.sql` has no statement for credentials or step logs. May M2 add some? | Six statements, listed under [The store](#the-store) and [The log](#the-log) | Yes |
 | 2 | `ssh.exec` has no way to know a server's host key, so it could not tell the real server from an impostor. Where should the key come from? | A required field `known_hosts` in the credential type `ssh.key`. Workflows do not change, because they only name the credential | Yes |
 | 3 | A command can print more than the engine should store. What should `ssh.exec` do then? | Keep the first 256 KiB of each stream and say so in a new output field, `truncated`. Without the field, a workflow could not tell that the output is incomplete | Yes |
 
 Questions 2 and 3 change `spec/examples/ssh.manifest.json`. `truncated` is in every result, so it is a required output field.
 
-The patch is applied in the first commit of the M2 build, together with the generated code from `make generate`, the calls to the new statements in `TestEveryStatement`, and their checks on a real Postgres.
+The patch was applied together with the generated code from `make generate`, the calls to the new statements in `TestEveryStatement`, and their checks on a real Postgres in `core/internal/db/credentials_test.go`.
 
 ## The Go interface
 

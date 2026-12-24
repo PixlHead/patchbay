@@ -127,6 +127,22 @@ func TestEveryStatement(t *testing.T) {
 	ok(err)
 	equal("version with a layout", laidOut, version.ID)
 
+	// Credentials
+	sealed, err := q.InsertCredential(ctx, db.InsertCredentialParams{Name: "ops_ssh", Type: "ssh.key", Ciphertext: []byte{0, 1, 255}, KeyID: "k1", CreatedBy: user})
+	ok(err)
+	credential, err := q.GetCredential(ctx, "ops_ssh")
+	ok(err)
+	equal("credential", credential, db.GetCredentialRow{ID: sealed, Name: "ops_ssh", Type: "ssh.key", Ciphertext: []byte{0, 1, 255}, KeyID: "k1"})
+	renewed, err := q.UpdateCredential(ctx, db.UpdateCredentialParams{ID: sealed, Ciphertext: []byte{2}, KeyID: "k2", Column4: true})
+	ok(err)
+	equal("updated credential", renewed, db.UpdateCredentialRow{Name: "ops_ssh", Type: "ssh.key"})
+	credentials, err := q.ListCredentials(ctx)
+	ok(err)
+	equal("credentials", credentials, []db.ListCredentialsRow{{ID: sealed, Name: "ops_ssh", Type: "ssh.key", Ciphertext: []byte{2}, KeyID: "k2"}})
+	deleted, err := q.DeleteCredential(ctx, "ops_ssh")
+	ok(err)
+	equal("deleted credential", deleted, db.DeleteCredentialRow{ID: sealed, Type: "ssh.key", KeyID: "k2"})
+
 	// Starting a run
 	slot := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
 	newRun := func(status, dedupe string) (pgtype.UUID, error) {
@@ -187,6 +203,10 @@ func TestEveryStatement(t *testing.T) {
 	beat, err := q.Heartbeat(ctx, db.HeartbeatParams{ID: df, WorkerID: text("w1"), Attempt: 1})
 	ok(err)
 	equal("cancel requested", beat, false)
+	ok(q.InsertStepLogs(ctx, db.InsertStepLogsParams{Column1: df, Column2: 1, Column3: []string{"stdout", "engine"}, Column4: []string{"/dev/sda1 40%", "done"}}))
+	var logged []string
+	ok(conn.QueryRow(ctx, `SELECT array_agg(attempt || ' ' || stream || ' ' || line ORDER BY id) FROM step_logs WHERE step_id = $1`, df).Scan(&logged))
+	equal("step logs", logged, []string{"1 stdout /dev/sda1 40%", "1 engine done"})
 	done, err := q.CompleteStep(ctx, db.CompleteStepParams{ID: df, WorkerID: text("w1"), Attempt: 1, Output: []byte(`{"exit_code": 0}`)})
 	ok(err)
 	equal("completed step", done, db.CompleteStepRow{ScopeID: top, RunID: run, Path: "df"})

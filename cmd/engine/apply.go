@@ -7,12 +7,13 @@ import (
 
 	"github.com/PixlHead/patchbay/core/migrate"
 	"github.com/PixlHead/patchbay/core/save"
+	"github.com/PixlHead/patchbay/sdk"
 	"github.com/jackc/pgx/v5"
 )
 
 // runApply checks one definition and saves it. It signs in as wf_engine only (D11).
-func runApply(ctx context.Context, args []string, getenv func(string) string, out io.Writer) error {
-	f, err := readFile("apply", args)
+func runApply(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
+	f, err := readFile("apply", modules, args)
 	if err != nil {
 		return err
 	}

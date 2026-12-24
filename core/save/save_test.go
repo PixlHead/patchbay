@@ -16,6 +16,7 @@ import (
 	"github.com/PixlHead/patchbay/core/migrate"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/testdb"
+	"github.com/PixlHead/patchbay/core/testnodes"
 	"github.com/PixlHead/patchbay/spec"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -34,12 +35,8 @@ type env struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 	t.Parallel()
-	nodes, err := catalog.Load(spec.FS, "examples")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg := testdb.New(t)
-	return &env{t, cfg, testdb.Engine(t, cfg), nodes}
+	return &env{t, cfg, testdb.Engine(t, cfg), testnodes.Catalog(t)}
 }
 
 func (e *env) trySave(db save.Database, doc string) (save.Result, error) {

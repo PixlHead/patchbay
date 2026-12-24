@@ -9,11 +9,17 @@
       "title": "SSH private key",
       "schema": {
         "type": "object",
-        "required": ["private_key"],
+        "required": ["private_key", "known_hosts"],
         "additionalProperties": false,
         "properties": {
           "private_key": { "type": "string", "title": "Private key (PEM)" },
-          "passphrase": { "type": "string", "title": "Passphrase" }
+          "passphrase": { "type": "string", "title": "Passphrase" },
+          "known_hosts": {
+            "type": "string",
+            "title": "Known hosts",
+            "description": "The servers' public host keys, as lines of an OpenSSH known_hosts file. A connection to a host that is not listed, or that shows another key, is refused.",
+            "minLength": 1
+          }
         }
       }
     }
@@ -36,11 +42,12 @@
       },
       "output": {
         "type": "object",
-        "required": ["exit_code", "stdout", "stderr"],
+        "required": ["exit_code", "stdout", "stderr", "truncated"],
         "properties": {
           "exit_code": { "type": "integer" },
           "stdout": { "type": "string" },
-          "stderr": { "type": "string" }
+          "stderr": { "type": "string" },
+          "truncated": { "type": "boolean", "description": "True when stdout or stderr was longer than the node keeps, so its end is missing." }
         }
       },
       "credentials": { "key": "key" },

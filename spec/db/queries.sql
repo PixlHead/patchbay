@@ -30,6 +30,9 @@
 --                      and the same follow-up as "Report a result"
 --   Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
 --                      and AdvanceSchedule
+--   Credentials        InsertCredential, UpdateCredential or DeleteCredential, and AppendEvent.
+--                      To move every credential to a new key: ListCredentials, then
+--                      UpdateCredential and AppendEvent for each, all in one transaction
 --
 -- Rules for the code that calls these
 --   * A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
@@ -135,6 +138,52 @@ RETURNING trigger_id;
 SELECT workflow_id, trigger_id, enabled
 FROM trigger_state
 WHERE type = 'webhook' AND webhook_method = $1 AND webhook_path = $2;
+
+
+-- =====================================================================
+-- Credentials
+-- The engine encrypts and decrypts. The database only ever sees ciphertext.
+-- =====================================================================
+
+-- name: InsertCredential :one
+-- Returns no row when the name is taken.
+-- $1 name, $2 type, $3 ciphertext, $4 key id, $5 user id
+INSERT INTO credentials (name, type, ciphertext, key_id, created_by)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (name) DO NOTHING
+RETURNING id;
+
+-- name: GetCredential :one
+-- Read by a worker just before each attempt, and by the command that replaces a value.
+-- $1 name
+SELECT id, name, type, ciphertext, key_id
+FROM credentials
+WHERE name = $1;
+
+-- name: ListCredentials :many
+-- Every credential, locked, for encrypting them again with another key. Without the
+-- lock, a value replaced at the same moment could be overwritten with the old one.
+SELECT id, name, type, ciphertext, key_id
+FROM credentials
+ORDER BY name
+FOR UPDATE;
+
+-- name: UpdateCredential :one
+-- By id, so that a credential deleted and added again under the same name is left
+-- alone. No row means it is gone.
+-- $1 id, $2 ciphertext, $3 key id, $4 whether the value changed, not only the key
+UPDATE credentials
+SET ciphertext = $2,
+    key_id     = $3,
+    rotated_at = CASE WHEN $4::boolean THEN now() ELSE rotated_at END
+WHERE id = $1
+RETURNING name, type;
+
+-- name: DeleteCredential :one
+-- $1 name
+DELETE FROM credentials
+WHERE name = $1
+RETURNING id, type, key_id;
 
 
 -- =====================================================================
@@ -391,6 +440,14 @@ SET status = 'failed', waiting_for = NULL, finished_at = now(), last_ping = NULL
 FROM overdue
 WHERE s.id = overdue.id
 RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind;
+
+-- name: InsertStepLogs :exec
+-- Stores a batch of lines in the order given. The two arrays have the same length: the
+-- first line belongs to the first stream, and so on. In a transaction of its own, since
+-- step logs are not part of the audit log.
+-- $1 step id, $2 attempt, $3 streams (stdout | stderr | engine), $4 lines
+INSERT INTO step_logs (step_id, attempt, stream, line)
+SELECT $1::uuid, $2::integer, unnest($3::text[]), unnest($4::text[]);
 
 
 -- =====================================================================

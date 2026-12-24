@@ -1,8 +1,8 @@
 # Status
 
-As of 23 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 24 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0 is merged. M1 is complete on branch `m1-saving`, which is not merged yet. M2 waits at its design gate.
+**Where things stand:** M0 and M1 are merged. The first part of M2, the SDK, is complete on branch `m2-sdk`, which is not merged yet. Until the ssh and discord nodes are built, the normal binary has no nodes and refuses workflows that use one.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -16,5 +16,6 @@ As of 23 December 2026. Each session writes its own report in `docs/status/` and
 | M1 | [m1-saving-design.md](status/m1-saving-design.md) | The design of saving |
 | M1 | [m1-saving.md](status/m1-saving.md) | Saving, `engine apply`, and M1's whole "Done when" list |
 | M2 | [m2-design.md](status/m2-design.md) | The design of the node interface |
+| M2 | [m2-sdk.md](status/m2-sdk.md) | The SDK, the start-up checks, the testkit nodes, `engine nodes`, and the SQL for credentials and step logs |
 
-**Next:** review and merge `m1-saving`. Then M2 can be built, once the owner approves [its design note](design/node-interface.md) and patch.
+**Next:** review and merge `m2-sdk`. What is left of M2: the credentials store, `nodes/ssh` and `nodes/discord`, as [the design note](design/node-interface.md) describes them.
