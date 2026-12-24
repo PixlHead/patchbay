@@ -1,0 +1,50 @@
+{
+  "manifest_version": "v1alpha1",
+  "module": "discord",
+  "version": "0.1.0",
+  "title": "Discord",
+  "description": "Post messages to Discord channels from a workflow. Separate from the engine's own approval notifier, which uses its own credential.",
+  "credential_types": {
+    "webhook": {
+      "title": "Channel webhook",
+      "schema": {
+        "type": "object",
+        "required": ["url"],
+        "additionalProperties": false,
+        "properties": {
+          "url": { "type": "string", "format": "uri", "title": "Webhook URL" }
+        }
+      }
+    }
+  },
+  "nodes": [
+    {
+      "name": "send_message",
+      "title": "Send message",
+      "description": "Posts a text message to the channel behind a webhook.",
+      "params": {
+        "type": "object",
+        "required": ["content"],
+        "additionalProperties": false,
+        "properties": {
+          "content": { "type": "string", "title": "Message", "minLength": 1, "maxLength": 2000 },
+          "username": { "type": "string", "title": "Display name", "description": "Overrides the webhook's default name." }
+        }
+      },
+      "output": {
+        "type": "object",
+        "required": ["message_id"],
+        "properties": {
+          "message_id": { "type": "string" }
+        }
+      },
+      "credentials": { "webhook": "webhook" },
+      "capabilities": ["net.outbound", "message.send"],
+      "idempotency": "unsafe",
+      "default_timeout": "15s",
+      "agent_tool": true,
+      "ui": { "category": "Messaging", "icon": "message" }
+    }
+  ],
+  "ui": { "color": "#5865f2" }
+}
