@@ -11,37 +11,44 @@ import (
 	"syscall"
 
 	"github.com/PixlHead/patchbay/core/migrate"
+	"github.com/PixlHead/patchbay/sdk"
 	"github.com/PixlHead/patchbay/spec"
 )
 
 const usage = `usage: engine <command>
 
 commands:
-  migrate                              create the roles and the database if needed, then apply the SQL files that have not run
-  validate [--manifests <dir>] <file>  check a workflow definition and list everything wrong with it
-  apply [--manifests <dir>] <file>     check a workflow definition and save it
+  migrate          create the roles and the database if needed, then apply the SQL files that have not run
+  nodes            list the nodes in this build and what each is able to do
+  validate <file>  check a workflow definition and list everything wrong with it
+  apply <file>     check a workflow definition and save it
 `
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Getenv, os.Stdout); err != nil {
+	if err := run(ctx, modules(), os.Args[1:], os.Getenv, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "engine:", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, getenv func(string) string, out io.Writer) error {
+// run does what the arguments say. modules are the node modules to offer.
+func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
 	switch command, args := args[0], args[1:]; command {
 	case "migrate":
 		return runMigrate(ctx, args, getenv, out)
+	case "nodes":
+		if len(args) == 0 {
+			return runNodes(modules, out)
+		}
 	case "validate":
-		return runValidate(args, out)
+		return runValidate(modules, args, out)
 	case "apply":
-		return runApply(ctx, args, getenv, out)
+		return runApply(ctx, modules, args, getenv, out)
 	}
 	return errors.New(usage)
 }

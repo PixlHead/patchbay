@@ -7,15 +7,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/internal/schemas"
+	"github.com/PixlHead/patchbay/core/testnodes"
+	"github.com/PixlHead/patchbay/sdk"
 	"github.com/PixlHead/patchbay/spec"
 )
 
-// testNodes adds nodes to the example manifests: one that may be retried, one that
+// testNodes adds nodes to the examples: one that may be retried, one that
 // agents may not use, and one with rules about several parameters at once.
 const testNodes = `{
   "manifest_version": "v1alpha1", "module": "test", "version": "0.1.0", "title": "Test",
@@ -32,25 +33,11 @@ func specExample(name string) ([]byte, error) {
 	return spec.FS.ReadFile("examples/" + name + ".workflow.json")
 }
 
-func loadNodes() (*catalog.Catalog, error) {
-	files := fstest.MapFS{"test.manifest.json": {Data: []byte(testNodes)}}
-	for _, name := range []string{"ssh.manifest.json", "discord.manifest.json"} {
-		b, err := spec.FS.ReadFile("examples/" + name)
-		if err != nil {
-			return nil, err
-		}
-		files[name] = &fstest.MapFile{Data: b}
-	}
-	return catalog.Load(files, ".")
-}
-
-func nodes(t *testing.T) *catalog.Catalog {
+func nodes(t testing.TB) *catalog.Catalog {
 	t.Helper()
-	c, err := loadNodes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c
+	return testnodes.Catalog(t, sdk.Module{Manifest: []byte(testNodes), Nodes: map[string]sdk.Node{
+		"get": testnodes.Idle[sdk.None](), "one_of": testnodes.Idle[sdk.None](),
+	}})
 }
 
 func example(t *testing.T, name string) []byte {

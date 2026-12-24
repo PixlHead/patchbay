@@ -43,8 +43,10 @@ generate:
 generate-check:
 	$(SQLC) diff
 
+# Once for each of the two builds. The tag testkit adds the nodes for the engine's own tests.
 vet:
 	go vet work
+	go vet -tags testkit work
 
 test: db-up
-	go test -count=1 work
+	go test -count=1 -tags testkit work

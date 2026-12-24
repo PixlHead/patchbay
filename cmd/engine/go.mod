@@ -4,12 +4,13 @@ go 1.27.0
 
 require (
 	github.com/PixlHead/patchbay/core v0.0.0
+	github.com/PixlHead/patchbay/nodes/testkit v0.0.0
+	github.com/PixlHead/patchbay/sdk v0.0.0
 	github.com/PixlHead/patchbay/spec v0.0.0
 	github.com/jackc/pgx/v5 v5.13.0
 )
 
 require (
-	github.com/PixlHead/patchbay/sdk v0.0.0 // indirect
 	github.com/expr-lang/expr v1.18.2 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
@@ -20,6 +21,7 @@ require (
 // The modules of this repository are never published on their own.
 replace (
 	github.com/PixlHead/patchbay/core => ../../core
+	github.com/PixlHead/patchbay/nodes/testkit => ../../nodes/testkit
 	github.com/PixlHead/patchbay/sdk => ../../sdk
 	github.com/PixlHead/patchbay/spec => ../../spec
 )

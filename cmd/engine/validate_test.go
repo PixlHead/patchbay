@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PixlHead/patchbay/core/testnodes"
 	"github.com/PixlHead/patchbay/spec"
 )
 
@@ -22,7 +23,7 @@ func writeFile(t *testing.T, dir, name string, b []byte) string {
 func validate(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var out strings.Builder
-	err := run(t.Context(), append([]string{"validate"}, args...), func(string) string { return "" }, &out)
+	err := run(t.Context(), testnodes.Examples(), append([]string{"validate"}, args...), func(string) string { return "" }, &out)
 	return out.String(), err
 }
 
@@ -51,21 +52,26 @@ func TestValidateCommand(t *testing.T) {
 	}
 }
 
-func TestValidateWithOtherManifests(t *testing.T) {
+// A build without nodes can still check a workflow that uses none.
+func TestValidateWithoutNodes(t *testing.T) {
 	dir := t.TempDir()
-	flow := writeFile(t, dir, "flow.json", specFile(t, "minimal.workflow.json"))
-	writeFile(t, dir, "ssh.manifest.json", specFile(t, "ssh.manifest.json"))
-	out, err := validate(t, "--manifests", dir, flow)
-	if err == nil || out != "greet: node: node: there is no node \"discord.send_message\"\n" {
+	validate := func(content []byte) (string, error) {
+		var out strings.Builder
+		err := run(t.Context(), nil, []string{"validate", writeFile(t, dir, "flow.json", content)}, noEnv, &out)
+		return out.String(), err
+	}
+	out, err := validate([]byte(`{"schema_version": "v1alpha1", "id": "pause", "steps": [{"id": "a", "type": "wait", "for": "5m"}]}`))
+	if err != nil || out != "flow.json is valid: workflow pause, checked against no nodes\n" {
 		t.Errorf("printed %q, error %v", out, err)
 	}
-	if _, err := validate(t, "--manifests", t.TempDir(), flow); err == nil || !strings.Contains(err.Error(), "no *.manifest.json files") {
-		t.Errorf("an empty directory: %v", err)
+	out, err = validate(specFile(t, "minimal.workflow.json"))
+	if err == nil || out != "greet: node: node: there is no node \"discord.send_message\"\n" {
+		t.Errorf("printed %q, error %v", out, err)
 	}
 }
 
 func TestValidateUsage(t *testing.T) {
-	for _, args := range [][]string{nil, {"a.json", "b.json"}, {"--nope", "a.json"}} {
+	for _, args := range [][]string{nil, {"a.json", "b.json"}, {"--manifests", "spec/examples", "a.json"}, {"--manifests=spec/examples", "a.json"}} {
 		if _, err := validate(t, args...); err == nil || !strings.Contains(err.Error(), "usage: engine") {
 			t.Errorf("%v: %v", args, err)
 		}

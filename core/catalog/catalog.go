@@ -1,19 +1,26 @@
-// Package catalog holds the node manifests that definitions are checked against.
+// Package catalog holds the nodes that are part of this build of the engine, with the
+// manifests that definitions are checked against.
 package catalog
 
 import (
+	"errors"
 	"fmt"
-	"io/fs"
-	"path"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/PixlHead/patchbay/core/internal/schemas"
+	"github.com/PixlHead/patchbay/sdk"
 	"github.com/PixlHead/patchbay/sdk/manifest"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 )
 
 // Node is one node as a workflow names it.
 type Node struct {
 	manifest.Node
-	Ref string // module.node, for example ssh.exec
+	Ref  string   // module.node, for example ssh.exec
+	Func sdk.Node // runs it
 }
 
 // Catalog is the set of nodes a definition may use.
@@ -28,73 +35,155 @@ func (c *Catalog) Node(ref string) (Node, bool) {
 	return n, ok
 }
 
+// Nodes returns every node, sorted by reference.
+func (c *Catalog) Nodes() []Node {
+	var all []Node
+	for _, ref := range slices.Sorted(maps.Keys(c.nodes)) {
+		all = append(all, c.nodes[ref])
+	}
+	return all
+}
+
 // Modules returns the version of every module, by name.
 func (c *Catalog) Modules() map[string]string { return c.modules }
 
-// Load reads every *.manifest.json file in a directory.
-func Load(fsys fs.FS, dir string) (*Catalog, error) {
-	files, err := fs.Glob(fsys, path.Join(dir, "*.manifest.json"))
-	if err != nil {
-		return nil, err
-	}
-	if len(files) == 0 {
-		return nil, fmt.Errorf("no *.manifest.json files in %s", dir)
-	}
+// reserved is kept for secrets that belong to no node.
+const reserved = "engine"
+
+// New checks the modules and makes a catalog of them. The error lists everything that is
+// wrong, one line each, with the module and the node.
+func New(modules ...sdk.Module) (*Catalog, error) {
 	c := &Catalog{nodes: map[string]Node{}, modules: map[string]string{}}
-	for _, name := range files {
-		b, err := fs.ReadFile(fsys, name)
-		if err != nil {
-			return nil, err
+	var faults []error
+	for i, m := range modules {
+		name, found := c.add(m)
+		if name == "" {
+			name = fmt.Sprintf("number %d in the list", i+1)
 		}
-		if err := c.add(b); err != nil {
-			return nil, fmt.Errorf("%s: %w", path.Base(name), err)
+		for _, f := range found {
+			faults = append(faults, fmt.Errorf("module %s: %w", name, f))
 		}
+	}
+	if len(faults) > 0 {
+		return nil, errors.Join(faults...)
 	}
 	return c, nil
 }
 
-// add checks one manifest: first against the schema, then for what the schema
-// leaves to the engine.
-func (c *Catalog) add(b []byte) error {
+// add checks one module and adds its nodes. The name is empty when the manifest has none
+// that can be read.
+func (c *Catalog) add(module sdk.Module) (name string, faults []error) {
+	fault := func(format string, args ...any) { faults = append(faults, fmt.Errorf(format, args...)) }
+
+	// First against the schema. Nothing else can be trusted before that passes.
 	var doc any
-	if err := schemas.Decode(b, &doc); err != nil {
-		return err
+	if err := schemas.Decode(module.Manifest, &doc); err != nil {
+		fault("the manifest: %w", err)
+		return "", faults
+	}
+	if d, ok := doc.(map[string]any); ok {
+		name, _ = d["module"].(string)
 	}
 	if err := schemas.Manifest().Schema.Validate(doc); err != nil {
-		return err
+		for _, text := range explain(err) {
+			fault("the manifest: %s", text)
+		}
+		return name, faults
 	}
 	var m manifest.Manifest
-	if err := schemas.Decode(b, &m); err != nil {
-		return err
+	if err := schemas.Decode(module.Manifest, &m); err != nil {
+		fault("the manifest: %w", err)
+		return name, faults
 	}
-	if _, taken := c.modules[m.Module]; taken {
-		return fmt.Errorf("the module %s is already loaded", m.Module)
+
+	// Then for what the schema leaves to the engine.
+	if name == reserved {
+		fault("the name is reserved for the engine")
 	}
-	for name, t := range m.CredentialTypes {
-		if _, err := schemas.Compile(t.Schema); err != nil {
-			return fmt.Errorf("the schema of credential type %s: %w", name, err)
+	if _, taken := c.modules[name]; taken {
+		fault("another module has the same name")
+	}
+	c.modules[name] = m.Version
+	compile := func(what string, schema map[string]any) {
+		if _, err := schemas.Compile(schema); err != nil {
+			for _, text := range explain(err) {
+				fault("%s: %s", what, text)
+			}
 		}
 	}
+	for _, secret := range slices.Sorted(maps.Keys(m.CredentialTypes)) {
+		schema := m.CredentialTypes[secret].Schema
+		compile("the schema of the credential type "+secret, schema)
+		properties, _ := schema["properties"].(map[string]any)
+		for _, field := range slices.Sorted(maps.Keys(properties)) {
+			if p, _ := properties[field].(map[string]any); p["type"] != "string" {
+				fault("the field %q of the credential type %s must have the type string", field, secret)
+			}
+		}
+	}
+	declared := map[string]bool{}
 	for _, n := range m.Nodes {
-		ref := m.Module + "." + n.Name
-		if _, taken := c.nodes[ref]; taken {
-			return fmt.Errorf("two nodes are named %s", n.Name)
+		if declared[n.Name] {
+			fault("two nodes are named %s", n.Name)
+			continue
 		}
-		if _, err := schemas.Compile(n.Params); err != nil {
-			return fmt.Errorf("the params of %s: %w", n.Name, err)
-		}
+		declared[n.Name] = true
+		compile(n.Name+": the params", n.Params)
 		if n.Output != nil {
-			if _, err := schemas.Compile(n.Output); err != nil {
-				return fmt.Errorf("the output of %s: %w", n.Name, err)
+			compile(n.Name+": the output", n.Output)
+		}
+		for _, slot := range slices.Sorted(maps.Keys(n.Credentials)) {
+			if secret := n.Credentials[slot]; m.CredentialTypes[secret].Schema == nil {
+				fault("%s: the credential slot %q uses the type %q, which the module does not declare", n.Name, slot, secret)
 			}
 		}
-		for slot, kind := range n.Credentials {
-			if _, known := m.CredentialTypes[kind]; !known {
-				return fmt.Errorf("%s: the credential slot %s uses the type %s, which the module does not declare", n.Name, slot, kind)
+		// And against the Go code.
+		run, ok := module.Nodes[n.Name]
+		if !ok {
+			fault("%s: the manifest has this node, but the Go code does not", n.Name)
+			continue
+		}
+		if err := run.Check(n, m.CredentialTypes); err != nil {
+			for text := range strings.Lines(err.Error()) {
+				fault("%s: %s", n.Name, strings.TrimSpace(text))
 			}
 		}
-		c.nodes[ref] = Node{Node: n, Ref: ref}
+		ref := name + "." + n.Name
+		c.nodes[ref] = Node{Node: n, Ref: ref, Func: run}
 	}
-	c.modules[m.Module] = m.Version
-	return nil
+	for _, extra := range slices.Sorted(maps.Keys(module.Nodes)) {
+		if !declared[extra] {
+			fault("%s: the Go code has this node, but the manifest does not", extra)
+		}
+	}
+	return name, faults
+}
+
+// explain writes each error of the validator on one line, with its place.
+func explain(err error) []string {
+	var found []string
+	var walk func(e *jsonschema.ValidationError)
+	walk = func(e *jsonschema.ValidationError) {
+		_, oneOf := e.ErrorKind.(*kind.OneOf)
+		if len(e.Causes) > 0 && !oneOf { // of a list of choices, each one that does not fit is a cause
+			for _, c := range e.Causes {
+				walk(c)
+			}
+			return
+		}
+		text := schemas.Text(e)
+		if oneOf {
+			text = "the value is not one of those allowed"
+		}
+		found = append(found, fmt.Sprintf("/%s: %s", strings.Join(e.InstanceLocation, "/"), text))
+	}
+	if s, ok := errors.AsType[*jsonschema.SchemaValidationError](err); ok {
+		err = s.Err
+	}
+	if e, ok := errors.AsType[*jsonschema.ValidationError](err); ok {
+		walk(e)
+		slices.Sort(found) // the validator's order is not always the same
+		return found
+	}
+	return []string{strings.Join(strings.Fields(err.Error()), " ")}
 }

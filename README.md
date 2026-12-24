@@ -12,9 +12,21 @@ You need Go 1.27 or newer and Docker with Compose. `go.work` pins the exact Go v
 | `make migrate` | Starts Postgres and brings the development database up to date |
 | `make test` | Starts Postgres and runs every test |
 | `make generate` | Writes the Go code in `core/internal/db` from `spec/db/queries.sql` |
-| `make vet` | Runs `go vet` on every module |
+| `make vet` | Runs `go vet` on every module, for both builds |
 | `make db-down` | Stops Postgres and keeps its data |
 | `make db-reset` | Stops Postgres and deletes its data |
+
+### Nodes
+
+```bash
+go run ./cmd/engine nodes
+```
+
+It lists the nodes in the binary, and what each is able to do. **There are none yet:** `ssh.exec` and `discord.send_message` come later in M2. Until then the engine refuses every workflow that uses them, and that includes both examples.
+
+`-tags testkit` adds four nodes for the engine's own tests: `testkit.echo`, `fail`, `sleep` and `crash`. `make test` uses it. Never deploy that build, because `crash` ends the worker.
+
+A new node starts from the package `sdk`, and `sdk/sdktest` runs it in a test. [The design note](docs/design/node-interface.md) explains both, with an example.
 
 ### Checking a workflow
 
@@ -22,7 +34,7 @@ You need Go 1.27 or newer and Docker with Compose. `go.work` pins the exact Go v
 go run ./cmd/engine validate spec/examples/disk-cleanup.workflow.json
 ```
 
-It prints one line for each mistake: the step, the rule it breaks, the field and what is wrong. Until M2 it knows the nodes in `spec/examples/`. To check against other manifests, put `--manifests <dir>` before the file; it reads every `*.manifest.json` there.
+It prints one line for each mistake: the step, the rule it breaks, the field and what is wrong. A workflow can only use nodes that are in the binary.
 
 ### Saving a workflow
 
@@ -30,7 +42,7 @@ It prints one line for each mistake: the step, the rule it breaks, the field and
 PATCHBAY_DB_HOST=127.0.0.1 PATCHBAY_DB_PORT=54316 PATCHBAY_DB_NAME=patchbay_dev PATCHBAY_DB_ENGINE_PASSWORD=dev-engine go run ./cmd/engine apply spec/examples/disk-cleanup.workflow.json
 ```
 
-It checks the file as `validate` does, takes `--manifests` too, and then stores it. Run `make migrate` first. A definition that differs from all the saved ones makes a new version. One that was saved before makes that version current again. The `ui` blocks are stored apart and never make a version.
+It checks the file as `validate` does and then stores it. Run `make migrate` first. A definition that differs from all the saved ones makes a new version. One that was saved before makes that version current again. The `ui` blocks are stored apart and never make a version.
 
 ### Settings
 

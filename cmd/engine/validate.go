@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -14,34 +13,26 @@ import (
 
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/definition"
-	"github.com/PixlHead/patchbay/spec"
+	"github.com/PixlHead/patchbay/sdk"
 )
 
-// file is a definition to check, with the manifests to check it against.
+// file is a definition to check, with the nodes it may use.
 type file struct {
 	name    string
 	content []byte
 	nodes   *catalog.Catalog
 }
 
-// readFile reads the arguments that validate and apply share. Until M2, when the nodes
-// are part of the binary, the manifests come from files: the examples in spec/, or a
-// directory.
-func readFile(command string, args []string) (*file, error) {
+// readFile reads the argument that validate and apply share.
+func readFile(command string, modules []sdk.Module, args []string) (*file, error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	dir := flags.String("manifests", "", "")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 1 {
 		return nil, errors.New(usage)
 	}
-	var files fs.FS = spec.FS
-	from := "examples"
-	if *dir != "" {
-		files, from = os.DirFS(*dir), "."
-	}
-	nodes, err := catalog.Load(files, from)
+	nodes, err := loadNodes(modules)
 	if err != nil {
-		return nil, fmt.Errorf("manifests: %w", err)
+		return nil, err
 	}
 	name := flags.Arg(0)
 	b, err := os.ReadFile(name)
@@ -64,8 +55,8 @@ func (f *file) report(out io.Writer, outcome string, err error) error {
 }
 
 // runValidate checks one definition.
-func runValidate(args []string, out io.Writer) error {
-	f, err := readFile("validate", args)
+func runValidate(modules []sdk.Module, args []string, out io.Writer) error {
+	f, err := readFile("validate", modules, args)
 	if err != nil {
 		return err
 	}
@@ -76,6 +67,9 @@ func runValidate(args []string, out io.Writer) error {
 	var used []string
 	for _, module := range slices.Sorted(maps.Keys(f.nodes.Modules())) {
 		used = append(used, module+" "+f.nodes.Modules()[module])
+	}
+	if len(used) == 0 {
+		used = []string{"no nodes"}
 	}
 	fmt.Fprintf(out, "%s is valid: workflow %s, checked against %s\n", f.name, w.ID, strings.Join(used, ", "))
 	return nil
