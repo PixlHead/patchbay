@@ -280,6 +280,9 @@ func TestSchemaStage(t *testing.T) {
 				`trigger t: schema: catch_up: minimum: got 0, want 1; or value must be one of 'none', 'unlimited'`,
 				`trigger t: schema: cron: "0 2 * *" is not a schedule: write five fields, such as 0 2 * * *`,
 			}},
+		{"a bad name is reported where it is", flow(`{"id": "l", "type": "loop", "max_iterations": 1, "steps": [
+			{"id": "a", "type": "node", "node": "ssh.exec", "credentials": {"Key": "ops"}}, ` + wait("b") + `]}, ` + wait("c")),
+			[]string{`l/a: schema: credentials: "Key" is not an allowed name`}},
 		{"in on_failure", flow(`{"id": "a", "type": "wait", "for": "1m"}`, `"on_failure": [{"id": "b", "type": "wait"}],`),
 			[]string{`@on_failure/b: schema: give either "for" or "until", and only one of them`}},
 	})

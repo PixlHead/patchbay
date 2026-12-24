@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/internal/schemas"
@@ -26,20 +28,26 @@ func (c *checker) add(path, field, rule, format string, args ...any) {
 }
 
 // checkRules is the second stage: the seven rules in milestone M1 of the plan. It
-// also checks two things the schema's own descriptions leave to the engine, that
-// tool names are unique within an agent and that only admin may approve.
+// also checks what the schema's own descriptions leave to the engine: that tool
+// names are unique within an agent, that only admin may approve, that a schedule
+// has a next slot, that a wait ends at a time, and that a JSON Schema is a sound one.
 func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 	c := &checker{nodes: nodes, inside: map[string]string{}}
 	c.findNested(w.Steps, "")
 	c.findNested(w.OnFailure, "")
 
+	c.checkJSONSchema(workflowPath, "input", w.Input)
 	seen := map[string]bool{}
 	for _, t := range w.Triggers {
 		if seen[t.ID] {
 			c.add("trigger "+t.ID, "", RuleUnique, "another trigger has the same id")
 		}
 		seen[t.ID] = true
+		// The input is static, so a ${...} in it is plain text and is not checked.
 		c.noMarker("trigger "+t.ID, "input", t.Input)
+		if t.Type == Schedule {
+			c.checkSchedule("trigger "+t.ID, t)
+		}
 	}
 	top := c.checkSteps(w.Steps, "", &reach{})
 	c.checkSteps(w.OnFailure, onFailurePath, &reach{outer: top})
@@ -218,6 +226,7 @@ func (c *checker) checkStep(s *Step, path string, r *reach) {
 		c.checkValue(path, "system", s.System, r)
 		c.checkValue(path, "prompt", s.Prompt, r)
 		c.checkTools(s, path, r)
+		c.checkJSONSchema(path, "output_schema", s.OutputSchema)
 	case ApprovalStep:
 		c.checkValue(path, "message", s.Message, r)
 		c.noMarker(path, "details", s.Details)
@@ -228,8 +237,57 @@ func (c *checker) checkStep(s *Step, path string, r *reach) {
 			}
 		}
 	case WaitStep:
-		c.checkValue(path, "until", s.Until, r)
+		if s.For == 0 { // the schema asks for one of the two, so until is given
+			c.checkUntil(path, s.Until, r)
+		}
 	}
+}
+
+// timestamp is the form of RFC 3339. Go's own parser lets some others through,
+// such as an hour of one digit.
+var timestamp = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+
+// checkUntil checks when a wait ends: a timestamp, or one expression that gives it.
+func (c *checker) checkUntil(path, until string, r *reach) {
+	if hasExpr(until) {
+		c.checkWhole(path, "until", until, reflect.Invalid, r)
+		return
+	}
+	if _, err := time.Parse(time.RFC3339, until); err != nil || !timestamp.MatchString(until) {
+		c.add(path, "until", RuleWait, "%q is neither a timestamp, such as 2027-01-31T09:00:00Z, nor an expression", until)
+	}
+}
+
+const draft = "https://json-schema.org/draft/2020-12/schema"
+
+// ownAddress takes the address that schemas.Compile gives a schema out of a message.
+var ownAddress = strings.NewReplacer("https://example.invalid/schema.json", "", "https://example.invalid/", "")
+
+// checkJSONSchema checks a JSON Schema that the definition holds. Nil means that
+// none is given.
+func (c *checker) checkJSONSchema(path, field string, schema map[string]any) {
+	if schema == nil {
+		return
+	}
+	if named, ok := schema["$schema"].(string); ok && strings.TrimSuffix(named, "#") != draft {
+		c.add(path, field+".$schema", RuleJSONSchema, "%q is not the draft in use, %s", named, draft)
+		return
+	}
+	_, err := schemas.Compile(schema)
+	if err == nil {
+		return
+	}
+	if invalid, ok := errors.AsType[*jsonschema.SchemaValidationError](err); ok {
+		if failure, ok := errors.AsType[*jsonschema.ValidationError](invalid.Err); ok {
+			faults := explain(failure, nil, nil)
+			slices.SortStableFunc(faults, func(a, b fault) int { return slices.Compare(a.at, b.at) })
+			for _, f := range faults {
+				c.add(path, strings.TrimSuffix(field+"."+fieldOf(f.at), "."), RuleJSONSchema, "%s", f.message)
+			}
+			return
+		}
+	}
+	c.add(path, field, RuleJSONSchema, "%s", ownAddress.Replace(err.Error()))
 }
 
 func (c *checker) checkNode(s *Step, path string, r *reach) {

@@ -17,6 +17,9 @@ func FuzzLoad(f *testing.F) {
 	}
 	f.Add(flow(wait("a", `"if": "${steps.a.output}"`), `"output": ["${$env}", "${steps[1]}", "${let x = 1; x}"],`))
 	f.Add(flow(wait("a", `"needs": ["b"]`) + "," + wait("b")))
+	f.Add(flow(wait("a")+`, {"id": "b", "type": "wait", "until": "2027-01-31T09:00:00Z"}`,
+		`"input": {"type": "object", "properties": {"x": {"$ref": "#/$defs/y"}}, "$defs": {"y": {"pattern": "^a"}}},`,
+		`"triggers": [{"id": "t", "type": "schedule", "cron": "*/5,7 1-2 29 feb sun-6/2", "timezone": "Europe/Berlin"}],`))
 	c, err := loadNodes()
 	if err != nil {
 		f.Fatal(err)
