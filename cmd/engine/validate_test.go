@@ -9,8 +9,8 @@ import (
 	"github.com/PixlHead/patchbay/spec"
 )
 
-// save writes a file for one test and returns its path.
-func save(t *testing.T, dir, name string, b []byte) string {
+// writeFile writes a file for one test and returns its path.
+func writeFile(t *testing.T, dir, name string, b []byte) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, b, 0o600); err != nil {
@@ -37,13 +37,13 @@ func specFile(t *testing.T, name string) []byte {
 
 func TestValidateCommand(t *testing.T) {
 	dir := t.TempDir()
-	good := save(t, dir, "good.json", specFile(t, "disk-cleanup.workflow.json"))
+	good := writeFile(t, dir, "good.json", specFile(t, "disk-cleanup.workflow.json"))
 	out, err := validate(t, good)
 	if want := "good.json is valid: workflow disk_cleanup, checked against discord 0.1.0, ssh 0.1.0\n"; err != nil || out != want {
 		t.Errorf("printed %q, error %v", out, err)
 	}
 
-	bad := save(t, dir, "bad.json", []byte(strings.Replace(string(specFile(t, "disk-cleanup.workflow.json")), `"needs": ["triage"]`, `"needs": ["tirage"]`, 1)))
+	bad := writeFile(t, dir, "bad.json", []byte(strings.Replace(string(specFile(t, "disk-cleanup.workflow.json")), `"needs": ["triage"]`, `"needs": ["tirage"]`, 1)))
 	out, err = validate(t, bad)
 	if err == nil || err.Error() != "bad.json is not valid: 1 found" ||
 		out != "settle: needs: needs: there is no step \"tirage\" in the same list\n" {
@@ -53,8 +53,8 @@ func TestValidateCommand(t *testing.T) {
 
 func TestValidateWithOtherManifests(t *testing.T) {
 	dir := t.TempDir()
-	flow := save(t, dir, "flow.json", specFile(t, "minimal.workflow.json"))
-	save(t, dir, "ssh.manifest.json", specFile(t, "ssh.manifest.json"))
+	flow := writeFile(t, dir, "flow.json", specFile(t, "minimal.workflow.json"))
+	writeFile(t, dir, "ssh.manifest.json", specFile(t, "ssh.manifest.json"))
 	out, err := validate(t, "--manifests", dir, flow)
 	if err == nil || out != "greet: node: node: there is no node \"discord.send_message\"\n" {
 		t.Errorf("printed %q, error %v", out, err)

@@ -110,6 +110,7 @@ func TestStarHoursMatchTheClock(t *testing.T) {
 	for _, zone := range []string{"Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "America/St_Johns", "Asia/Kathmandu"} {
 		for _, line := range []string{"7,30 * * * *", "0 */3 * * 1-5"} {
 			t.Run(zone+" "+line, func(t *testing.T) {
+				t.Parallel()
 				loc, err := time.LoadLocation(zone)
 				if err != nil {
 					t.Fatal(err)
@@ -134,6 +135,7 @@ func TestStarHoursMatchTheClock(t *testing.T) {
 
 // A nightly line runs exactly once for every night, whatever the clocks do.
 func TestSetHoursRunOnceADay(t *testing.T) {
+	t.Parallel()
 	for _, zone := range []string{"Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "America/Havana"} {
 		for h := range 4 {
 			loc, err := time.LoadLocation(zone)
