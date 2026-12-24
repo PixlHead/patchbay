@@ -24,7 +24,9 @@ As of 23 December 2026, on branch `m0-queries`. This covers the generated query 
 
 sqlc read the token sum in `AgentUsage` as a 32-bit number, so the call returned an error once the sum passed 2,147,483,647. The owner approved a cast to `bigint` on that one line. `TestEveryStatement` now includes a total of 3,000,000,300. `db_test.py` was not run against the change.
 
-[m0-queries-proposal.patch](m0-queries-proposal.patch) proposed more than this. Only the cast above was approved, and the rest was **not** applied. So these stay as sqlc makes them:
+**Later:** the owner approved the rest on 23 December 2026, and it was applied in [m0-typed-queries.md](m0-typed-queries.md). The patch file is deleted. What follows describes this branch only.
+
+`m0-queries-proposal.patch` proposed more than this. Only the cast above was approved, and the rest was **not** applied. So these stay as sqlc makes them:
 
 - The cost in `AgentUsage` and the cancel flags from `Heartbeat` and `IsCancelRequested` have the Go type `any`.
 - Some parameters have a number for a name. In `FinishRun` and `FinishScope`, `Column3` is the output and `Column4` the error.
