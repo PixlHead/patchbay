@@ -1,0 +1,62 @@
+{
+  "manifest_version": "v1alpha1",
+  "module": "ssh",
+  "version": "0.1.0",
+  "title": "SSH",
+  "description": "Run commands on other machines over SSH.",
+  "credential_types": {
+    "key": {
+      "title": "SSH private key",
+      "schema": {
+        "type": "object",
+        "required": ["private_key", "known_hosts"],
+        "additionalProperties": false,
+        "properties": {
+          "private_key": { "type": "string", "title": "Private key (PEM)" },
+          "passphrase": { "type": "string", "title": "Passphrase" },
+          "known_hosts": {
+            "type": "string",
+            "title": "Known hosts",
+            "description": "The servers' public host keys, as lines of an OpenSSH known_hosts file. A connection to a host that is not listed, or that shows another key, is refused.",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "nodes": [
+    {
+      "name": "exec",
+      "title": "Run command",
+      "description": "Runs one shell command on a remote host and returns its exit code and output. A non-zero exit code is a normal result, not an error.",
+      "params": {
+        "type": "object",
+        "required": ["host", "user", "command"],
+        "additionalProperties": false,
+        "properties": {
+          "host": { "type": "string", "title": "Host", "description": "Hostname or IP address." },
+          "port": { "type": "integer", "title": "Port", "minimum": 1, "maximum": 65535, "default": 22 },
+          "user": { "type": "string", "title": "User" },
+          "command": { "type": "string", "title": "Command", "description": "Passed to the remote user's shell." }
+        }
+      },
+      "output": {
+        "type": "object",
+        "required": ["exit_code", "stdout", "stderr", "truncated"],
+        "properties": {
+          "exit_code": { "type": "integer" },
+          "stdout": { "type": "string" },
+          "stderr": { "type": "string" },
+          "truncated": { "type": "boolean", "description": "True when stdout or stderr was longer than the node keeps, so its end is missing." }
+        }
+      },
+      "credentials": { "key": "key" },
+      "capabilities": ["net.outbound", "remote.exec"],
+      "idempotency": "unsafe",
+      "default_timeout": "5m",
+      "agent_tool": true,
+      "ui": { "category": "Infrastructure", "icon": "terminal" }
+    }
+  ],
+  "ui": { "color": "#3b4252" }
+}
