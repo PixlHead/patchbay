@@ -23,6 +23,8 @@ const (
 	RuleSchedule    = "schedule"
 	RuleWait        = "wait"
 	RuleJSONSchema  = "json-schema"
+	RuleRoute       = "route"
+	RuleStorable    = "storable"
 )
 
 // Problem is one thing wrong with a definition.

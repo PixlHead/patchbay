@@ -30,7 +30,7 @@ func (c *checker) add(path, field, rule, format string, args ...any) {
 // checkRules is the second stage: the seven rules in milestone M1 of the plan. It
 // also checks what the schema's own descriptions leave to the engine: that tool
 // names are unique within an agent, that only admin may approve, that a schedule
-// has a next slot, that a wait ends at a time, and that a JSON Schema is a sound one.
+// has a next slot, that no two webhooks share a route, that a wait ends at a time, and that a JSON Schema is a sound one.
 func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 	c := &checker{nodes: nodes, inside: map[string]string{}}
 	c.findNested(w.Steps, "")
@@ -38,6 +38,7 @@ func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 
 	c.checkJSONSchema(workflowPath, "input", w.Input)
 	seen := map[string]bool{}
+	routes := map[string]string{} // method and path -> the first trigger that has them
 	for _, t := range w.Triggers {
 		if seen[t.ID] {
 			c.add("trigger "+t.ID, "", RuleUnique, "another trigger has the same id")
@@ -47,6 +48,14 @@ func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 		c.noMarker("trigger "+t.ID, "input", t.Input)
 		if t.Type == Schedule {
 			c.checkSchedule("trigger "+t.ID, t)
+			continue
+		}
+		// A trigger that is not enabled holds its route all the same.
+		route := t.Method + " " + t.Path
+		if owner, taken := routes[route]; taken {
+			c.add("trigger "+t.ID, "path", RuleRoute, "%s is used by trigger %s", route, owner)
+		} else {
+			routes[route] = t.ID
 		}
 	}
 	top := c.checkSteps(w.Steps, "", &reach{})

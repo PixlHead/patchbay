@@ -21,17 +21,20 @@ func (w *Workflow) setDefaults() {
 	}
 	w.Defaults.Retry.setDefaults()
 	for i := range w.Triggers {
-		t := &w.Triggers[i]
-		or(&t.Enabled, new(true))
-		if t.Type == Schedule {
-			or(&t.Timezone, "UTC")
-		} else {
-			or(&t.Method, "POST")
-			or(&t.Respond, "ack")
-		}
+		w.Triggers[i].setDefaults()
 	}
 	setStepDefaults(w.Steps)
 	setStepDefaults(w.OnFailure)
+}
+
+func (t *Trigger) setDefaults() {
+	or(&t.Enabled, new(true))
+	if t.Type == Schedule {
+		or(&t.Timezone, "UTC")
+	} else {
+		or(&t.Method, "POST")
+		or(&t.Respond, "ack")
+	}
 }
 
 func (r *Retry) setDefaults() {
