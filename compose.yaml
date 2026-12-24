@@ -1,0 +1,23 @@
+# The development Postgres. Start it with "make db-up", which sets the variables.
+# Each port is its own server with its own data, so sessions can have one each.
+name: patchbay-db-${PATCHBAY_DB_PORT:?use make db-up}
+
+services:
+  postgres:
+    image: postgres:16.16-bookworm
+    environment:
+      POSTGRES_USER: ${PATCHBAY_DB_ADMIN_USER:?use make db-up}
+      POSTGRES_PASSWORD: ${PATCHBAY_DB_ADMIN_PASSWORD:?use make db-up}
+    ports:
+      - "127.0.0.1:${PATCHBAY_DB_PORT}:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: while the image sets itself up, the server answers on its socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${PATCHBAY_DB_ADMIN_USER}"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+
+volumes:
+  data:
