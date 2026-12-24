@@ -1,13 +1,8 @@
-Proposed statements for spec/db/queries.sql, for saving a definition (M1).
+Statements for spec/db/queries.sql, for saving a definition (M1).
 
-NOT APPLIED. The owner reviews these statements first, and m0-typed-queries merges first.
-The reasons are in docs/design/m1-saving.md. "git apply docs/design/m1-saving.patch"
-skips this text.
-Then run "make generate", and call each new statement in TestEveryStatement, which
-fails for any it does not call.
-
-Tried on a scratch copy on 23 December 2026: sqlc 1.32.0 accepts all eight, and every
-test below passes on Postgres 16.16. Those tests are not in the repository.
+APPLIED on 23 December 2026, on branch m1-saving. The owner approved it as written. It
+is kept for the test plan, which is now core/internal/db/saving_test.go. The reasons are
+in docs/design/m1-saving.md.
 
 TEST PLAN
 
