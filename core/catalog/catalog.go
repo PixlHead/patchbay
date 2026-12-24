@@ -23,10 +23,24 @@ type Node struct {
 	Func sdk.Node // runs it
 }
 
+// CredentialType returns the type of credential a slot takes, such as ssh.key.
+func (n Node) CredentialType(slot string) string {
+	module, _, _ := strings.Cut(n.Ref, ".")
+	return module + "." + n.Credentials[slot]
+}
+
+// CredentialType is one kind of credential.
+type CredentialType struct {
+	Ref    string             // module.credential_type, for example ssh.key
+	Fields []string           // every field it lists, sorted
+	Schema *jsonschema.Schema // what the fields must look like
+}
+
 // Catalog is the set of nodes a definition may use.
 type Catalog struct {
 	nodes   map[string]Node
 	modules map[string]string
+	types   map[string]CredentialType
 }
 
 // Node finds a node by its reference, such as ssh.exec.
@@ -44,6 +58,12 @@ func (c *Catalog) Nodes() []Node {
 	return all
 }
 
+// CredentialType finds a type of credential by its reference, such as ssh.key.
+func (c *Catalog) CredentialType(ref string) (CredentialType, bool) {
+	t, ok := c.types[ref]
+	return t, ok
+}
+
 // Modules returns the version of every module, by name.
 func (c *Catalog) Modules() map[string]string { return c.modules }
 
@@ -53,7 +73,7 @@ const reserved = "engine"
 // New checks the modules and makes a catalog of them. The error lists everything that is
 // wrong, one line each, with the module and the node.
 func New(modules ...sdk.Module) (*Catalog, error) {
-	c := &Catalog{nodes: map[string]Node{}, modules: map[string]string{}}
+	c := &Catalog{nodes: map[string]Node{}, modules: map[string]string{}, types: map[string]CredentialType{}}
 	var faults []error
 	for i, m := range modules {
 		name, found := c.add(m)
@@ -104,18 +124,23 @@ func (c *Catalog) add(module sdk.Module) (name string, faults []error) {
 		fault("another module has the same name")
 	}
 	c.modules[name] = m.Version
-	compile := func(what string, schema map[string]any) {
-		if _, err := schemas.Compile(schema); err != nil {
+	compile := func(what string, schema map[string]any) *jsonschema.Schema {
+		compiled, err := schemas.Compile(schema)
+		if err != nil {
 			for _, text := range explain(err) {
 				fault("%s: %s", what, text)
 			}
 		}
+		return compiled
 	}
 	for _, secret := range slices.Sorted(maps.Keys(m.CredentialTypes)) {
 		schema := m.CredentialTypes[secret].Schema
-		compile("the schema of the credential type "+secret, schema)
+		compiled := compile("the schema of the credential type "+secret, schema)
 		properties, _ := schema["properties"].(map[string]any)
-		for _, field := range slices.Sorted(maps.Keys(properties)) {
+		fields := slices.Sorted(maps.Keys(properties))
+		ref := name + "." + secret
+		c.types[ref] = CredentialType{Ref: ref, Fields: fields, Schema: compiled}
+		for _, field := range fields {
 			if p, _ := properties[field].(map[string]any); p["type"] != "string" {
 				fault("the field %q of the credential type %s must have the type string", field, secret)
 			}
