@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/node-manifest.v1alpha1.schema.json",
+  "$comment": "Placeholder $id. Replace the host with your own namespace before publishing.",
+  "title": "Node module manifest",
+  "description": "Describes one node module (one Go module in the repo) and the nodes it provides. The engine reads it to validate workflow steps, to decide which steps need approval, and to describe tools to agents. The canvas reads it to draw the palette and generate parameter forms.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest_version", "module", "version", "title", "nodes"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional pointer to this schema for editor support. Ignored by the engine."
+    },
+    "manifest_version": {
+      "const": "v1alpha1"
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,30}$",
+      "description": "Namespace of the module. Its nodes are addressed as module.node, for example ssh.exec."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$",
+      "description": "Semantic version of the module. The engine records the version in use with every run."
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 60
+    },
+    "description": {
+      "type": "string"
+    },
+    "credential_types": {
+      "type": "object",
+      "description": "Kinds of secret this module knows how to use, keyed by name.",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
+      "additionalProperties": { "$ref": "#/$defs/credential_type" }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Node names must be unique within the module; the engine checks this when it loads the manifest.",
+      "items": { "$ref": "#/$defs/node" }
+    },
+    "ui": {
+      "$ref": "#/$defs/ui"
+    }
+  },
+  "$defs": {
+    "duration": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(ms|s|m|h|d)$"
+    },
+    "object_schema": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "object" }
+      },
+      "description": "A JSON Schema (draft 2020-12) whose top level describes an object."
+    },
+    "ui": {
+      "type": "object",
+      "description": "Hints for the canvas, such as icon, colour and palette category. The engine never reads it."
+    },
+    "credential_type": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "schema"],
+      "properties": {
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "schema": {
+          "$ref": "#/$defs/object_schema",
+          "description": "Fields of the secret. The admin form for storing a credential is generated from it. Values are encrypted at rest and handed only to the node at run time."
+        }
+      }
+    },
+    "capability": {
+      "description": "What a node is able to do. The vocabulary is fixed by the engine so that policy can rely on it; adding a capability is a change to the engine, not to a node. Declare everything the node could do with any parameters.",
+      "oneOf": [
+        { "const": "net.outbound", "description": "Opens network connections to other hosts." },
+        { "const": "fs.read", "description": "Reads files on the engine's host." },
+        { "const": "fs.write", "description": "Creates, changes or deletes files on the engine's host." },
+        { "const": "process.exec", "description": "Runs a command or program on the engine's host." },
+        { "const": "remote.exec", "description": "Runs commands on another machine." },
+        { "const": "external.read", "description": "Reads data from an outside system." },
+        { "const": "external.write", "description": "Creates or changes data or resources in an outside system." },
+        { "const": "external.delete", "description": "Deletes data or resources in an outside system." },
+        { "const": "message.send", "description": "Sends a message that people will read." },
+        { "const": "spend", "description": "Can incur cost, such as paid API calls or cloud resources." }
+      ]
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "title", "description", "params", "capabilities", "idempotency"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,40}$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "description": {
+          "type": "string",
+          "description": "One or two sentences on what the node does. Shown in the canvas, and to a model when the node is offered as a tool."
+        },
+        "params": {
+          "$ref": "#/$defs/object_schema",
+          "description": "JSON Schema for the step's 'with'. Use title, description, default, enum and format: the canvas builds the form from them, and an agent reads them as the tool's input schema."
+        },
+        "output": {
+          "$ref": "#/$defs/object_schema",
+          "description": "JSON Schema for the node's result. Editors use it to offer references such as steps.<id>.output.exit_code."
+        },
+        "credentials": {
+          "type": "object",
+          "description": "Credential slots the node needs, each mapped to one of this module's credential_types. A step binds every slot to a stored credential by name.",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
+          "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" }
+        },
+        "capabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "May be empty for a node that only computes. The engine's policy maps capabilities to approval gates.",
+          "items": { "$ref": "#/$defs/capability" }
+        },
+        "idempotency": {
+          "enum": ["safe", "keyed", "unsafe"],
+          "description": "What a second run of the same step does. safe: nothing harmful, the node reads or overwrites. keyed: the node passes the engine's idempotency key (run id plus step path) to the outside system, which ignores repeats. unsafe: the effect may happen twice. The engine re-runs safe and keyed steps on its own after a worker dies; an unsafe step is failed instead, and a person decides."
+        },
+        "default_timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Used when neither the step nor the workflow sets a timeout."
+        },
+        "agent_tool": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether a workflow may grant this node to an agent as a tool."
+        },
+        "deprecated": {
+          "type": "boolean",
+          "default": false
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,631 @@
+-- queries.sql
+-- The statements the engine runs against 001_init.sql. Reference, not a migration.
+--
+-- Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec"),
+-- so this file can later be given to sqlc to generate the Go functions.
+-- Parameters are positional and described above each statement.
+--
+-- Which statements share a transaction
+--
+--   Start a run        LockWorkflow, CountRunningRuns, CreateRun, CreateScope (the top scope),
+--                      InsertStep (once per step of the scope), QueueStep (the steps with
+--                      nothing to wait for), AppendEvent
+--   Worker loop        ClaimStep in its own short transaction. The node runs outside any
+--                      transaction, with Heartbeat every few seconds.
+--   Report a result    CompleteStep or FailStep, then LockScope, ListStepsInScope, and whatever
+--                      follows from the definition: QueueStep, SkipStep, HoldStepForApproval,
+--                      StartTimer, or StartContainer with CreateScope and InsertStep for what
+--                      it opens. When the scope has no open steps left: FinishScope, then
+--                      ChildFinished on the step that opened it, and so on upward; at the
+--                      top, FinishRun. One AppendEvent per change. All of it in one transaction.
+--   Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
+--                      InsertNotification, AppendEvent
+--   Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
+--                      and the same follow-up as "Report a result"
+--   Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
+--                      and AdvanceSchedule
+--
+-- Rules for the code that calls these
+--   * A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
+--     row means the worker no longer owns the step. Throw the result away and move on.
+--   * Take locks from the inside out: a scope, then the step that opened it, then that
+--     step's scope. Cancelling works from the top down, so it can deadlock with a result being
+--     reported. Postgres aborts one side (SQLSTATE 40P01); run that transaction again.
+--   * Never compare against a clock other than now().
+--   * Use the default isolation level, READ COMMITTED. The statements rely on each one
+--     seeing what was committed just before it, in particular after LockScope.
+
+
+-- =====================================================================
+-- Definitions
+-- =====================================================================
+
+-- name: UpsertWorkflow :exec
+-- $1 workflow id
+INSERT INTO workflows (id) VALUES ($1)
+ON CONFLICT (id) DO UPDATE SET updated_at = now();
+
+-- name: InsertWorkflowVersion :one
+-- Call after LockWorkflow, so two saves cannot pick the same version number.
+-- $1 workflow id, $2 definition, $3 sha256, $4 node versions, $5 user id
+INSERT INTO workflow_versions (workflow_id, version, definition, sha256, node_versions, created_by)
+SELECT $1, COALESCE(max(version), 0) + 1, $2::jsonb, $3, $4::jsonb, $5::uuid
+FROM workflow_versions
+WHERE workflow_id = $1
+RETURNING id, version;
+
+-- name: SetCurrentVersion :exec
+-- $1 workflow id, $2 version id
+UPDATE workflows SET current_version_id = $2, updated_at = now() WHERE id = $1;
+
+-- name: UpsertSchedule :exec
+-- $1 workflow id, $2 trigger id, $3 enabled, $4 next slot
+INSERT INTO trigger_state (workflow_id, trigger_id, type, enabled, next_fire_at)
+VALUES ($1, $2, 'schedule', $3, $4)
+ON CONFLICT (workflow_id, trigger_id) DO UPDATE
+SET type = 'schedule', enabled = EXCLUDED.enabled, next_fire_at = EXCLUDED.next_fire_at,
+    webhook_method = NULL, webhook_path = NULL;
+
+
+-- =====================================================================
+-- Runs
+-- =====================================================================
+
+-- name: LockWorkflow :exec
+-- Serialises "count the running runs, then start one" and "pick the next version number"
+-- for a single workflow. Released at commit.
+-- $1 workflow id
+SELECT pg_advisory_xact_lock(hashtextextended('workflow:' || $1::text, 0));
+
+-- name: CountRunningRuns :one
+-- $1 workflow id
+SELECT count(*) AS running
+FROM runs
+WHERE workflow_id = $1 AND status = 'running';
+
+-- name: CreateRun :one
+-- Returns no row when a run with the same dedupe key already exists: this schedule slot
+-- or webhook delivery has been handled, so do nothing.
+-- $1 id, $2 workflow id, $3 version id, $4 policy version id, $5 status, $6 lane,
+-- $7 priority, $8 trigger id, $9 dedupe key, $10 scheduled for, $11 input, $12 user id
+INSERT INTO runs (id, workflow_id, version_id, policy_version_id, status, lane,
+                  priority, trigger_id, dedupe_key, scheduled_for, input, created_by,
+                  started_at, finished_at)
+VALUES ($1, $2, $3, $4, $5, $6,
+        $7, $8, $9, $10, $11::jsonb, $12,
+        CASE WHEN $5 = 'running' THEN now() END,
+        CASE WHEN $5 = 'skipped' THEN now() END)
+ON CONFLICT (dedupe_key) DO NOTHING
+RETURNING id;
+
+-- name: NextQueuedRun :one
+-- After a run finishes and frees a concurrency slot. Call after LockWorkflow.
+-- $1 workflow id
+SELECT id
+FROM runs
+WHERE workflow_id = $1 AND status = 'queued'
+ORDER BY priority DESC, created_at
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+
+-- name: StartQueuedRun :one
+-- $1 run id
+UPDATE runs SET status = 'running', started_at = now()
+WHERE id = $1 AND status = 'queued'
+RETURNING id;
+
+-- name: FinishRun :one
+-- Called when the run's top scope (and its on_failure scope, if one ran) has finished.
+-- $1 run id, $2 status (success | failed | canceled), $3 output, $4 error
+UPDATE runs
+SET status = $2, output = $3::jsonb, error = $4::jsonb, finished_at = now()
+WHERE id = $1 AND status = 'running'
+RETURNING workflow_id;
+
+-- name: IsCancelRequested :one
+-- $1 run id
+SELECT cancel_requested_at IS NOT NULL AS cancel_requested FROM runs WHERE id = $1;
+
+
+-- =====================================================================
+-- Scopes
+-- =====================================================================
+
+-- name: CreateScope :exec
+-- The top scope when a run starts ($3 NULL, $4 ''), or one opened by a container step.
+-- $1 id, $2 run id, $3 parent step id, $4 path, $5 vars
+INSERT INTO scopes (id, run_id, parent_step_id, path, vars)
+VALUES ($1, $2, $3, $4, $5::jsonb);
+
+-- name: LockScope :one
+-- Taken before deciding what a scope does next, so two workers that finish
+-- steps of the same scope at the same moment take turns. Without it both can
+-- look, each see the other's step still running, and leave the next step
+-- waiting forever. Other scopes of the same run are not held up.
+-- $1 scope id
+SELECT id, run_id, parent_step_id, path, vars, status
+FROM scopes
+WHERE id = $1
+FOR NO KEY UPDATE;
+
+-- name: ListStepsInScope :many
+-- $1 scope id
+SELECT id, step_key, path, kind, status, waiting_for, output, error
+FROM steps
+WHERE scope_id = $1
+ORDER BY seq;
+
+-- name: FinishScope :one
+-- When every step of the scope has finished. If parent_step_id comes back set,
+-- follow with ChildFinished on it; if not, this was the run's own scope: FinishRun.
+-- $1 scope id, $2 status (success | failed | canceled), $3 output, $4 error
+UPDATE scopes
+SET status = $2, output = $3::jsonb, error = $4::jsonb, finished_at = now()
+WHERE id = $1 AND status = 'running'
+RETURNING parent_step_id, run_id, path;
+
+-- name: CountScopesOpened :one
+-- How many scopes a container has opened so far: the next foreach item to start,
+-- or the number of the next loop iteration.
+-- $1 container step id
+SELECT count(*) AS opened FROM scopes WHERE parent_step_id = $1;
+
+
+-- =====================================================================
+-- Steps
+-- =====================================================================
+
+-- name: InsertStep :exec
+-- All steps of a scope are inserted as 'pending' when the scope starts.
+-- Model turns and tool calls are inserted as they come up, already 'queued'
+-- or 'waiting' for approval.
+-- $1 id, $2 scope id, $3 run id, $4 step key, $5 path, $6 kind, $7 node, $8 node version,
+-- $9 status, $10 waiting for, $11 rerun safe, $12 max attempts, $13 timeout, $14 lane,
+-- $15 priority, $16 input
+INSERT INTO steps (id, scope_id, run_id, step_key, path, kind, node, node_version,
+                   status, waiting_for, rerun_safe, max_attempts, timeout, lane,
+                   priority, input)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, $12, $13::interval, $14,
+        $15, $16::jsonb);
+
+-- name: QueueStep :one
+-- $1 step id, $2 input with expressions resolved
+UPDATE steps
+SET status = 'queued', input = $2::jsonb, run_at = now()
+WHERE id = $1 AND status = 'pending'
+RETURNING id;
+
+-- name: SkipStep :one
+-- The step's "if" was false, or a step it needs did not succeed.
+-- $1 step id
+UPDATE steps
+SET status = 'skipped', finished_at = now()
+WHERE id = $1 AND status = 'pending'
+RETURNING id;
+
+-- name: ClaimStep :one
+-- The heart of the queue. Locks one due job, skipping any that another worker is
+-- claiming at this instant, and hands it to this worker. No row means nothing to do.
+-- $1 worker id, $2 lanes this worker serves
+WITH next AS (
+  SELECT id
+  FROM steps
+  WHERE status = 'queued'
+    AND run_at <= now()
+    AND lane = ANY($2::text[])
+  ORDER BY priority DESC, run_at, seq
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE steps s
+SET status      = 'running',
+    worker_id   = $1,
+    attempt     = s.attempt + 1,
+    started_at  = now(),
+    last_ping   = now(),
+    timeout_at  = now() + s.timeout,
+    finished_at = NULL
+FROM next
+WHERE s.id = next.id
+RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind, s.node, s.attempt,
+          s.max_attempts, s.restarts, s.input, s.timeout_at;
+
+-- name: Heartbeat :one
+-- Fenced. No row: the step was taken away (reaped, timed out or cancelled); stop work.
+-- $1 step id, $2 worker id, $3 attempt
+UPDATE steps s
+SET last_ping = now()
+WHERE s.id = $1 AND s.worker_id = $2 AND s.attempt = $3 AND s.status = 'running'
+RETURNING (SELECT r.cancel_requested_at IS NOT NULL
+           FROM runs r
+           WHERE r.id = s.run_id) AS cancel_requested;
+
+-- name: CompleteStep :one
+-- Fenced by worker and attempt, so a late result from a worker that was presumed
+-- dead cannot overwrite the result of the attempt that replaced it.
+-- $1 step id, $2 worker id, $3 attempt, $4 output, $5 tokens in, $6 tokens out, $7 cost
+UPDATE steps
+SET status = 'success', output = $4::jsonb, error = NULL, finished_at = now(),
+    timeout_at = NULL, tokens_in = $5, tokens_out = $6, cost_usd = $7
+WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+RETURNING scope_id, run_id, path;
+
+-- name: FailStep :one
+-- Fenced. Goes back to the queue when the error is retryable and attempts remain,
+-- otherwise fails. Attempts lost to a dead worker do not count against the limit.
+-- A step whose node is unsafe always has max_attempts 1 (constraint
+-- steps_unsafe_runs_once), so it fails here whatever the error says.
+-- $1 step id, $2 worker id, $3 attempt, $4 error, $5 retryable, $6 delay before the next attempt
+UPDATE steps
+SET status      = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN 'queued' ELSE 'failed' END,
+    run_at      = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN now() + $6::interval ELSE run_at END,
+    finished_at = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN NULL ELSE now() END,
+    worker_id   = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN NULL ELSE worker_id END,
+    error       = $4::jsonb,
+    last_ping   = NULL,
+    timeout_at  = NULL
+WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+RETURNING status, scope_id, run_id, path, attempt;
+
+-- name: CancelStep :one
+-- Fenced. The worker saw cancel_requested on a heartbeat and stopped the node.
+-- $1 step id, $2 worker id, $3 attempt
+UPDATE steps
+SET status = 'canceled', finished_at = now(), last_ping = NULL, timeout_at = NULL
+WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
+RETURNING scope_id, run_id, path;
+
+-- name: ReapLostSteps :many
+-- Run every few seconds by any engine instance. A running step with no recent
+-- heartbeat has lost its worker. If the node can safely run twice the step goes
+-- back to the queue; otherwise it fails with code worker_lost and a person decides.
+-- $1 silence that counts as lost (a few heartbeat intervals), $2 most restarts allowed per step
+WITH lost AS (
+  SELECT id, worker_id, (rerun_safe AND restarts < $2::int) AS requeue
+  FROM steps
+  WHERE status = 'running' AND last_ping < now() - $1::interval
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE steps s
+SET status      = CASE WHEN lost.requeue THEN 'queued' ELSE 'failed' END,
+    restarts    = s.restarts + CASE WHEN lost.requeue THEN 1 ELSE 0 END,
+    run_at      = CASE WHEN lost.requeue THEN now() ELSE s.run_at END,
+    worker_id   = CASE WHEN lost.requeue THEN NULL ELSE s.worker_id END,
+    finished_at = CASE WHEN lost.requeue THEN NULL ELSE now() END,
+    last_ping   = NULL,
+    timeout_at  = NULL,
+    error       = jsonb_build_object(
+                    'code', 'worker_lost',
+                    'message', 'worker ' || lost.worker_id || ' stopped responding',
+                    'retryable', lost.requeue)
+FROM lost
+WHERE s.id = lost.id
+RETURNING s.id, s.scope_id, s.run_id, s.path, s.status, s.restarts, lost.worker_id AS lost_worker;
+
+-- name: ExpireOverdueSteps :many
+-- Backstop for time limits. A worker enforces the limit itself and reports the failure;
+-- this catches attempts that ran past it anyway, and containers, which no worker watches.
+-- $1 grace period on top of the limit
+WITH overdue AS (
+  SELECT id
+  FROM steps
+  WHERE timeout_at IS NOT NULL
+    AND status IN ('running', 'waiting')
+    AND timeout_at < now() - $1::interval
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE steps s
+SET status = 'failed', waiting_for = NULL, finished_at = now(), last_ping = NULL, timeout_at = NULL,
+    error = jsonb_build_object('code', 'timeout', 'message', 'time limit reached', 'retryable', false)
+FROM overdue
+WHERE s.id = overdue.id
+RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind;
+
+
+-- =====================================================================
+-- Containers, timers and other steps the engine moves along itself
+-- =====================================================================
+
+-- name: StartContainer :one
+-- A foreach, loop, switch or agent starts waiting for the scopes it opens.
+-- Also used by a loop to go from its delay into the next iteration.
+-- $1 step id, $2 scopes to wait for (NULL for a loop), $3 input
+UPDATE steps
+SET status = 'waiting', waiting_for = 'children',
+    expected_children = $2,
+    input      = COALESCE(input, $3::jsonb),
+    started_at = COALESCE(started_at, now()),
+    timeout_at = COALESCE(timeout_at, now() + timeout)
+WHERE id = $1
+  AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'timer'))
+RETURNING id;
+
+-- name: ChildFinished :one
+-- Fan-in. The counters are raised in one statement, so any number of
+-- children can finish at once and none is lost. The caller completes the container when
+-- done_children reaches expected_children.
+-- $1 container step id, $2 whether the scope failed
+UPDATE steps
+SET done_children   = done_children + 1,
+    failed_children = failed_children + CASE WHEN $2::boolean THEN 1 ELSE 0 END
+WHERE id = $1 AND status = 'waiting' AND waiting_for = 'children'
+RETURNING done_children, failed_children, expected_children, scope_id;
+
+-- name: StartTimer :one
+-- A wait step, or the delay between two loop iterations.
+-- $1 step id, $2 when to wake
+UPDATE steps
+SET status = 'waiting', waiting_for = 'timer', run_at = $2::timestamptz,
+    started_at = COALESCE(started_at, now())
+WHERE id = $1
+  AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'children'))
+RETURNING id;
+
+-- name: DueTimers :many
+-- $1 batch size
+SELECT id, scope_id, run_id, kind
+FROM steps
+WHERE status = 'waiting' AND waiting_for = 'timer' AND run_at <= now()
+ORDER BY run_at
+LIMIT $1
+FOR UPDATE SKIP LOCKED;
+
+-- name: FinishWaitingStep :one
+-- Ends a step the engine was holding: a wait whose timer fired, a container whose
+-- children are done, an approval step that was decided.
+-- $1 step id, $2 what it was waiting for, $3 status (success | failed), $4 output, $5 error
+UPDATE steps
+SET status = $3, waiting_for = NULL, output = $4::jsonb, error = $5::jsonb,
+    finished_at = now(), timeout_at = NULL
+WHERE id = $1 AND status = 'waiting' AND waiting_for = $2
+RETURNING scope_id, run_id, path;
+
+-- name: AgentUsage :one
+-- What an agent has spent so far, checked against its budget before each model turn.
+-- $1 the agent's scope id
+SELECT count(*) FILTER (WHERE kind = 'model_turn')              AS turns,
+       count(*) FILTER (WHERE kind = 'tool_call')               AS tool_calls,
+       COALESCE(sum(tokens_in), 0) + COALESCE(sum(tokens_out), 0) AS tokens,
+       COALESCE(sum(cost_usd), 0)                               AS cost_usd
+FROM steps
+WHERE scope_id = $1;
+
+
+-- =====================================================================
+-- Approvals
+-- =====================================================================
+
+-- name: HoldStepForApproval :one
+-- The input is written here and cannot change afterwards (trigger steps_freeze_input),
+-- so what the approver is shown is what will run.
+-- $1 step id, $2 input with expressions resolved
+UPDATE steps
+SET status = 'waiting', waiting_for = 'approval', input = $2::jsonb, started_at = now()
+WHERE id = $1 AND status = 'pending'
+RETURNING id;
+
+-- name: InsertApproval :exec
+-- $1 id, $2 step id, $3 run id, $4 by policy, $5 by flow, $6 capabilities,
+-- $7 approvers, $8 message, $9 details, $10 how long until it expires
+INSERT INTO approvals (id, step_id, run_id, by_policy, by_flow, capabilities,
+                       approvers, message, details, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6::text[],
+        $7::text[], $8, $9::jsonb, now() + $10::interval);
+
+-- name: DecideApproval :one
+-- No row means the decision did not count: already decided, expired, or this user
+-- is disabled or does not hold a role that may decide.
+-- $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment
+UPDATE approvals a
+SET status = $2, decided_at = now(), decided_by = $3, comment = $4
+WHERE a.id = $1
+  AND a.status = 'pending'
+  AND a.expires_at > now()
+  AND $2 IN ('approved', 'denied')
+  AND EXISTS (SELECT 1
+              FROM users u
+              WHERE u.id = $3 AND u.disabled_at IS NULL AND u.role = ANY(a.approvers))
+RETURNING a.step_id, a.run_id;
+
+-- name: ReleaseApprovedStep :one
+-- A gated node or tool call goes to the queue. An approval step simply succeeds.
+-- $1 step id
+UPDATE steps
+SET status      = CASE WHEN kind = 'approval' THEN 'success' ELSE 'queued' END,
+    waiting_for = NULL,
+    run_at      = now(),
+    finished_at = CASE WHEN kind = 'approval' THEN now() END
+WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
+RETURNING scope_id, run_id, path, status;
+
+-- name: RejectStep :one
+-- $1 step id, $2 error code (denied | timed_out)
+UPDATE steps
+SET status = 'failed', waiting_for = NULL, finished_at = now(),
+    error = jsonb_build_object('code', $2::text, 'message', 'approval ' || $2::text, 'retryable', false)
+WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
+RETURNING scope_id, run_id, path;
+
+-- name: ExpireApprovals :many
+-- No answer in time counts as a denial. Follow each row with RejectStep(step_id, 'timed_out').
+WITH due AS (
+  SELECT id
+  FROM approvals
+  WHERE status = 'pending' AND expires_at <= now()
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE approvals a
+SET status = 'timed_out', decided_at = now()
+FROM due
+WHERE a.id = due.id
+RETURNING a.id, a.step_id, a.run_id;
+
+
+-- =====================================================================
+-- Schedules
+-- =====================================================================
+
+-- name: TryClockLock :one
+-- Optional. With it, one engine instance at a time does the clock's work.
+-- Without it the row locks in DueSchedules and the dedupe key still prevent double starts.
+SELECT pg_try_advisory_xact_lock(hashtextextended('engine.clock', 0)) AS locked;
+
+-- name: DueSchedules :many
+-- db_now is returned so the engine works out missed slots against the database clock.
+-- $1 batch size
+SELECT t.workflow_id, t.trigger_id, t.next_fire_at, now() AS db_now
+FROM trigger_state t
+JOIN workflows w ON w.id = t.workflow_id
+WHERE t.type = 'schedule' AND t.enabled AND w.enabled AND t.next_fire_at <= now()
+ORDER BY t.next_fire_at
+LIMIT $1
+FOR UPDATE OF t SKIP LOCKED;
+
+-- name: AdvanceSchedule :exec
+-- $1 workflow id, $2 trigger id, $3 next slot, $4 the slot just handled
+UPDATE trigger_state
+SET next_fire_at = $3, last_fire_at = $4
+WHERE workflow_id = $1 AND trigger_id = $2;
+
+
+-- =====================================================================
+-- Cancelling
+-- =====================================================================
+
+-- name: RequestCancel :one
+-- $1 run id
+UPDATE runs
+SET cancel_requested_at = now()
+WHERE id = $1 AND status IN ('queued', 'running') AND cancel_requested_at IS NULL
+RETURNING id;
+
+-- name: CancelOpenSteps :many
+-- Everything that has not started is cancelled at once, in one transaction with
+-- RequestCancel, CancelPendingApprovals and CancelOpenScopes. Steps that are running
+-- learn of it at their next heartbeat and report CancelStep. When CountRunningSteps
+-- reaches zero the run is over: FinishRun with status canceled.
+-- $1 run id
+UPDATE steps
+SET status = 'canceled', waiting_for = NULL, finished_at = now(), timeout_at = NULL
+WHERE run_id = $1 AND status IN ('pending', 'queued', 'waiting')
+RETURNING id, scope_id, path, kind;
+
+-- name: CancelOpenScopes :exec
+-- Nothing new will start in them. Steps still running in them finish on their own.
+-- $1 run id
+UPDATE scopes
+SET status = 'canceled', finished_at = now()
+WHERE run_id = $1 AND status = 'running';
+
+-- name: CountRunningSteps :one
+-- $1 run id
+SELECT count(*) AS running FROM steps WHERE run_id = $1 AND status = 'running';
+
+-- name: CancelPendingApprovals :exec
+-- $1 run id
+UPDATE approvals
+SET status = 'canceled', decided_at = now()
+WHERE run_id = $1 AND status = 'pending';
+
+
+-- =====================================================================
+-- Events
+-- =====================================================================
+
+-- name: EnsureEventPartitions :one
+-- Called at start-up and once a day. Makes sure this month and the next $1 months
+-- have a partition in the event log. Returns how many it had to create.
+SELECT ensure_event_partitions($1::int) AS created;
+
+-- name: AppendEvent :exec
+-- $1 type, $2 run id, $3 scope id, $4 step id, $5 actor type, $6 actor id, $7 data
+INSERT INTO events (type, run_id, scope_id, step_id, actor_type, actor_id, data)
+VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb);
+
+-- name: RunHistory :many
+-- Everything that happened in one run, oldest first. Still answers after the run is pruned.
+-- $1 run id
+SELECT id, at, type, scope_id, step_id, actor_type, actor_id, data
+FROM events
+WHERE run_id = $1
+ORDER BY id;
+
+
+-- =====================================================================
+-- Notifications (the engine's own pings)
+-- =====================================================================
+
+-- name: InsertNotification :exec
+-- $1 kind, $2 payload, $3 approval id, $4 run id
+INSERT INTO notifications (kind, payload, approval_id, run_id)
+VALUES ($1, $2::jsonb, $3, $4);
+
+-- name: ClaimNotifications :many
+-- Takes a batch and pushes its next attempt into the future, which acts as a lease:
+-- if the sender dies mid-send, the row comes due again by itself.
+-- $1 batch size, $2 lease
+WITH due AS (
+  SELECT id
+  FROM notifications
+  WHERE status = 'pending' AND next_attempt_at <= now()
+  ORDER BY id
+  LIMIT $1
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE notifications n
+SET attempts = n.attempts + 1, next_attempt_at = now() + $2::interval
+FROM due
+WHERE n.id = due.id
+RETURNING n.id, n.kind, n.channel, n.payload, n.attempts;
+
+-- name: MarkNotificationSent :exec
+-- $1 notification id
+UPDATE notifications SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = $1;
+
+-- name: MarkNotificationFailed :exec
+-- $1 notification id, $2 error text, $3 delay before the next attempt, $4 most attempts
+UPDATE notifications
+SET last_error      = $2,
+    status          = CASE WHEN attempts >= $4::int THEN 'failed' ELSE 'pending' END,
+    next_attempt_at = now() + $3::interval
+WHERE id = $1;
+
+
+-- =====================================================================
+-- Workers
+-- =====================================================================
+
+-- name: RegisterWorker :exec
+-- $1 worker id, $2 hostname, $3 pid, $4 engine version, $5 lanes
+INSERT INTO workers (id, hostname, pid, engine_version, lanes)
+VALUES ($1, $2, $3, $4, $5::text[])
+ON CONFLICT (id) DO UPDATE
+SET hostname = EXCLUDED.hostname, pid = EXCLUDED.pid, engine_version = EXCLUDED.engine_version,
+    lanes = EXCLUDED.lanes, started_at = now(), last_seen_at = now(), stopped_at = NULL;
+
+-- name: WorkerSeen :exec
+-- $1 worker id
+UPDATE workers SET last_seen_at = now() WHERE id = $1;
+
+-- name: WorkerStopped :exec
+-- $1 worker id
+UPDATE workers SET stopped_at = now() WHERE id = $1;
+
+
+-- =====================================================================
+-- Retention (off unless the engine is configured to prune)
+-- =====================================================================
+
+-- name: PruneRuns :many
+-- Removes finished runs with their scopes, steps, step output, logs and approvals.
+-- The events table is untouched: the timeline of a pruned run is still there.
+-- $1 how old, $2 batch size
+DELETE FROM runs
+WHERE id IN (SELECT id
+             FROM runs
+             WHERE status IN ('success', 'failed', 'canceled', 'skipped')
+               AND finished_at < now() - $1::interval
+             ORDER BY finished_at
+             LIMIT $2)
+RETURNING id;

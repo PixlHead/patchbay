@@ -1,0 +1,555 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/workflow.v1alpha1.schema.json",
+  "$comment": "Placeholder $id. Replace the host with your own namespace before publishing.",
+  "title": "Workflow definition",
+  "description": "The only document the engine reads. The canvas and any other editor must compile down to this. The engine stores every saved definition as an immutable version, and a run keeps the version it started with.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "steps"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional pointer to this schema for editor support. Ignored by the engine."
+    },
+    "schema_version": {
+      "const": "v1alpha1",
+      "description": "Version of this definition format, so the engine can evolve the format without guessing."
+    },
+    "id": {
+      "$ref": "#/$defs/workflow_id",
+      "description": "Stable identifier of the workflow. Saving a changed definition under the same id creates a new version."
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 120,
+      "description": "Display name."
+    },
+    "description": {
+      "type": "string"
+    },
+    "input": {
+      "$ref": "#/$defs/object_schema",
+      "description": "JSON Schema for the run input. The engine validates input against it before creating a run, and editors generate the 'run now' form from it."
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "default": 50,
+      "description": "Higher values are claimed first when workers are busy. Use it to keep time-sensitive workflows ahead of bulk work."
+    },
+    "concurrency": {
+      "$ref": "#/$defs/concurrency"
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Values applied to every node step that does not set its own. Containers, agents, approvals and waits are not affected. A default retry is not applied to steps whose node is marked unsafe.",
+      "properties": {
+        "timeout": { "$ref": "#/$defs/duration" },
+        "retry": { "$ref": "#/$defs/retry" }
+      }
+    },
+    "triggers": {
+      "type": "array",
+      "description": "Automatic ways to start a run. A manual start by the admin or through the API is always available and needs no entry here.",
+      "items": { "$ref": "#/$defs/trigger" }
+    },
+    "steps": {
+      "$ref": "#/$defs/steps"
+    },
+    "on_failure": {
+      "$ref": "#/$defs/steps",
+      "description": "Steps that run once when the run fails. They form their own scope and may read run.error, run.failed_step and the outputs of steps that finished."
+    },
+    "output": {
+      "description": "The run's result: any JSON value, which may contain expressions. Returned to a webhook caller that waits, and to a parent workflow."
+    },
+    "ui": {
+      "$ref": "#/$defs/ui"
+    }
+  },
+  "$defs": {
+    "workflow_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,62}$"
+    },
+    "step_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "description": "Lowercase letters, digits and underscores. No dots, slashes or brackets, because the engine builds step paths such as check_hosts[2]/df from these ids."
+    },
+    "node_ref": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$",
+      "description": "A node type as module.node, for example ssh.exec. It must exist in a manifest compiled into the engine."
+    },
+    "duration": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(ms|s|m|h|d)$",
+      "description": "A whole number and one unit: ms, s, m, h or d. Examples: 30s, 5m, 12h, 3d."
+    },
+    "expression": {
+      "type": "string",
+      "pattern": "^\\$\\{[\\s\\S]+\\}$",
+      "description": "One expression filling the whole string, written ${...}, in the Expr language (expr-lang). It yields a typed value. Expressions are read-only and do no I/O, and the engine compiles every one when a definition is saved. Roots: input (run input), steps.<id>.output, steps.<id>.status, steps.<id>.error, run (id, started_at, failed_step, error), trigger (id, type, scheduled_for), plus the item and index of an enclosing foreach and loop.iteration inside a loop. Inside a container, steps.<id> means the current iteration's sibling first, then steps of enclosing scopes."
+    },
+    "template": {
+      "type": "string",
+      "description": "Text that may embed expressions as ${...}. Embedded results are converted to text. Write $${ for a literal ${."
+    },
+    "object_schema": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "object" }
+      },
+      "description": "A JSON Schema (draft 2020-12) whose top level describes an object."
+    },
+    "ui": {
+      "type": "object",
+      "description": "Free-form data for the canvas, such as positions, colours and notes. The engine never reads it, and changing it must not change behaviour."
+    },
+    "concurrency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["limit"],
+      "description": "Caps how many runs of this workflow are active at once, across all triggers. A limit of 1 with on_limit skip means runs never overlap.",
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1 },
+        "on_limit": {
+          "enum": ["queue", "skip", "fail"],
+          "default": "queue",
+          "description": "What happens to a new run when the limit is reached: wait in line, be dropped and logged, or be recorded as failed."
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_attempts"],
+      "description": "Applies only to errors the node marks as retryable, such as timeouts and rate limits. Validation and authentication errors are never retried. Not allowed on a step whose node is marked unsafe in its manifest: such a step runs once. The engine rejects the definition at save time.",
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Total attempts including the first."
+        },
+        "backoff": { "enum": ["constant", "exponential"], "default": "exponential" },
+        "initial_delay": { "$ref": "#/$defs/duration", "default": "5s" },
+        "max_delay": { "$ref": "#/$defs/duration", "default": "5m" },
+        "factor": { "type": "number", "minimum": 1, "default": 2 },
+        "jitter": {
+          "type": "boolean",
+          "default": true,
+          "description": "Randomize each delay so runs that failed together do not retry together."
+        }
+      }
+    },
+    "credential_bindings": {
+      "type": "object",
+      "description": "Maps each credential slot the node declares to the name of a stored credential. Secret values never appear in a definition and cannot be read by expressions.",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/step_id",
+          "description": "Unique among this workflow's triggers. Part of the dedupe key of every run the trigger creates."
+        },
+        "type": { "enum": ["schedule", "webhook"] },
+        "enabled": { "type": "boolean", "default": true },
+        "input": {
+          "type": "object",
+          "description": "Static values merged into the run input."
+        }
+      },
+      "$comment": "One if/then per type, so a validator reports the precise problem inside the matching type.",
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "schedule" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/trigger_schedule" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "webhook" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/trigger_webhook" }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "trigger_schedule": {
+      "required": ["cron"],
+      "properties": {
+        "type": { "const": "schedule" },
+        "cron": {
+          "type": "string",
+          "pattern": "^(\\S+\\s+){4}\\S+$",
+          "description": "Five fields: minute, hour, day of month, month, day of week."
+        },
+        "timezone": {
+          "type": "string",
+          "default": "UTC",
+          "description": "IANA zone name, for example Europe/Berlin. The engine computes the next slot in this zone and stores it as a UTC instant."
+        },
+        "catch_up": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "enum": ["none", "unlimited"] }
+          ],
+          "default": 10,
+          "description": "How many of the slots missed while the engine was down are run when it is back. A number runs that many of the most recent missed slots, the oldest of them first, and records the rest in the event log as skipped. none skips them all. unlimited runs every one. Left out, the engine's own setting applies, which is 10 unless the person running the engine changed it. Each run receives its own slot as trigger.scheduled_for."
+        }
+      }
+    },
+    "trigger_webhook": {
+      "required": ["path", "auth"],
+      "properties": {
+        "type": { "const": "webhook" },
+        "path": {
+          "type": "string",
+          "pattern": "^/[a-z0-9][a-z0-9/_-]*$",
+          "description": "Route under the engine's webhook prefix. Must be unique across all workflows."
+        },
+        "method": { "enum": ["POST", "PUT", "GET"], "default": "POST" },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "description": "Required, so an open webhook is always a written decision.",
+          "properties": {
+            "type": { "enum": ["hmac_sha256", "bearer", "none"] },
+            "credential": {
+              "type": "string",
+              "description": "Name of the stored credential holding the shared secret or token."
+            },
+            "header": {
+              "type": "string",
+              "description": "Header carrying the signature or token."
+            }
+          },
+          "if": {
+            "properties": { "type": { "enum": ["hmac_sha256", "bearer"] } }
+          },
+          "then": { "required": ["credential"] }
+        },
+        "respond": {
+          "enum": ["ack", "wait"],
+          "default": "ack",
+          "description": "ack answers 202 with the run id at once. wait holds the connection and returns the run's output."
+        },
+        "dedupe_header": {
+          "type": "string",
+          "description": "Header carrying the sender's delivery id. A repeated id creates no second run."
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Steps of one scope. Ids must be unique within the scope; the engine checks this at save time because JSON Schema cannot. The graph must be acyclic.",
+      "items": { "$ref": "#/$defs/step" }
+    },
+    "step": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/step_id" },
+        "type": { "enum": ["node", "switch", "foreach", "loop", "agent", "approval", "wait"] },
+        "name": { "type": "string", "maxLength": 120, "description": "Display name." },
+        "needs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/step_id" },
+          "description": "Sibling steps that must finish first. Omitted: the step waits for the one before it in the list. Empty list: it waits for nothing. Steps whose needs are met run in parallel."
+        },
+        "if": {
+          "$ref": "#/$defs/expression",
+          "description": "Evaluated when the step becomes ready. False marks the step skipped. A step that needs a skipped step still runs, and reads its output as null. Use this to skip one step; use a switch step to choose between branches."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "Wall-clock limit for the whole step. For an approval, reaching it counts as a denial."
+        },
+        "on_error": {
+          "enum": ["fail", "continue"],
+          "default": "fail",
+          "description": "fail stops the run and starts on_failure. continue lets later steps run; they can read steps.<id>.status and steps.<id>.error."
+        },
+        "ui": { "$ref": "#/$defs/ui" }
+      },
+      "$comment": "One if/then per type, so a validator reports the precise problem inside the matching type. Fields that belong to another type are rejected by unevaluatedProperties.",
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "node" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_node" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "switch" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_switch" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "foreach" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_foreach" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "loop" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_loop" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "agent" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_agent" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "approval" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_approval" }
+        },
+        {
+          "if": { "properties": { "type": { "const": "wait" } }, "required": ["type"] },
+          "then": { "$ref": "#/$defs/step_wait" }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "step_node": {
+      "description": "Runs one node. The engine checks 'with' against the node's params schema: literal values at save time, everything again after expressions resolve.",
+      "required": ["node"],
+      "properties": {
+        "type": { "const": "node" },
+        "node": { "$ref": "#/$defs/node_ref" },
+        "with": {
+          "type": "object",
+          "description": "Parameters for the node. Any value may be or contain an expression. The $from_agent marker is only meaningful in an agent's tool list and is rejected here.",
+          "additionalProperties": {
+            "not": { "type": "object", "required": ["$from_agent"] }
+          }
+        },
+        "credentials": { "$ref": "#/$defs/credential_bindings" },
+        "retry": { "$ref": "#/$defs/retry" },
+        "require_approval": {
+          "type": "boolean",
+          "default": false,
+          "description": "true makes this step wait for a person, who sees the node and its resolved parameters. false never removes a gate that the engine's policy requires."
+        }
+      }
+    },
+    "step_switch": {
+      "description": "Chooses one branch. Cases are tested in order and the first whose 'when' is true runs, as a child run. If none is true the default branch runs; with no default the step is skipped. One case plus a default is an if/else. Output: the output of the chosen branch's last step.",
+      "required": ["cases"],
+      "properties": {
+        "type": { "const": "switch" },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "when", "steps"],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/step_id",
+                "not": { "const": "default" },
+                "description": "Unique among the cases of this switch. Part of the step path, as in escalate/still_full/alert. The id 'default' is reserved for the default branch."
+              },
+              "name": { "type": "string", "maxLength": 120, "description": "Display name." },
+              "when": { "$ref": "#/$defs/expression" },
+              "steps": { "$ref": "#/$defs/steps" }
+            }
+          }
+        },
+        "default": {
+          "$ref": "#/$defs/steps",
+          "description": "Runs when no case matches."
+        }
+      }
+    },
+    "step_foreach": {
+      "description": "Runs the nested steps once per item, each iteration as a child run. Output: an array with one entry per item, holding the output of that iteration's last step.",
+      "required": ["items", "steps"],
+      "properties": {
+        "type": { "const": "foreach" },
+        "items": {
+          "anyOf": [{ "$ref": "#/$defs/expression" }, { "type": "array" }],
+          "description": "The list to iterate: a literal array or an expression that yields one."
+        },
+        "as": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "default": "item",
+          "description": "Name under which nested steps read the current item. The position is always available as index."
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "How many iterations may run at once."
+        },
+        "max_items": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "The step fails before starting if the list is longer than this."
+        },
+        "on_item_error": {
+          "enum": ["fail", "continue"],
+          "default": "fail",
+          "description": "continue keeps going past a failed iteration and puts null in its place in the output."
+        },
+        "steps": { "$ref": "#/$defs/steps" }
+      }
+    },
+    "step_loop": {
+      "description": "Repeats the nested steps, one iteration at a time, each as a child run. Always bounded. Output: the output of the final iteration's last step.",
+      "required": ["max_iterations", "steps"],
+      "properties": {
+        "type": { "const": "loop" },
+        "until": {
+          "$ref": "#/$defs/expression",
+          "description": "Evaluated after each iteration, in that iteration's scope. The loop ends when it is true. Omitted: the loop runs max_iterations times."
+        },
+        "max_iterations": { "type": "integer", "minimum": 1 },
+        "delay": {
+          "$ref": "#/$defs/duration",
+          "description": "Pause between iterations. No worker is held while waiting."
+        },
+        "on_exhausted": {
+          "enum": ["fail", "continue"],
+          "default": "fail",
+          "description": "What happens when max_iterations is reached while until is still false."
+        },
+        "steps": { "$ref": "#/$defs/steps" }
+      }
+    },
+    "step_agent": {
+      "description": "Runs a model in a loop owned by the engine. Every model turn and every tool call is a persisted child step, so a crash resumes mid-conversation. Tool calls pass through the same approval gate as node steps. Output: the final answer, shaped by output_schema when given.",
+      "required": ["model", "prompt", "budget"],
+      "properties": {
+        "type": { "const": "agent" },
+        "model": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "name"],
+          "properties": {
+            "provider": {
+              "type": "string",
+              "description": "Name of a model provider profile in the engine's configuration. The profile holds the endpoint and key, so none appear here."
+            },
+            "name": { "type": "string", "description": "Model identifier as the provider spells it." },
+            "max_output_tokens": { "type": "integer", "minimum": 1 },
+            "temperature": { "type": "number", "minimum": 0 }
+          }
+        },
+        "system": { "$ref": "#/$defs/template" },
+        "prompt": { "$ref": "#/$defs/template", "description": "The task given to the agent." },
+        "tools": {
+          "type": "array",
+          "default": [],
+          "description": "The only nodes the agent may call. An empty list means the agent can only answer.",
+          "items": { "$ref": "#/$defs/tool_grant" }
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_turns"],
+          "description": "Hard limits. The agent stops at whichever is reached first.",
+          "properties": {
+            "max_turns": { "type": "integer", "minimum": 1, "description": "Model calls." },
+            "max_tool_calls": { "type": "integer", "minimum": 0 },
+            "max_tokens": { "type": "integer", "minimum": 1, "description": "Input plus output tokens, summed over all turns." },
+            "max_cost_usd": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        "output_schema": {
+          "$ref": "#/$defs/object_schema",
+          "description": "When given, the final answer must be a JSON object matching it."
+        },
+        "on_exhausted": {
+          "enum": ["fail", "continue"],
+          "default": "fail",
+          "description": "What happens when a budget limit is reached before the agent finishes."
+        }
+      }
+    },
+    "tool_grant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node"],
+      "description": "Lets an agent call one node. The node's manifest must mark it as usable by agents. The model can set only the parameters handed to it in 'with'; everything else is out of its reach.",
+      "properties": {
+        "node": { "$ref": "#/$defs/node_ref" },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "description": "Tool name shown to the model. Default: the node type with the dot replaced by an underscore. Must be unique within the agent."
+        },
+        "description": {
+          "type": "string",
+          "description": "Replaces the manifest's description in what the model sees."
+        },
+        "with": {
+          "type": "object",
+          "description": "The node's parameters, each either fixed or handed to the model. A plain value, which may contain expressions, is fixed by the author and hidden from the model. A value of the form {\"$from_agent\": ...} hands that one parameter to the model. A parameter not listed keeps the node's default and stays hidden. At save time the engine rejects a required parameter that is neither fixed nor handed over.",
+          "additionalProperties": {
+            "if": { "type": "object", "required": ["$from_agent"] },
+            "then": { "$ref": "#/$defs/from_agent" }
+          }
+        },
+        "credentials": { "$ref": "#/$defs/credential_bindings" },
+        "require_approval": {
+          "type": "boolean",
+          "default": false,
+          "description": "true makes every call of this tool wait for a person. false never removes a gate that the engine's policy requires."
+        }
+      }
+    },
+    "from_agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["$from_agent"],
+      "description": "Marks one tool parameter as set by the model. Its type and limits still come from the node's params schema, and the engine validates what the model supplies against it.",
+      "properties": {
+        "$from_agent": {
+          "anyOf": [{ "const": true }, { "type": "string", "minLength": 1 }],
+          "description": "true shows the model the parameter's description from the node manifest. A string replaces that description with guidance written for this agent."
+        }
+      }
+    },
+    "step_approval": {
+      "description": "Pauses the run until a person decides. Approved: the step succeeds with output {decision, by, at, comment}. Denied or timed out: the step fails with error code denied or timed_out, so the default is that nothing after it runs.",
+      "required": ["message"],
+      "properties": {
+        "type": { "const": "approval" },
+        "message": { "$ref": "#/$defs/template", "description": "What the approver is asked." },
+        "details": {
+          "type": "object",
+          "description": "Named values shown with the request, which may be expressions. Show the approver exactly what will happen next."
+        },
+        "approvers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+          "default": ["admin"],
+          "description": "Who may decide. The first build accepts only admin; roles arrive with user management."
+        }
+      }
+    },
+    "step_wait": {
+      "description": "Pauses the run without holding a worker.",
+      "properties": {
+        "type": { "const": "wait" },
+        "for": { "$ref": "#/$defs/duration" },
+        "until": {
+          "type": "string",
+          "description": "An RFC 3339 timestamp, or an expression that yields one."
+        },
+        "timeout": false
+      },
+      "oneOf": [{ "required": ["for"] }, { "required": ["until"] }]
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "schema_version": "v1alpha1",
+  "id": "hello",
+  "steps": [
+    {
+      "id": "greet",
+      "type": "node",
+      "node": "discord.send_message",
+      "credentials": { "webhook": "ops_channel" },
+      "with": { "content": "Hello from run ${run.id}" }
+    }
+  ]
+}

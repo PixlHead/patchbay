@@ -1,0 +1,190 @@
+{
+  "schema_version": "v1alpha1",
+  "id": "disk_cleanup",
+  "name": "Nightly disk check and cleanup",
+  "description": "Checks disk usage on each host, lets an agent clean up the ones that are too full, verifies the result and posts a report.",
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "hosts": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["app-1.internal", "db-1.internal"]
+      },
+      "threshold_percent": { "type": "integer", "minimum": 1, "maximum": 99, "default": 85 }
+    }
+  },
+  "priority": 70,
+  "concurrency": { "limit": 1, "on_limit": "skip" },
+  "defaults": { "timeout": "2m" },
+  "triggers": [
+    {
+      "id": "nightly",
+      "type": "schedule",
+      "cron": "0 2 * * *",
+      "timezone": "Europe/Berlin",
+      "catch_up": 1
+    },
+    {
+      "id": "disk_alert",
+      "type": "webhook",
+      "path": "/hooks/disk-alert",
+      "auth": { "type": "hmac_sha256", "credential": "alert_hook_secret", "header": "X-Signature" },
+      "respond": "ack",
+      "dedupe_header": "X-Delivery-Id"
+    }
+  ],
+  "steps": [
+    {
+      "id": "check_hosts",
+      "type": "foreach",
+      "name": "Measure every host",
+      "items": "${input.hosts}",
+      "as": "host",
+      "concurrency": 2,
+      "max_items": 20,
+      "steps": [
+        {
+          "id": "df",
+          "type": "node",
+          "node": "ssh.exec",
+          "credentials": { "key": "ops_ssh" },
+          "with": { "host": "${host}", "user": "ops", "command": "df -P /" }
+        }
+      ]
+    },
+    {
+      "id": "triage",
+      "type": "agent",
+      "name": "Clean up full disks",
+      "timeout": "30m",
+      "model": { "provider": "primary", "name": "your-model-id", "max_output_tokens": 4000 },
+      "system": "You are a careful operations assistant. Delete only caches, rotated logs and temporary files. Never touch databases or user data.",
+      "prompt": "Disk usage per host, in the order of ${input.hosts}: ${steps.check_hosts.output}. For each host above ${input.threshold_percent} percent, free space and then report what you did.",
+      "tools": [
+        {
+          "node": "ssh.exec",
+          "name": "run_on_host",
+          "description": "Run a shell command on one of the hosts as the ops user.",
+          "with": {
+            "user": "ops",
+            "host": { "$from_agent": "One of the hosts named in the task." },
+            "command": { "$from_agent": true }
+          },
+          "credentials": { "key": "ops_ssh" },
+          "require_approval": true
+        }
+      ],
+      "budget": { "max_turns": 12, "max_tool_calls": 20, "max_tokens": 200000, "max_cost_usd": 2 },
+      "output_schema": {
+        "type": "object",
+        "required": ["summary", "cleaned_hosts"],
+        "properties": {
+          "summary": { "type": "string" },
+          "cleaned_hosts": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    {
+      "id": "settle",
+      "type": "wait",
+      "needs": ["triage"],
+      "for": "10m"
+    },
+    {
+      "id": "verify",
+      "type": "loop",
+      "name": "Re-check until under the threshold",
+      "max_iterations": 5,
+      "delay": "1m",
+      "until": "${steps.recheck.output.exit_code == 0}",
+      "on_exhausted": "continue",
+      "steps": [
+        {
+          "id": "recheck",
+          "type": "node",
+          "node": "ssh.exec",
+          "credentials": { "key": "ops_ssh" },
+          "with": {
+            "host": "${input.hosts[0]}",
+            "user": "ops",
+            "command": "test \"$(df -P / | tail -1 | tr -s ' ' | cut -d' ' -f5 | tr -d %)\" -lt ${input.threshold_percent}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "escalate",
+      "type": "switch",
+      "name": "Tell the channel how it ended",
+      "cases": [
+        {
+          "id": "still_full",
+          "when": "${steps.verify.output.exit_code != 0}",
+          "steps": [
+            {
+              "id": "alert",
+              "type": "node",
+              "node": "discord.send_message",
+              "credentials": { "webhook": "ops_channel" },
+              "with": { "content": "${input.hosts[0]} is still above ${input.threshold_percent} percent after cleanup." }
+            }
+          ]
+        }
+      ],
+      "default": [
+        {
+          "id": "all_clear",
+          "type": "node",
+          "node": "discord.send_message",
+          "credentials": { "webhook": "ops_channel" },
+          "with": { "content": "Disk usage is back under the threshold." }
+        }
+      ]
+    },
+    {
+      "id": "confirm_report",
+      "type": "approval",
+      "needs": ["triage"],
+      "message": "Post the cleanup report to the team channel?",
+      "details": { "summary": "${steps.triage.output.summary}" },
+      "approvers": ["admin"],
+      "timeout": "12h",
+      "on_error": "continue"
+    },
+    {
+      "id": "report",
+      "type": "node",
+      "needs": ["escalate", "confirm_report"],
+      "if": "${steps.confirm_report.status == 'success'}",
+      "node": "discord.send_message",
+      "credentials": { "webhook": "ops_channel" },
+      "with": { "content": "Disk cleanup finished. ${steps.triage.output.summary}" }
+    }
+  ],
+  "on_failure": [
+    {
+      "id": "notify_failure",
+      "type": "node",
+      "node": "discord.send_message",
+      "credentials": { "webhook": "ops_channel" },
+      "with": { "content": "disk_cleanup failed at ${run.failed_step}: ${run.error.message}" }
+    }
+  ],
+  "output": {
+    "cleaned_hosts": "${steps.triage.output.cleaned_hosts}",
+    "verified": "${steps.verify.status == 'success'}"
+  },
+  "ui": {
+    "positions": {
+      "check_hosts": { "x": 0, "y": 0 },
+      "triage": { "x": 280, "y": 0 },
+      "settle": { "x": 560, "y": -80 },
+      "verify": { "x": 840, "y": -80 },
+      "escalate": { "x": 1120, "y": -80 },
+      "confirm_report": { "x": 560, "y": 80 },
+      "report": { "x": 1400, "y": 0 }
+    }
+  }
+}
