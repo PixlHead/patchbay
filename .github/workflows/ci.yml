@@ -18,5 +18,6 @@ jobs:
         with:
           go-version-file: go.work
           cache-dependency-path: "**/go.sum"
+      - run: make generate-check
       - run: make vet
       - run: make test
