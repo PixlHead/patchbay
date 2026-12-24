@@ -149,10 +149,34 @@ func TestUnreadableAnswer(t *testing.T) {
 		{"empty", ""},
 		{"cut off", `{"id":"11223`},
 		{"an id of the wrong type", `{"id":123}`},
+		{"no id", `{}`},
+		{"an empty id", `{"id":""}`},
+		{"null", `null`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			webhook := serve(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, tc.answer) })
-			wantError(t, send(t.Context(), t, webhook, hello), "bad_reply", false, "could not read Discord's answer: ")
+			wantError(t, send(t.Context(), t, webhook, hello), "bad_reply", false, "Discord's answer")
+		})
+	}
+}
+
+// The webhook's own query is kept, and wait is always true.
+func TestQuery(t *testing.T) {
+	for own, want := range map[string]string{
+		"":                        "wait=true",
+		"?":                       "wait=true",
+		"?thread_id=5":            "thread_id=5&wait=true",
+		"?wait=false&thread_id=5": "thread_id=5&wait=true",
+	} {
+		t.Run(own, func(t *testing.T) {
+			var got string
+			webhook := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				got = r.URL.RawQuery
+				io.WriteString(w, `{"id":"123"}`)
+			})
+			if r := send(t.Context(), t, webhook+own, hello); r.Err != nil || got != want {
+				t.Errorf("the server got the query %q, want %q, error %v", got, want, r.Err)
+			}
 		})
 	}
 }
@@ -166,20 +190,21 @@ func TestNoConnection(t *testing.T) {
 	wantError(t, send(t.Context(), t, webhook, hello), "unreachable", true, "could not reach Discord: ")
 }
 
+// The hosts cannot exist, so that a node that wrongly sends reaches nobody.
 func TestBadURL(t *testing.T) {
-	for _, tc := range []struct {
-		name, webhook, code string
-		retryable           bool
-	}{
-		{"a space in the host", "https://discord .com" + path, "bad_webhook", false},
-		{"a line break", "https://discord.com" + path + "\n", "bad_webhook", false},
-		{"a bad port", "https://discord.com:port" + path, "bad_webhook", false},
-		// Go accepts these as URLs, and only the attempt to send fails.
-		{"no scheme", "discord.com" + path, "unreachable", true},
-		{"no host", "https://" + path, "unreachable", true},
+	for _, tc := range []struct{ name, webhook string }{
+		{"a space in the host", "https://discord .invalid" + path},
+		{"a line break", "https://discord.invalid" + path + "\n"},
+		{"a bad port", "https://discord.invalid:port" + path},
+		{"a bad query", "https://discord.invalid" + path + "?thread_id=%zz"},
+		// Go accepts these as URLs, but no request can go to them.
+		{"no scheme", "discord.invalid" + path},
+		{"another scheme", "ftp://discord.invalid" + path},
+		{"no host", "https://" + path},
+		{"only a port", "https://:443" + path},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wantError(t, send(t.Context(), t, tc.webhook, hello), tc.code, tc.retryable, "")
+			wantError(t, send(t.Context(), t, tc.webhook, hello), "bad_webhook", false, "the stored webhook URL is not valid")
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"net/http"
+	"net/url"
 
 	"github.com/PixlHead/patchbay/sdk"
 )
@@ -37,16 +38,20 @@ type sent struct {
 	MessageID string `json:"message_id"`
 }
 
+var errBadWebhook = sdk.Fail("bad_webhook", "the stored webhook URL is not valid")
+
 func sendMessage(ctx context.Context, call sdk.Call[message, credentials]) (sent, error) {
 	body, err := json.Marshal(call.Params)
 	if err != nil {
 		return sent{}, err
 	}
-	// With wait=true, Discord answers with the message it created.
-	to := call.Credentials.Webhook.URL.Reveal() + "?wait=true"
+	to, ok := address(call.Credentials.Webhook.URL)
+	if !ok {
+		return sent{}, errBadWebhook
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, to, bytes.NewReader(body))
 	if err != nil { // the error quotes the URL, which is the secret
-		return sent{}, sdk.Fail("bad_webhook", "the stored webhook URL is not valid")
+		return sent{}, errBadWebhook
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// Not an http.Client: it puts the URL in its errors and follows redirects. After a
@@ -69,5 +74,25 @@ func sendMessage(ctx context.Context, call sdk.Call[message, credentials]) (sent
 	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
 		return sent{}, sdk.Fail("bad_reply", "could not read Discord's answer: %w", err)
 	}
+	if reply.ID == "" {
+		return sent{}, sdk.Fail("bad_reply", "Discord's answer has no message id")
+	}
 	return sent{MessageID: reply.ID}, nil
+}
+
+// address returns the URL to post to, or false if the webhook's URL is not one that a
+// request can go to. It gives no reason, because Go's errors quote the URL.
+func address(webhook sdk.Secret) (string, bool) {
+	u, err := url.Parse(webhook.Reveal())
+	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "" {
+		return "", false
+	}
+	// The URL can have a query of its own, such as the thread to post in.
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", false
+	}
+	query.Set("wait", "true") // Discord then answers with the message it created
+	u.RawQuery = query.Encode()
+	return u.String(), true
 }
