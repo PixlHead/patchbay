@@ -38,7 +38,7 @@ func TestAppendOnly(t *testing.T) {
 	t.Parallel()
 	scenario(t, func(e *env) {
 		owner := testdb.Owner(t, e.cfg)
-		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "test.event", ActorType: "engine", Column7: []byte(`{"n": 1}`)}))
+		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "test.event", ActorType: "engine", Data: []byte(`{"n": 1}`)}))
 		events := func() int { return val[int](e, e.conn, `SELECT count(*) FROM events WHERE type = 'test.event'`) }
 		e.check("engine can append an event", events() == 1)
 		for _, c := range []struct{ table, update string }{
@@ -67,7 +67,7 @@ func TestEventPartitions(t *testing.T) {
 	t.Parallel()
 	scenario(t, func(e *env) {
 		owner := testdb.Owner(t, e.cfg)
-		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "test.event", ActorType: "engine", Column7: []byte(`{}`)}))
+		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "test.event", ActorType: "engine", Data: []byte(`{}`)}))
 		this := val[string](e, e.conn, `SELECT 'events_' || to_char(now() AT TIME ZONE 'UTC', 'YYYY_MM')`)
 		parts := val[[]string](e, owner, `SELECT array_agg(c.relname::text ORDER BY c.relname) FROM pg_inherits i
 			JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'events'::regclass`)
@@ -154,19 +154,19 @@ func TestRetention(t *testing.T) {
 		item := e.scope(e.q, r, each, "each[0]", []byte(`{"item": "db1", "index": 0}`))
 		df := e.step(e.q, item, "df", path("each[0]/df"), pending)
 		ask := e.hold(e.q, df, r, []byte(`{}`))
-		done(e.q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "approval_requested", Column2: []byte(`{}`), ApprovalID: ask, RunID: r.id}))
+		done(e.q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "approval_requested", Payload: []byte(`{}`), ApprovalID: ask, RunID: r.id}))
 		e.exec(e.conn, `INSERT INTO step_logs (step_id, attempt, stream, line) VALUES ($1, 1, 'stdout', 'hello')`, df)
-		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "run.created", RunID: r.id, ScopeID: r.top.id, ActorType: "user", ActorID: text(e.user.String()), Column7: []byte(`{}`)}))
-		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "approval.requested", RunID: r.id, ScopeID: item.id, StepID: df, ActorType: "engine", Column7: []byte(`{}`)}))
+		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "run.created", RunID: r.id, ScopeID: r.top.id, ActorType: "user", ActorID: text(e.user.String()), Data: []byte(`{}`)}))
+		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "approval.requested", RunID: r.id, ScopeID: item.id, StepID: df, ActorType: "engine", Data: []byte(`{}`)}))
 		e.decide(ask, "denied", e.user)
 		must(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: df, Column2: "denied"}))
 
 		denied, childFailed, stepFailed := []byte(`{"code": "denied"}`), []byte(`{"code": "child_failed"}`), []byte(`{"code": "step_failed"}`)
-		inner := must(e.q.FinishScope(e.ctx, db.FinishScopeParams{ID: item.id, Status: "failed", Column4: denied}))
+		inner := must(e.q.FinishScope(e.ctx, db.FinishScopeParams{ID: item.id, Status: "failed", Error: denied}))
 		child := must(e.q.ChildFinished(e.ctx, db.ChildFinishedParams{ID: each, Column2: true}))
-		container := must(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{ID: each, WaitingFor: text("children"), Status: "failed", Column5: childFailed}))
-		outer := must(e.q.FinishScope(e.ctx, db.FinishScopeParams{ID: r.top.id, Status: "failed", Column4: stepFailed}))
-		finished := must(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "failed", Column4: stepFailed}))
+		container := must(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{ID: each, WaitingFor: text("children"), Status: "failed", Error: childFailed}))
+		outer := must(e.q.FinishScope(e.ctx, db.FinishScopeParams{ID: r.top.id, Status: "failed", Error: stepFailed}))
+		finished := must(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "failed", Error: stepFailed}))
 		e.check("a failure travels up: scope, the step that opened it, the top scope, the run",
 			inner.ParentStepID == each && child.DoneChildren == 1 && child.FailedChildren == 1 &&
 				container.ScopeID == r.top.id && !outer.ParentStepID.Valid && outer.RunID == r.id && finished == workflow)

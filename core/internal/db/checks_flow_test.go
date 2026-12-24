@@ -55,7 +55,7 @@ func TestNoReopenAndFrozenInput(t *testing.T) {
 	scenario(t, func(e *env) {
 		r := e.run()
 		s := e.step(e.q, r.top, "done", pending)
-		queue := db.QueueStepParams{ID: s, Column2: []byte(`{"command": "df -h"}`)}
+		queue := db.QueueStepParams{ID: s, Input: []byte(`{"command": "df -h"}`)}
 		e.check("queued with its input", maybe(e.q.QueueStep(e.ctx, queue)) != nil)
 		e.check("changing the input of a queued step refused",
 			e.raises(e.conn, `UPDATE steps SET input = '{"command": "rm -rf /"}' WHERE id = $1`, s) == restrict)
@@ -85,8 +85,8 @@ func TestApprovals(t *testing.T) {
 		// All or nothing: the step, the request and the ping are one transaction.
 		ask := func(q *db.Queries) pgtype.UUID {
 			id := e.hold(q, gated, r, []byte(input))
-			done(q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "approval_requested", Column2: []byte(`{}`), ApprovalID: id, RunID: r.id}))
-			done(q.AppendEvent(e.ctx, db.AppendEventParams{Type: "approval.requested", RunID: r.id, ScopeID: r.top.id, StepID: gated, ActorType: "engine", Column7: []byte(`{}`)}))
+			done(q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "approval_requested", Payload: []byte(`{}`), ApprovalID: id, RunID: r.id}))
+			done(q.AppendEvent(e.ctx, db.AppendEventParams{Type: "approval.requested", RunID: r.id, ScopeID: r.top.id, StepID: gated, ActorType: "engine", Data: []byte(`{}`)}))
 			return id
 		}
 		tx, q := e.begin(e.conn)
@@ -216,7 +216,7 @@ func TestAdvance(t *testing.T) {
 			if err != nil || st["x"] != "success" || st["y"] != "success" {
 				return false, err
 			}
-			if _, err := q.QueueStep(e.ctx, db.QueueStepParams{ID: p.z, Column2: []byte(`{"from": "advance"}`)}); err != nil {
+			if _, err := q.QueueStep(e.ctx, db.QueueStepParams{ID: p.z, Input: []byte(`{"from": "advance"}`)}); err != nil {
 				return false, err
 			}
 			_, err = q.SkipStep(e.ctx, p.opt)
@@ -260,7 +260,7 @@ func TestAdvance(t *testing.T) {
 			!didA && didB && st["z"] == "queued", didA, didB, st)
 		e.check("the step whose condition was false is skipped", st["opt"] == "skipped")
 		e.check("queueing it a second time returns no row",
-			maybe(e.q.QueueStep(e.ctx, db.QueueStepParams{ID: p.z, Column2: []byte(`{"again": true}`)})) == nil)
+			maybe(e.q.QueueStep(e.ctx, db.QueueStepParams{ID: p.z, Input: []byte(`{"again": true}`)})) == nil)
 	})
 }
 
@@ -299,7 +299,7 @@ func TestFanIn(t *testing.T) {
 		e.check("failed counter is exactly 10", counts[1] == 10, counts)
 		e.check("each caller saw a different count, so exactly one saw the last", slices.Equal(seen, want), seen)
 		e.check("container completes", maybe(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{
-			ID: each, WaitingFor: text("children"), Status: "success", Column4: []byte(`{"results": []}`),
+			ID: each, WaitingFor: text("children"), Status: "success", Output: []byte(`{"results": []}`),
 		})) != nil)
 		e.check("a child reporting after that is ignored",
 			maybe(e.q.ChildFinished(e.ctx, db.ChildFinishedParams{ID: each})) == nil)
@@ -315,7 +315,7 @@ func TestTimers(t *testing.T) {
 		soon := e.step(e.q, r.top, "soon", kind("wait"), pending)
 		now := val[time.Time](e, e.conn, `SELECT now()`)
 		timer := func(id pgtype.UUID, when time.Time) {
-			must(e.q.StartTimer(e.ctx, db.StartTimerParams{ID: id, Column2: at(when)}))
+			must(e.q.StartTimer(e.ctx, db.StartTimerParams{ID: id, RunAt: at(when)}))
 		}
 		timer(settle, now.Add(10*time.Minute))
 		timer(soon, now.Add(-time.Second))
@@ -501,7 +501,7 @@ func TestCancel(t *testing.T) {
 		gated := e.step(e.q, r.top, "gated_one", pending)
 		ask := e.hold(e.q, gated, r, []byte(`{}`))
 		beat := e.heartbeat(c, "w")
-		e.check("heartbeat before the request: no cancel flag", beat != nil && *beat == any(false))
+		e.check("heartbeat before the request: no cancel flag", beat != nil && !*beat)
 		tx, q := e.begin(e.conn)
 		requested := maybe(q.RequestCancel(e.ctx, r.id))
 		gone := map[pgtype.UUID]bool{}
@@ -517,7 +517,7 @@ func TestCancel(t *testing.T) {
 			val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, ask) == "canceled" && e.decide(ask, "approved", e.user) == nil)
 		beat = e.heartbeat(c, "w")
 		e.check("the running step is told at its next heartbeat",
-			beat != nil && *beat == any(true) && must(e.q.CountRunningSteps(e.ctx, r.id)) == 1)
+			beat != nil && *beat && must(e.q.CountRunningSteps(e.ctx, r.id)) == 1)
 		stopped := maybe(e.q.CancelStep(e.ctx, db.CancelStepParams{ID: running, WorkerID: text("w"), Attempt: c.Attempt}))
 		e.check("the worker reports it stopped", stopped != nil && e.stepStatus(running) == "canceled")
 		e.check("nothing from the run can be claimed", e.claim("w") == nil)
@@ -526,7 +526,7 @@ func TestCancel(t *testing.T) {
 				maybe(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "canceled"})) != nil &&
 				val[string](e, e.conn, `SELECT status FROM scopes WHERE id = $1`, r.top.id) == "canceled")
 		e.check("a second cancel request returns no row", maybe(e.q.RequestCancel(e.ctx, r.id)) == nil)
-		e.check("IsCancelRequested agrees", must(e.q.IsCancelRequested(e.ctx, r.id)) == any(true))
+		e.check("IsCancelRequested agrees", must(e.q.IsCancelRequested(e.ctx, r.id)))
 	})
 }
 
@@ -573,7 +573,7 @@ func TestNotifications(t *testing.T) {
 	t.Parallel()
 	scenario(t, func(e *env) {
 		for i := range 6 {
-			done(e.q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "worker_lost", Column2: fmt.Appendf(nil, `{"n": %d}`, i)}))
+			done(e.q.InsertNotification(e.ctx, db.InsertNotificationParams{Kind: "worker_lost", Payload: fmt.Appendf(nil, `{"n": %d}`, i)}))
 		}
 		claim := func(q *db.Queries, n int32, lease time.Duration) (ids []int64, tries []int32) {
 			for _, p := range must(q.ClaimNotifications(e.soon(), db.ClaimNotificationsParams{Limit: n, Column2: span(lease)})) {
@@ -619,7 +619,7 @@ func TestWorkers(t *testing.T) {
 	scenario(t, func(e *env) {
 		const id = "box-1:4242"
 		register := func(pid int32, version string, lanes ...string) {
-			done(e.q.RegisterWorker(e.ctx, db.RegisterWorkerParams{ID: id, Hostname: "box", Pid: count(pid), EngineVersion: version, Column5: lanes}))
+			done(e.q.RegisterWorker(e.ctx, db.RegisterWorkerParams{ID: id, Hostname: "box", Pid: count(pid), EngineVersion: version, Lanes: lanes}))
 		}
 		register(4242, "0.1.0", "default", "timed")
 		register(4243, "0.1.1", "timed")
