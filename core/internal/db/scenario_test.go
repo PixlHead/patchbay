@@ -252,7 +252,7 @@ type run struct {
 func (e *env) tryRun(q *db.Queries, change ...func(*db.CreateRunParams)) (*run, error) {
 	p := db.CreateRunParams{
 		ID: uuid(), WorkflowID: workflow, VersionID: e.version, PolicyVersionID: e.policy, Status: "running",
-		Lane: "default", Priority: 50, Column11: []byte(`{}`), CreatedBy: e.user,
+		Lane: "default", Priority: 50, Input: []byte(`{}`), CreatedBy: e.user,
 	}
 	for _, f := range change {
 		f(&p)
@@ -280,7 +280,7 @@ func dedupe(key string) func(*db.CreateRunParams) {
 
 func (e *env) scope(q *db.Queries, r *run, parent pgtype.UUID, path string, vars []byte) scope {
 	s := scope{uuid(), r.id}
-	done(q.CreateScope(e.ctx, db.CreateScopeParams{ID: s.id, RunID: r.id, ParentStepID: parent, Path: path, Column5: vars}))
+	done(q.CreateScope(e.ctx, db.CreateScopeParams{ID: s.id, RunID: r.id, ParentStepID: parent, Path: path, Vars: vars}))
 	return s
 }
 
@@ -294,7 +294,7 @@ func path(s string) stepOption         { return func(p *db.InsertStepParams) { p
 func lane(s string) stepOption         { return func(p *db.InsertStepParams) { p.Lane = s } }
 func priority(n int16) stepOption      { return func(p *db.InsertStepParams) { p.Priority = n } }
 func attempts(n int32) stepOption      { return func(p *db.InsertStepParams) { p.MaxAttempts = n } }
-func limit(d time.Duration) stepOption { return func(p *db.InsertStepParams) { p.Column13 = span(d) } }
+func limit(d time.Duration) stepOption { return func(p *db.InsertStepParams) { p.Timeout = span(d) } }
 
 // newStep describes a queued node step, changed by the options.
 func newStep(s scope, key string, options ...stepOption) db.InsertStepParams {
@@ -327,20 +327,20 @@ func (e *env) claim(worker string, lanes ...string) *db.ClaimStepRow {
 
 // completion is a successful result for a claimed step.
 func completion(c *db.ClaimStepRow, worker, output string) db.CompleteStepParams {
-	return db.CompleteStepParams{ID: c.ID, WorkerID: text(worker), Attempt: c.Attempt, Column4: []byte(output)}
+	return db.CompleteStepParams{ID: c.ID, WorkerID: text(worker), Attempt: c.Attempt, Output: []byte(output)}
 }
 
 func (e *env) complete(c *db.ClaimStepRow, worker, output string) *db.CompleteStepRow {
 	return maybe(e.q.CompleteStep(e.ctx, completion(c, worker, output)))
 }
 
-func (e *env) heartbeat(c *db.ClaimStepRow, worker string) *any {
+func (e *env) heartbeat(c *db.ClaimStepRow, worker string) *bool {
 	return maybe(e.q.Heartbeat(e.ctx, db.HeartbeatParams{ID: c.ID, WorkerID: text(worker), Attempt: c.Attempt}))
 }
 
 func (e *env) fail(c *db.ClaimStepRow, worker, failure string, retryable bool, delay time.Duration) *db.FailStepRow {
 	return maybe(e.q.FailStep(e.ctx, db.FailStepParams{
-		ID: c.ID, WorkerID: text(worker), Attempt: c.Attempt, Column4: []byte(failure), Column5: retryable, Column6: span(delay),
+		ID: c.ID, WorkerID: text(worker), Attempt: c.Attempt, Error: []byte(failure), Column5: retryable, Column6: span(delay),
 	}))
 }
 
@@ -368,14 +368,14 @@ func (e *env) stepError(id pgtype.UUID) string {
 // approval describes a request that policy requires, open for an hour.
 func approval(step pgtype.UUID, r *run) db.InsertApprovalParams {
 	return db.InsertApprovalParams{
-		ID: uuid(), StepID: step, RunID: r.id, ByPolicy: true, Column6: []string{}, Column7: []string{"admin"},
-		Message: "Run a command on db1", Column9: []byte(`{}`), Column10: span(time.Hour),
+		ID: uuid(), StepID: step, RunID: r.id, ByPolicy: true, Capabilities: []string{}, Approvers: []string{"admin"},
+		Message: "Run a command on db1", Details: []byte(`{}`), Column10: span(time.Hour),
 	}
 }
 
 // hold makes a pending step wait for approval and returns the request's id.
 func (e *env) hold(q *db.Queries, step pgtype.UUID, r *run, input []byte) pgtype.UUID {
-	must(q.HoldStepForApproval(e.ctx, db.HoldStepForApprovalParams{ID: step, Column2: input}))
+	must(q.HoldStepForApproval(e.ctx, db.HoldStepForApprovalParams{ID: step, Input: input}))
 	a := approval(step, r)
 	done(q.InsertApproval(e.ctx, a))
 	return a.ID

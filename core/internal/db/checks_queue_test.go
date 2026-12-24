@@ -331,7 +331,7 @@ func TestNotify(t *testing.T) {
 		e.step(e.q, r.top, "n1", lane("timed"))
 		p := e.step(e.q, r.top, "n2", pending)
 		e.check("inserting a queued step notifies, with its lane", slices.Equal(hear(1), []string{"timed"}), got)
-		must(e.q.QueueStep(e.ctx, db.QueueStepParams{ID: p, Column2: []byte(`{}`)}))
+		must(e.q.QueueStep(e.ctx, db.QueueStepParams{ID: p, Input: []byte(`{}`)}))
 		e.check("moving a step to queued notifies", slices.Equal(hear(2), []string{"timed", "default"}), got)
 		c := e.claim("w")
 		e.heartbeat(c, "w")

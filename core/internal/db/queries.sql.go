@@ -39,7 +39,7 @@ const agentUsage = `-- name: AgentUsage :one
 SELECT count(*) FILTER (WHERE kind = 'model_turn')              AS turns,
        count(*) FILTER (WHERE kind = 'tool_call')               AS tool_calls,
        (COALESCE(sum(tokens_in), 0) + COALESCE(sum(tokens_out), 0))::bigint AS tokens,
-       COALESCE(sum(cost_usd), 0)                               AS cost_usd
+       COALESCE(sum(cost_usd), 0)::numeric                      AS cost_usd
 FROM steps
 WHERE scope_id = $1
 `
@@ -48,7 +48,7 @@ type AgentUsageRow struct {
 	Turns     int64
 	ToolCalls int64
 	Tokens    int64
-	CostUsd   any
+	CostUsd   pgtype.Numeric
 }
 
 // What an agent has spent so far, checked against its budget before each model turn.
@@ -67,7 +67,7 @@ func (q *Queries) AgentUsage(ctx context.Context, scopeID pgtype.UUID) (AgentUsa
 
 const appendEvent = `-- name: AppendEvent :exec
 INSERT INTO events (type, run_id, scope_id, step_id, actor_type, actor_id, data)
-VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 `
 
 type AppendEventParams struct {
@@ -77,7 +77,7 @@ type AppendEventParams struct {
 	StepID    pgtype.UUID
 	ActorType string
 	ActorID   pgtype.Text
-	Column7   []byte
+	Data      []byte
 }
 
 // $1 type, $2 run id, $3 scope id, $4 step id, $5 actor type, $6 actor id, $7 data
@@ -89,7 +89,7 @@ func (q *Queries) AppendEvent(ctx context.Context, arg AppendEventParams) error 
 		arg.StepID,
 		arg.ActorType,
 		arg.ActorID,
-		arg.Column7,
+		arg.Data,
 	)
 	return err
 }
@@ -353,7 +353,7 @@ func (q *Queries) ClaimStep(ctx context.Context, arg ClaimStepParams) (ClaimStep
 
 const completeStep = `-- name: CompleteStep :one
 UPDATE steps
-SET status = 'success', output = $4::jsonb, error = NULL, finished_at = now(),
+SET status = 'success', output = $4, error = NULL, finished_at = now(),
     timeout_at = NULL, tokens_in = $5, tokens_out = $6, cost_usd = $7
 WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
 RETURNING scope_id, run_id, path
@@ -363,7 +363,7 @@ type CompleteStepParams struct {
 	ID        pgtype.UUID
 	WorkerID  pgtype.Text
 	Attempt   int32
-	Column4   []byte
+	Output    []byte
 	TokensIn  pgtype.Int8
 	TokensOut pgtype.Int8
 	CostUsd   pgtype.Numeric
@@ -383,7 +383,7 @@ func (q *Queries) CompleteStep(ctx context.Context, arg CompleteStepParams) (Com
 		arg.ID,
 		arg.WorkerID,
 		arg.Attempt,
-		arg.Column4,
+		arg.Output,
 		arg.TokensIn,
 		arg.TokensOut,
 		arg.CostUsd,
@@ -438,7 +438,7 @@ INSERT INTO runs (id, workflow_id, version_id, policy_version_id, status, lane,
                   priority, trigger_id, dedupe_key, scheduled_for, input, created_by,
                   started_at, finished_at)
 VALUES ($1, $2, $3, $4, $5, $6,
-        $7, $8, $9, $10, $11::jsonb, $12,
+        $7, $8, $9, $10, $11, $12,
         CASE WHEN $5 = 'running' THEN now() END,
         CASE WHEN $5 = 'skipped' THEN now() END)
 ON CONFLICT (dedupe_key) DO NOTHING
@@ -456,7 +456,7 @@ type CreateRunParams struct {
 	TriggerID       pgtype.Text
 	DedupeKey       pgtype.Text
 	ScheduledFor    pgtype.Timestamptz
-	Column11        []byte
+	Input           []byte
 	CreatedBy       pgtype.UUID
 }
 
@@ -476,7 +476,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (pgtype.UU
 		arg.TriggerID,
 		arg.DedupeKey,
 		arg.ScheduledFor,
-		arg.Column11,
+		arg.Input,
 		arg.CreatedBy,
 	)
 	var id pgtype.UUID
@@ -487,7 +487,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (pgtype.UU
 const createScope = `-- name: CreateScope :exec
 
 INSERT INTO scopes (id, run_id, parent_step_id, path, vars)
-VALUES ($1, $2, $3, $4, $5::jsonb)
+VALUES ($1, $2, $3, $4, $5)
 `
 
 type CreateScopeParams struct {
@@ -495,7 +495,7 @@ type CreateScopeParams struct {
 	RunID        pgtype.UUID
 	ParentStepID pgtype.UUID
 	Path         string
-	Column5      []byte
+	Vars         []byte
 }
 
 // =====================================================================
@@ -509,7 +509,7 @@ func (q *Queries) CreateScope(ctx context.Context, arg CreateScopeParams) error 
 		arg.RunID,
 		arg.ParentStepID,
 		arg.Path,
-		arg.Column5,
+		arg.Vars,
 	)
 	return err
 }
@@ -758,7 +758,7 @@ SET status      = CASE WHEN $5::boolean AND attempt - restarts < max_attempts TH
     run_at      = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN now() + $6::interval ELSE run_at END,
     finished_at = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN NULL ELSE now() END,
     worker_id   = CASE WHEN $5::boolean AND attempt - restarts < max_attempts THEN NULL ELSE worker_id END,
-    error       = $4::jsonb,
+    error       = $4,
     last_ping   = NULL,
     timeout_at  = NULL
 WHERE id = $1 AND worker_id = $2 AND attempt = $3 AND status = 'running'
@@ -769,7 +769,7 @@ type FailStepParams struct {
 	ID       pgtype.UUID
 	WorkerID pgtype.Text
 	Attempt  int32
-	Column4  []byte
+	Error    []byte
 	Column5  bool
 	Column6  pgtype.Interval
 }
@@ -792,7 +792,7 @@ func (q *Queries) FailStep(ctx context.Context, arg FailStepParams) (FailStepRow
 		arg.ID,
 		arg.WorkerID,
 		arg.Attempt,
-		arg.Column4,
+		arg.Error,
 		arg.Column5,
 		arg.Column6,
 	)
@@ -809,16 +809,16 @@ func (q *Queries) FailStep(ctx context.Context, arg FailStepParams) (FailStepRow
 
 const finishRun = `-- name: FinishRun :one
 UPDATE runs
-SET status = $2, output = $3::jsonb, error = $4::jsonb, finished_at = now()
+SET status = $2, output = $3, error = $4, finished_at = now()
 WHERE id = $1 AND status = 'running'
 RETURNING workflow_id
 `
 
 type FinishRunParams struct {
-	ID      pgtype.UUID
-	Status  string
-	Column3 []byte
-	Column4 []byte
+	ID     pgtype.UUID
+	Status string
+	Output []byte
+	Error  []byte
 }
 
 // Called when the run's top scope (and its on_failure scope, if one ran) has finished.
@@ -827,8 +827,8 @@ func (q *Queries) FinishRun(ctx context.Context, arg FinishRunParams) (string, e
 	row := q.db.QueryRow(ctx, finishRun,
 		arg.ID,
 		arg.Status,
-		arg.Column3,
-		arg.Column4,
+		arg.Output,
+		arg.Error,
 	)
 	var workflow_id string
 	err := row.Scan(&workflow_id)
@@ -837,16 +837,16 @@ func (q *Queries) FinishRun(ctx context.Context, arg FinishRunParams) (string, e
 
 const finishScope = `-- name: FinishScope :one
 UPDATE scopes
-SET status = $2, output = $3::jsonb, error = $4::jsonb, finished_at = now()
+SET status = $2, output = $3, error = $4, finished_at = now()
 WHERE id = $1 AND status = 'running'
 RETURNING parent_step_id, run_id, path
 `
 
 type FinishScopeParams struct {
-	ID      pgtype.UUID
-	Status  string
-	Column3 []byte
-	Column4 []byte
+	ID     pgtype.UUID
+	Status string
+	Output []byte
+	Error  []byte
 }
 
 type FinishScopeRow struct {
@@ -862,8 +862,8 @@ func (q *Queries) FinishScope(ctx context.Context, arg FinishScopeParams) (Finis
 	row := q.db.QueryRow(ctx, finishScope,
 		arg.ID,
 		arg.Status,
-		arg.Column3,
-		arg.Column4,
+		arg.Output,
+		arg.Error,
 	)
 	var i FinishScopeRow
 	err := row.Scan(&i.ParentStepID, &i.RunID, &i.Path)
@@ -872,7 +872,7 @@ func (q *Queries) FinishScope(ctx context.Context, arg FinishScopeParams) (Finis
 
 const finishWaitingStep = `-- name: FinishWaitingStep :one
 UPDATE steps
-SET status = $3, waiting_for = NULL, output = $4::jsonb, error = $5::jsonb,
+SET status = $3, waiting_for = NULL, output = $4, error = $5,
     finished_at = now(), timeout_at = NULL
 WHERE id = $1 AND status = 'waiting' AND waiting_for = $2
 RETURNING scope_id, run_id, path
@@ -882,8 +882,8 @@ type FinishWaitingStepParams struct {
 	ID         pgtype.UUID
 	WaitingFor pgtype.Text
 	Status     string
-	Column4    []byte
-	Column5    []byte
+	Output     []byte
+	Error      []byte
 }
 
 type FinishWaitingStepRow struct {
@@ -900,8 +900,8 @@ func (q *Queries) FinishWaitingStep(ctx context.Context, arg FinishWaitingStepPa
 		arg.ID,
 		arg.WaitingFor,
 		arg.Status,
-		arg.Column4,
-		arg.Column5,
+		arg.Output,
+		arg.Error,
 	)
 	var i FinishWaitingStepRow
 	err := row.Scan(&i.ScopeID, &i.RunID, &i.Path)
@@ -914,7 +914,7 @@ SET last_ping = now()
 WHERE s.id = $1 AND s.worker_id = $2 AND s.attempt = $3 AND s.status = 'running'
 RETURNING (SELECT r.cancel_requested_at IS NOT NULL
            FROM runs r
-           WHERE r.id = s.run_id) AS cancel_requested
+           WHERE r.id = s.run_id)::boolean AS cancel_requested
 `
 
 type HeartbeatParams struct {
@@ -925,9 +925,9 @@ type HeartbeatParams struct {
 
 // Fenced. No row: the step was taken away (reaped, timed out or cancelled); stop work.
 // $1 step id, $2 worker id, $3 attempt
-func (q *Queries) Heartbeat(ctx context.Context, arg HeartbeatParams) (any, error) {
+func (q *Queries) Heartbeat(ctx context.Context, arg HeartbeatParams) (bool, error) {
 	row := q.db.QueryRow(ctx, heartbeat, arg.ID, arg.WorkerID, arg.Attempt)
-	var cancel_requested any
+	var cancel_requested bool
 	err := row.Scan(&cancel_requested)
 	return cancel_requested, err
 }
@@ -935,14 +935,14 @@ func (q *Queries) Heartbeat(ctx context.Context, arg HeartbeatParams) (any, erro
 const holdStepForApproval = `-- name: HoldStepForApproval :one
 
 UPDATE steps
-SET status = 'waiting', waiting_for = 'approval', input = $2::jsonb, started_at = now()
+SET status = 'waiting', waiting_for = 'approval', input = $2, started_at = now()
 WHERE id = $1 AND status = 'pending'
 RETURNING id
 `
 
 type HoldStepForApprovalParams struct {
-	ID      pgtype.UUID
-	Column2 []byte
+	ID    pgtype.UUID
+	Input []byte
 }
 
 // =====================================================================
@@ -952,7 +952,7 @@ type HoldStepForApprovalParams struct {
 // so what the approver is shown is what will run.
 // $1 step id, $2 input with expressions resolved
 func (q *Queries) HoldStepForApproval(ctx context.Context, arg HoldStepForApprovalParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, holdStepForApproval, arg.ID, arg.Column2)
+	row := q.db.QueryRow(ctx, holdStepForApproval, arg.ID, arg.Input)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
@@ -961,21 +961,21 @@ func (q *Queries) HoldStepForApproval(ctx context.Context, arg HoldStepForApprov
 const insertApproval = `-- name: InsertApproval :exec
 INSERT INTO approvals (id, step_id, run_id, by_policy, by_flow, capabilities,
                        approvers, message, details, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6::text[],
-        $7::text[], $8, $9::jsonb, now() + $10::interval)
+VALUES ($1, $2, $3, $4, $5, $6,
+        $7, $8, $9, now() + $10::interval)
 `
 
 type InsertApprovalParams struct {
-	ID       pgtype.UUID
-	StepID   pgtype.UUID
-	RunID    pgtype.UUID
-	ByPolicy bool
-	ByFlow   bool
-	Column6  []string
-	Column7  []string
-	Message  string
-	Column9  []byte
-	Column10 pgtype.Interval
+	ID           pgtype.UUID
+	StepID       pgtype.UUID
+	RunID        pgtype.UUID
+	ByPolicy     bool
+	ByFlow       bool
+	Capabilities []string
+	Approvers    []string
+	Message      string
+	Details      []byte
+	Column10     pgtype.Interval
 }
 
 // $1 id, $2 step id, $3 run id, $4 by policy, $5 by flow, $6 capabilities,
@@ -987,10 +987,10 @@ func (q *Queries) InsertApproval(ctx context.Context, arg InsertApprovalParams) 
 		arg.RunID,
 		arg.ByPolicy,
 		arg.ByFlow,
-		arg.Column6,
-		arg.Column7,
+		arg.Capabilities,
+		arg.Approvers,
 		arg.Message,
-		arg.Column9,
+		arg.Details,
 		arg.Column10,
 	)
 	return err
@@ -999,12 +999,12 @@ func (q *Queries) InsertApproval(ctx context.Context, arg InsertApprovalParams) 
 const insertNotification = `-- name: InsertNotification :exec
 
 INSERT INTO notifications (kind, payload, approval_id, run_id)
-VALUES ($1, $2::jsonb, $3, $4)
+VALUES ($1, $2, $3, $4)
 `
 
 type InsertNotificationParams struct {
 	Kind       string
-	Column2    []byte
+	Payload    []byte
 	ApprovalID pgtype.UUID
 	RunID      pgtype.UUID
 }
@@ -1016,7 +1016,7 @@ type InsertNotificationParams struct {
 func (q *Queries) InsertNotification(ctx context.Context, arg InsertNotificationParams) error {
 	_, err := q.db.Exec(ctx, insertNotification,
 		arg.Kind,
-		arg.Column2,
+		arg.Payload,
 		arg.ApprovalID,
 		arg.RunID,
 	)
@@ -1029,8 +1029,8 @@ INSERT INTO steps (id, scope_id, run_id, step_key, path, kind, node, node_versio
                    status, waiting_for, rerun_safe, max_attempts, timeout, lane,
                    priority, input)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-        $9, $10, $11, $12, $13::interval, $14,
-        $15, $16::jsonb)
+        $9, $10, $11, $12, $13, $14,
+        $15, $16)
 `
 
 type InsertStepParams struct {
@@ -1046,10 +1046,10 @@ type InsertStepParams struct {
 	WaitingFor  pgtype.Text
 	RerunSafe   bool
 	MaxAttempts int32
-	Column13    pgtype.Interval
+	Timeout     pgtype.Interval
 	Lane        string
 	Priority    int16
-	Column16    []byte
+	Input       []byte
 }
 
 // =====================================================================
@@ -1075,10 +1075,10 @@ func (q *Queries) InsertStep(ctx context.Context, arg InsertStepParams) error {
 		arg.WaitingFor,
 		arg.RerunSafe,
 		arg.MaxAttempts,
-		arg.Column13,
+		arg.Timeout,
 		arg.Lane,
 		arg.Priority,
-		arg.Column16,
+		arg.Input,
 	)
 	return err
 }
@@ -1120,13 +1120,13 @@ func (q *Queries) InsertWorkflowVersion(ctx context.Context, arg InsertWorkflowV
 }
 
 const isCancelRequested = `-- name: IsCancelRequested :one
-SELECT cancel_requested_at IS NOT NULL AS cancel_requested FROM runs WHERE id = $1
+SELECT (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested FROM runs WHERE id = $1
 `
 
 // $1 run id
-func (q *Queries) IsCancelRequested(ctx context.Context, id pgtype.UUID) (any, error) {
+func (q *Queries) IsCancelRequested(ctx context.Context, id pgtype.UUID) (bool, error) {
 	row := q.db.QueryRow(ctx, isCancelRequested, id)
-	var cancel_requested any
+	var cancel_requested bool
 	err := row.Scan(&cancel_requested)
 	return cancel_requested, err
 }
@@ -1329,19 +1329,19 @@ func (q *Queries) PruneRuns(ctx context.Context, arg PruneRunsParams) ([]pgtype.
 
 const queueStep = `-- name: QueueStep :one
 UPDATE steps
-SET status = 'queued', input = $2::jsonb, run_at = now()
+SET status = 'queued', input = $2, run_at = now()
 WHERE id = $1 AND status = 'pending'
 RETURNING id
 `
 
 type QueueStepParams struct {
-	ID      pgtype.UUID
-	Column2 []byte
+	ID    pgtype.UUID
+	Input []byte
 }
 
 // $1 step id, $2 input with expressions resolved
 func (q *Queries) QueueStep(ctx context.Context, arg QueueStepParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, queueStep, arg.ID, arg.Column2)
+	row := q.db.QueryRow(ctx, queueStep, arg.ID, arg.Input)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
@@ -1421,7 +1421,7 @@ func (q *Queries) ReapLostSteps(ctx context.Context, arg ReapLostStepsParams) ([
 const registerWorker = `-- name: RegisterWorker :exec
 
 INSERT INTO workers (id, hostname, pid, engine_version, lanes)
-VALUES ($1, $2, $3, $4, $5::text[])
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (id) DO UPDATE
 SET hostname = EXCLUDED.hostname, pid = EXCLUDED.pid, engine_version = EXCLUDED.engine_version,
     lanes = EXCLUDED.lanes, started_at = now(), last_seen_at = now(), stopped_at = NULL
@@ -1432,7 +1432,7 @@ type RegisterWorkerParams struct {
 	Hostname      string
 	Pid           pgtype.Int4
 	EngineVersion string
-	Column5       []string
+	Lanes         []string
 }
 
 // =====================================================================
@@ -1445,7 +1445,7 @@ func (q *Queries) RegisterWorker(ctx context.Context, arg RegisterWorkerParams) 
 		arg.Hostname,
 		arg.Pid,
 		arg.EngineVersion,
-		arg.Column5,
+		arg.Lanes,
 	)
 	return err
 }
@@ -1655,7 +1655,7 @@ func (q *Queries) StartQueuedRun(ctx context.Context, id pgtype.UUID) (pgtype.UU
 
 const startTimer = `-- name: StartTimer :one
 UPDATE steps
-SET status = 'waiting', waiting_for = 'timer', run_at = $2::timestamptz,
+SET status = 'waiting', waiting_for = 'timer', run_at = $2,
     started_at = COALESCE(started_at, now())
 WHERE id = $1
   AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'children'))
@@ -1663,14 +1663,14 @@ RETURNING id
 `
 
 type StartTimerParams struct {
-	ID      pgtype.UUID
-	Column2 pgtype.Timestamptz
+	ID    pgtype.UUID
+	RunAt pgtype.Timestamptz
 }
 
 // A wait step, or the delay between two loop iterations.
 // $1 step id, $2 when to wake
 func (q *Queries) StartTimer(ctx context.Context, arg StartTimerParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, startTimer, arg.ID, arg.Column2)
+	row := q.db.QueryRow(ctx, startTimer, arg.ID, arg.RunAt)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
