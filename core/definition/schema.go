@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -64,6 +65,9 @@ func explain(e *jsonschema.ValidationError, schema map[string]any, doc any) []fa
 	}
 	var below []fault
 	for _, c := range e.Causes {
+		if _, ok := c.ErrorKind.(*kind.PropertyNames); ok {
+			c.InstanceLocation = ownerOfName(e, c)
+		}
 		below = append(below, explain(c, schema, doc)...)
 	}
 	switch k := e.ErrorKind.(type) {
@@ -110,6 +114,19 @@ func explain(e *jsonschema.ValidationError, schema map[string]any, doc any) []fa
 		return below
 	}
 	return one("%s", schemas.Text(e))
+}
+
+var ownName = regexp.MustCompile(`/properties/([\w-]+)/propertyNames$`)
+
+// ownerOfName finds the object that has a name it may not have. The validator
+// overwrites that place as it goes on, so that it can point into another step. The
+// place of the error around it is right, and is the object itself or just above it.
+func ownerOfName(around, e *jsonschema.ValidationError) []string {
+	at := slices.Clone(around.InstanceLocation)
+	if m := ownName.FindStringSubmatch(e.SchemaURL); m != nil && len(e.InstanceLocation) == len(at)+1 {
+		at = append(at, m[1])
+	}
+	return at
 }
 
 // list writes names as in: "a" is, or "a", "b" are.
