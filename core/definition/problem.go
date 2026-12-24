@@ -20,6 +20,9 @@ const (
 	RuleRetry       = "retry"
 	RuleExpression  = "expression"
 	RuleApprovers   = "approvers"
+	RuleSchedule    = "schedule"
+	RuleWait        = "wait"
+	RuleJSONSchema  = "json-schema"
 )
 
 // Problem is one thing wrong with a definition.
