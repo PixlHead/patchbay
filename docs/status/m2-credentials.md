@@ -83,4 +83,4 @@ None is new.
 
 ## Open questions
 
-1. **Is refusing key files that the group can read right for containers?** The note asks for it, and it was built that way. The other choice is to allow the group to read, which Kubernetes needs when the engine does not run as root.
+None. The owner decided on 25 December 2026 that key files the group can read stay refused. In a container, the file has to be mounted with mode 0600 or 0400 and belong to the user that the engine runs as.
