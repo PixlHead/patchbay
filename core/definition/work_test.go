@@ -46,6 +46,7 @@ func TestTooMuchWork(t *testing.T) {
 		"count(1..900000, count([], true) > 0)",
 		"reduce(1..40, [#acc, #acc], 1)",
 		"reduce(1..40, ({'a': #acc, 'b': #acc}), 1)",
+		"reduce(1..20000, [#acc], 1)", // not much work, but Postgres would refuse it
 		"uniq(input.lists)", "uniq(input.objects)",
 		"input.text matches '((a?){30}){30}b'",
 		"input.text matches ('((a?){30}){30}' + input.text[:1])",
@@ -90,6 +91,7 @@ func TestAllowedWork(t *testing.T) {
 		"uniq(map(input.objects, .name))", "uniq(input.objects[:100])", "sortBy(input.objects, .name)", "groupBy(input.objects, .name)",
 		"filter(split(input.log, '\\n'), # contains 'ERROR')", "filter(split(input.log, '\\n'), # matches '^\\\\S+ host-\\\\d+ ERROR')",
 		"input.log matches 'ERROR|FATAL'", "len(upper(input.text))", "input.objects", "input.text",
+		"reduce(1..4000, [#acc], 1)",
 		"count(1..100000, len(input.objects) == 0)", // a list knows its length
 		"count(1..10000, input.objects == nil)",
 	} {

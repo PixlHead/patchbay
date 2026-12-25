@@ -1,0 +1,438 @@
+package run
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+
+	"github.com/PixlHead/patchbay/core/definition"
+	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/PixlHead/patchbay/sdk"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// move is one transaction that moves a run along.
+type move struct {
+	engine  *Engine
+	q       *db.Queries
+	run     pgtype.UUID
+	row     db.ReadRunRow
+	version *version
+}
+
+// open locks and reads the run, with ReadRun or lockRun. It must come first in the transaction.
+func (e *Engine) open(ctx context.Context, q *db.Queries, run pgtype.UUID, read func(context.Context, pgtype.UUID) (db.ReadRunRow, error)) (*move, error) {
+	row, err := read(ctx, run)
+	if err != nil {
+		return nil, err
+	}
+	v, err := e.version(ctx, q, row.VersionID)
+	return &move{e, q, run, row, v}, err
+}
+
+func (m *move) event(ctx context.Context, kind string, about subject, who actor, d data) error {
+	return appendEvent(ctx, m.q, kind, m.run, about, who, d)
+}
+
+// stop closes everything in a cancelled run that is not running, and ends the run if
+// nothing is. The run must be locked with lockRun.
+func (m *move) stop(ctx context.Context) (running int, err error) {
+	steps, err := m.q.CancelOpenSteps(ctx, m.run)
+	if err != nil {
+		return 0, err
+	}
+	// The database returns them in no fixed order.
+	slices.SortFunc(steps, func(a, b db.CancelOpenStepsRow) int { return cmp.Compare(a.Path, b.Path) })
+	for _, s := range steps {
+		if err := m.event(ctx, "step.canceled", subject{s.ScopeID, s.ID}, theEngine, data{"path": s.Path}); err != nil {
+			return 0, err
+		}
+	}
+	scopes, err := m.q.CancelOpenScopes(ctx, m.run)
+	if err != nil {
+		return 0, err
+	}
+	slices.SortFunc(scopes, func(a, b db.CancelOpenScopesRow) int { return cmp.Compare(a.Path, b.Path) })
+	for _, s := range scopes {
+		if err := m.event(ctx, "scope.canceled", subject{scope: s.ID}, theEngine, data{"path": s.Path}); err != nil {
+			return 0, err
+		}
+	}
+	left, err := m.q.CountRunningSteps(ctx, m.run)
+	if err != nil || left > 0 {
+		return int(left), err
+	}
+	return 0, m.finishRun(ctx, "canceled", nil, nil)
+}
+
+// openScope stores a scope with all its steps, and starts those that wait for nothing.
+func (m *move) openScope(ctx context.Context, path string, steps []definition.Step) error {
+	id := newID()
+	if err := m.q.CreateScope(ctx, db.CreateScopeParams{ID: id, RunID: m.run, Path: path}); err != nil {
+		return err
+	}
+	ids := make([]string, len(steps))
+	for i, s := range steps {
+		ids[i] = s.ID
+		if err := m.q.InsertStep(ctx, m.newStep(id, path, s)); err != nil {
+			return err
+		}
+	}
+	if err := m.event(ctx, "scope.opened", subject{scope: id}, theEngine, data{"path": path, "steps": ids}); err != nil {
+		return err
+	}
+	return m.advance(ctx, id)
+}
+
+// step is one step of the scope that is moved along.
+type step struct {
+	db.ListStepsInScopeRow
+	def   definition.Step
+	known bool // whether the definition, as this build reads it, has the step
+}
+
+// broke says that the step has failed and takes its scope with it.
+func (s *step) broke() bool { return s.Status == "failed" && s.def.OnError != "continue" }
+
+func (s *step) ended() bool {
+	return s.Status == "success" || s.Status == "skipped" || s.Status == "failed" && !s.broke()
+}
+
+// scope is the scope that is moved along.
+type scope struct {
+	id       pgtype.UUID
+	path     string
+	steps    []*step // in the order of the definition
+	resolver *definition.Resolver
+}
+
+func (s *scope) broken() *step {
+	if i := slices.IndexFunc(s.steps, (*step).broke); i >= 0 {
+		return s.steps[i]
+	}
+	return nil
+}
+
+// ready says whether a step has nothing left to wait for.
+func (s *scope) ready(i int) bool {
+	needs := s.steps[i].def.Needs
+	if needs == nil && i > 0 {
+		return s.steps[i-1].ended()
+	}
+	return !slices.ContainsFunc(s.steps, func(other *step) bool {
+		return slices.Contains(needs, other.StepKey) && !other.ended()
+	})
+}
+
+// advance decides from what is stored what a scope does next, and does it. Calling it once
+// too often does no harm. Only the database can make it fail: anything that is wrong with
+// the run itself becomes a failed step, or one bad run could hold up all others.
+func (m *move) advance(ctx context.Context, id pgtype.UUID) error {
+	locked, err := m.q.LockScope(ctx, id)
+	if err != nil || locked.Status != "running" {
+		return err
+	}
+	s, err := m.loadScope(ctx, locked)
+	if err != nil {
+		return err
+	}
+	for changed := true; changed && s.broken() == nil; { // a skipped step can make another one ready
+		changed = false
+		for i, step := range s.steps {
+			if step.Status != "pending" || !s.ready(i) {
+				continue
+			}
+			if err := m.start(ctx, s, step); err != nil {
+				return err
+			}
+			changed = true
+			if step.broke() {
+				break
+			}
+		}
+	}
+	if s.broken() != nil {
+		return m.failScope(ctx, s)
+	}
+	if slices.ContainsFunc(s.steps, func(s *step) bool { return !s.ended() }) {
+		return nil
+	}
+	return m.completeScope(ctx, s)
+}
+
+func (m *move) loadScope(ctx context.Context, locked db.LockScopeRow) (*scope, error) {
+	s := &scope{id: locked.ID, path: locked.Path}
+	defined := m.version.workflow.Steps
+	if locked.Path == onFailurePath {
+		defined = m.version.workflow.OnFailure
+	}
+	rows, err := m.q.ListStepsInScope(ctx, locked.ID)
+	if err != nil {
+		return nil, err
+	}
+	facts := definition.Facts{
+		Now: m.row.DbNow.Time, Input: m.row.Input, RunID: m.run.String(), StartedAt: m.row.StartedAt.Time,
+		TriggerID: m.row.TriggerID.String, ScheduledFor: m.row.ScheduledFor.Time, Steps: map[string]definition.StepFacts{},
+	}
+	if locked.Path == onFailurePath {
+		top, failure, err := m.topScope(ctx)
+		if err != nil {
+			return nil, err
+		}
+		facts.Error = top.Error
+		if failure.Step != nil {
+			facts.FailedStep = *failure.Step
+		}
+		steps, err := m.q.ListStepsInScope(ctx, top.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range steps {
+			facts.Steps[r.StepKey] = factsOf(r)
+		}
+	}
+	for _, r := range rows {
+		facts.Steps[r.StepKey] = factsOf(r)
+		next := &step{ListStepsInScopeRow: r}
+		if i := slices.IndexFunc(defined, func(d definition.Step) bool { return d.ID == r.StepKey }); i >= 0 {
+			next.def, next.known = defined[i], true
+		}
+		s.steps = append(s.steps, next)
+	}
+	s.resolver, err = definition.NewResolver(facts)
+	return s, err
+}
+
+func factsOf(r db.ListStepsInScopeRow) definition.StepFacts {
+	return definition.StepFacts{Status: r.Status, Output: r.Output, Error: r.Error}
+}
+
+// start queues a step whose turn has come, or skips it, or fails it when something in its
+// definition turns out to be wrong.
+func (m *move) start(ctx context.Context, s *scope, step *step) error {
+	input, wanted, err := m.resolve(s.resolver.ForStep(), step)
+	if err != nil {
+		return m.failPending(ctx, s, step, err)
+	}
+	if !wanted {
+		return m.skip(ctx, s, step, "condition")
+	}
+	if _, err := m.q.QueueStep(ctx, db.QueueStepParams{ID: step.ID, Input: input}); err != nil {
+		return err
+	}
+	step.Status = "queued"
+	return m.stepEvent(ctx, s, step, "step.queued", data{})
+}
+
+// resolve gives the input of a step, or false when its condition says to skip it.
+func (m *move) resolve(r *definition.Resolver, step *step) (input []byte, wanted bool, err error) {
+	if !step.known {
+		return nil, false, sdk.Fail("unknown_node", "this build of the engine cannot read the definition of the step: %v", m.version.err)
+	}
+	if step.def.If != "" {
+		if wanted, err := r.Condition("if", step.def.If); err != nil || !wanted {
+			return nil, false, err
+		}
+	}
+	with, err := r.Params(m.engine.nodes, step.def.Node, step.def.With)
+	if err != nil {
+		return nil, false, err
+	}
+	stored := map[string]any{"with": with}
+	if len(step.def.Credentials) > 0 {
+		stored["credentials"] = step.def.Credentials // the names only
+	}
+	input, err = json.Marshal(stored)
+	return input, true, err
+}
+
+func (m *move) skip(ctx context.Context, s *scope, step *step, reason string) error {
+	if _, err := m.q.SkipStep(ctx, step.ID); err != nil {
+		return err
+	}
+	step.Status = "skipped"
+	if err := s.resolver.SetStep(step.StepKey, factsOf(step.ListStepsInScopeRow)); err != nil {
+		return err
+	}
+	return m.stepEvent(ctx, s, step, "step.skipped", data{"reason": reason})
+}
+
+func (m *move) failPending(ctx context.Context, s *scope, step *step, cause error) error {
+	failure, stored, err := asStored(cause)
+	if err != nil {
+		return err
+	}
+	if _, err := m.q.FailPendingStep(ctx, db.FailPendingStepParams{ID: step.ID, Error: stored}); err != nil {
+		return err
+	}
+	step.Status, step.Error = "failed", stored
+	if err := s.resolver.SetStep(step.StepKey, factsOf(step.ListStepsInScopeRow)); err != nil {
+		return err
+	}
+	return m.stepEvent(ctx, s, step, "step.failed", data{"attempt": 0, "code": failure.Code})
+}
+
+// asStored is an error from resolving something, and the JSON to store it as.
+func asStored(cause error) (*sdk.Error, []byte, error) {
+	failure, ok := errors.AsType[*sdk.Error](cause)
+	if !ok {
+		return nil, nil, cause
+	}
+	stored, err := storedError(failure)
+	return failure, stored, err
+}
+
+func (m *move) stepEvent(ctx context.Context, s *scope, step *step, kind string, d data) error {
+	d["path"] = step.Path
+	return m.event(ctx, kind, subject{s.id, step.ID}, theEngine, d)
+}
+
+// failure is the error of a scope and of a run. It has no step when all of them went well
+// and the output of the run was wrong.
+type failure struct {
+	Code    string  `json:"code"`
+	Message string  `json:"message"`
+	Step    *string `json:"step"` // its path
+}
+
+// failScope stops what has not started. Steps that are running finish first: nobody could
+// be sure what half of a command has done.
+func (m *move) failScope(ctx context.Context, s *scope) error {
+	for _, step := range s.steps {
+		if step.Status == "pending" {
+			if err := m.skip(ctx, s, step, "scope_failed"); err != nil {
+				return err
+			}
+		}
+	}
+	stopped, err := m.q.StopQueuedSteps(ctx, s.id)
+	if err != nil {
+		return err
+	}
+	for _, step := range s.steps { // the database returns them in no fixed order
+		i := slices.IndexFunc(stopped, func(r db.StopQueuedStepsRow) bool { return r.ID == step.ID })
+		if i < 0 {
+			continue
+		}
+		step.Status, step.Error = stopped[i].Status, stopped[i].Error
+		kind, d := "step.skipped", data{"reason": "scope_failed"}
+		if step.Status == "failed" {
+			var last sdk.Error
+			if err := json.Unmarshal(step.Error, &last); err != nil {
+				return err
+			}
+			kind, d = "step.failed", data{"attempt": stopped[i].Attempt, "code": last.Code}
+		}
+		if err := m.stepEvent(ctx, s, step, kind, d); err != nil {
+			return err
+		}
+	}
+	// One that was queued and has not been stopped is running by now: a worker was claiming it.
+	if slices.ContainsFunc(s.steps, func(s *step) bool { return s.Status == "running" || s.Status == "queued" }) {
+		return nil
+	}
+	first := s.broken()
+	var why failure
+	if err := json.Unmarshal(first.Error, &why); err != nil {
+		return err
+	}
+	why.Step = &first.Path
+	return m.finishScope(ctx, s, &why)
+}
+
+// completeScope ends a scope whose steps have all gone well. The output of the run belongs
+// to its top scope: if it is wrong the scope has failed, so that on_failure can read why.
+func (m *move) completeScope(ctx context.Context, s *scope) error {
+	if s.path == onFailurePath {
+		return m.finishScope(ctx, s, nil)
+	}
+	output, err := m.output(s.resolver.ForStep())
+	if err != nil {
+		cause, _, err := asStored(err)
+		if err != nil {
+			return err
+		}
+		return m.finishScope(ctx, s, &failure{Code: cause.Code, Message: cause.Message})
+	}
+	if err := m.finishScope(ctx, s, nil); err != nil {
+		return err
+	}
+	return m.finishRun(ctx, "success", output, nil)
+}
+
+func (m *move) output(r *definition.Resolver) ([]byte, error) {
+	if m.version.err != nil {
+		return nil, sdk.Fail("bad_expression", "output: this build of the engine cannot read the definition: %v", m.version.err)
+	}
+	if m.version.workflow.Output == nil {
+		return nil, nil
+	}
+	v, err := r.Value("output", m.version.workflow.Output)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
+}
+
+// finishScope ends a scope, and with it the run if nothing comes after. The run of a top
+// scope that went well is left to the caller.
+func (m *move) finishScope(ctx context.Context, s *scope, why *failure) error {
+	status, kind := "success", "scope.succeeded"
+	var stored []byte
+	if why != nil {
+		status, kind = "failed", "scope.failed"
+		var err error
+		if stored, err = json.Marshal(why); err != nil {
+			return err
+		}
+	}
+	if _, err := m.q.FinishScope(ctx, db.FinishScopeParams{ID: s.id, Status: status, Error: stored}); err != nil {
+		return err
+	}
+	if err := m.event(ctx, kind, subject{scope: s.id}, theEngine, data{"path": s.path}); err != nil {
+		return err
+	}
+	if s.path == onFailurePath {
+		_, first, err := m.topScope(ctx) // whatever happened since, the run failed because of this
+		if err != nil {
+			return err
+		}
+		return m.finishRun(ctx, "failed", nil, first)
+	}
+	if why == nil {
+		return nil
+	}
+	if after := m.version.workflow.OnFailure; len(after) > 0 {
+		return m.openScope(ctx, onFailurePath, after)
+	}
+	return m.finishRun(ctx, "failed", nil, why)
+}
+
+// topScope reads the scope that failed, for on_failure.
+func (m *move) topScope(ctx context.Context) (db.FindScopeRow, *failure, error) {
+	top, err := m.q.FindScope(ctx, db.FindScopeParams{RunID: m.run, Path: ""})
+	if err != nil {
+		return top, nil, err
+	}
+	why := new(failure)
+	return top, why, json.Unmarshal(top.Error, why)
+}
+
+func (m *move) finishRun(ctx context.Context, status string, output []byte, why *failure) error {
+	kind := map[string]string{"success": "run.succeeded", "failed": "run.failed", "canceled": "run.canceled"}[status]
+	var stored []byte
+	d := data{}
+	if why != nil {
+		var err error
+		if stored, err = json.Marshal(why); err != nil {
+			return err
+		}
+		d["failed_step"], d["code"] = why.Step, why.Code
+	}
+	if _, err := m.q.FinishRun(ctx, db.FinishRunParams{ID: m.run, Status: status, Output: output, Error: stored}); err != nil {
+		return err
+	}
+	return m.event(ctx, kind, subject{}, theEngine, d)
+}

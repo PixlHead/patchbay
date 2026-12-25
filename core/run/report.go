@@ -1,0 +1,213 @@
+package run
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/PixlHead/patchbay/sdk"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// Attempt is one attempt at a step, as ClaimStep handed it to a worker.
+type Attempt struct {
+	Run, Step pgtype.UUID
+	Worker    string
+	Number    int32
+}
+
+// ErrNotYours means that the step was taken from the worker, which must drop the result.
+var ErrNotYours = errors.New("the step no longer belongs to this worker")
+
+// Complete stores the output of a step, a JSON object, and moves the run along. Everything
+// a node returned must have passed the filter for secrets before.
+func (e *Engine) Complete(ctx context.Context, conn Database, a Attempt, output []byte) error {
+	return e.report(ctx, conn, a, false, func(m *move) (pgtype.UUID, error) {
+		s, err := m.q.CompleteStep(ctx, db.CompleteStepParams{ID: a.Step, WorkerID: text(a.Worker), Attempt: a.Number, Output: storableJSON(output)})
+		if err != nil {
+			return s.ScopeID, err
+		}
+		return s.ScopeID, m.event(ctx, "step.succeeded", subject{s.ScopeID, a.Step}, by("worker", a.Worker), data{"path": s.Path, "attempt": a.Number})
+	})
+}
+
+// Fail stores the error of a step and moves the run along. The step goes back to the queue
+// if the error is retryable and it has attempts left, and can be claimed again after delay.
+func (e *Engine) Fail(ctx context.Context, conn Database, a Attempt, failure *sdk.Error, delay time.Duration) error {
+	return e.report(ctx, conn, a, false, func(m *move) (pgtype.UUID, error) {
+		stored, err := storedError(failure)
+		if err != nil {
+			return pgtype.UUID{}, err
+		}
+		s, err := m.q.FailStep(ctx, db.FailStepParams{
+			ID: a.Step, WorkerID: text(a.Worker), Attempt: a.Number, Error: stored,
+			Column5: failure.Retryable && !m.row.CancelRequested, Column6: interval(delay),
+		})
+		if err != nil {
+			return s.ScopeID, err
+		}
+		kind, d := "step.failed", data{"path": s.Path, "attempt": a.Number, "code": failure.Code}
+		if s.Status == "queued" {
+			kind, d["delay_ms"] = "step.requeued", delay.Milliseconds()
+		}
+		return s.ScopeID, m.event(ctx, kind, subject{s.ScopeID, a.Step}, by("worker", a.Worker), d)
+	})
+}
+
+// Canceled says that the worker stopped the node because the run is being cancelled.
+func (e *Engine) Canceled(ctx context.Context, conn Database, a Attempt) error {
+	return e.report(ctx, conn, a, true, func(m *move) (pgtype.UUID, error) {
+		if !m.row.CancelRequested {
+			return pgtype.UUID{}, errors.New("nobody asked to cancel the run")
+		}
+		s, err := m.q.CancelStep(ctx, db.CancelStepParams{ID: a.Step, WorkerID: text(a.Worker), Attempt: a.Number})
+		if err != nil {
+			return s.ScopeID, err
+		}
+		return s.ScopeID, m.event(ctx, "step.canceled", subject{s.ScopeID, a.Step}, by("worker", a.Worker), data{"path": s.Path, "attempt": a.Number})
+	})
+}
+
+// errCanceling ends a transaction that has to begin again with LockRun.
+var errCanceling = errors.New("the run is being cancelled")
+
+// report runs one transaction: the run is locked, store stores what happened to the step,
+// and the rest follows from that. store returns the scope of the step.
+func (e *Engine) report(ctx context.Context, conn Database, a Attempt, alone bool, store func(*move) (pgtype.UUID, error)) error {
+	try := func(q *db.Queries) error {
+		read := q.ReadRun
+		if alone {
+			read = lockRun(q)
+		}
+		m, err := e.open(ctx, q, a.Run, read)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotYours // the run was pruned
+		}
+		if err != nil {
+			return err
+		}
+		if m.row.CancelRequested && !alone {
+			return errCanceling
+		}
+		scope, err := store(m)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotYours
+		}
+		if err != nil {
+			return err
+		}
+		if m.row.CancelRequested {
+			_, err := m.stop(ctx)
+			return err
+		}
+		return m.advance(ctx, scope)
+	}
+	err := transact(ctx, conn, try)
+	if errors.Is(err, errCanceling) {
+		alone = true
+		err = transact(ctx, conn, try)
+	}
+	return err
+}
+
+// Lost moves the runs along whose steps ReapLostSteps has taken from their workers. It
+// needs all the rows that the statement returned, in the same transaction: what follows
+// from one step depends on the others.
+func (e *Engine) Lost(ctx context.Context, tx pgx.Tx, steps []db.ReapLostStepsRow) error {
+	q := db.New(tx)
+	runs := map[pgtype.UUID][]db.ReapLostStepsRow{}
+	for _, s := range steps {
+		runs[s.RunID] = append(runs[s.RunID], s)
+	}
+	// In a fixed order, so that two reapers do not wait for each other.
+	for _, run := range slices.SortedFunc(maps.Keys(runs), byID) {
+		if err := e.lost(ctx, q, run, runs[run]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lost is Lost for the steps of one run.
+func (e *Engine) lost(ctx context.Context, q *db.Queries, run pgtype.UUID, steps []db.ReapLostStepsRow) error {
+	m, err := e.open(ctx, q, run, q.ReadRun)
+	if err != nil {
+		return err
+	}
+	if m.row.CancelRequested {
+		// Beginning again would lose the rows. If two transactions want this lock at once,
+		// Postgres ends one of them, and the caller runs it again.
+		if m, err = e.open(ctx, q, run, lockRun(q)); err != nil {
+			return err
+		}
+	}
+	slices.SortFunc(steps, func(a, b db.ReapLostStepsRow) int { return cmp.Compare(a.Path, b.Path) })
+	scopes := map[pgtype.UUID]bool{}
+	for _, s := range steps {
+		scopes[s.ScopeID] = true
+		about := subject{s.ScopeID, s.ID}
+		if err := m.event(ctx, "worker.lost", about, theEngine, data{"path": s.Path, "attempt": s.Attempt, "worker": s.LostWorker.String}); err != nil {
+			return err
+		}
+		kind, d := "step.failed", data{"path": s.Path, "attempt": s.Attempt, "code": "worker_lost"}
+		if s.Status == "queued" {
+			kind, d["delay_ms"] = "step.requeued", 0
+		}
+		if err := m.event(ctx, kind, about, theEngine, d); err != nil {
+			return err
+		}
+	}
+	if m.row.CancelRequested {
+		_, err := m.stop(ctx)
+		return err
+	}
+	for _, scope := range slices.SortedFunc(maps.Keys(scopes), byID) {
+		if err := m.advance(ctx, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func byID(a, b pgtype.UUID) int { return bytes.Compare(a.Bytes[:], b.Bytes[:]) }
+
+// lockRun is LockRun in the form of ReadRun. The two return the same.
+func lockRun(q *db.Queries) func(context.Context, pgtype.UUID) (db.ReadRunRow, error) {
+	return func(ctx context.Context, id pgtype.UUID) (db.ReadRunRow, error) {
+		row, err := q.LockRun(ctx, id)
+		return db.ReadRunRow(row), err
+	}
+}
+
+// storedError is an error as steps.error holds it, without what Postgres refuses.
+func storedError(e *sdk.Error) ([]byte, error) {
+	b, err := json.Marshal(sdk.Error{Code: e.Code, Message: strings.ToValidUTF8(e.Message, "\uFFFD"), Retryable: e.Retryable})
+	return storableJSON(b), err
+}
+
+// storableJSON writes each \u0000 as \ufffd, because Postgres has no text with a NUL in it.
+// Otherwise the result of a command that has run could not be stored.
+func storableJSON(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\u0000`)) {
+		return b
+	}
+	out := bytes.Clone(b)
+	for i := 0; i < len(out); i++ {
+		if out[i] != '\\' {
+			continue
+		}
+		if bytes.HasPrefix(out[i:], []byte(`\u0000`)) {
+			copy(out[i:], `\ufffd`)
+		}
+		i++ // what follows a backslash is not the start of anything
+	}
+	return out
+}

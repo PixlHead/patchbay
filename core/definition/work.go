@@ -116,8 +116,18 @@ func (by measure) size(v any, most int) int {
 }
 
 // deepSize counts the elements of a value at any depth. An element that is in it several
-// times counts each time. It gives up at a number over most.
-func deepSize(v any, most int) int {
+// times counts each time. It gives up at a number over most, also when the value is nested
+// too deeply.
+func deepSize(v any, most int) int { return sizeAt(v, most, 0) }
+
+// deepest is how far lists and objects may be inside each other. Postgres refuses to store
+// 20,000 of them, which would fail the whole transaction.
+const deepest = 5000
+
+func sizeAt(v any, most, depth int) int {
+	if depth > deepest {
+		return most + 1
+	}
 	n := 1
 	switch v := v.(type) {
 	case nil, bool, int, float64:
@@ -125,28 +135,28 @@ func deepSize(v any, most int) int {
 		n += len(v) / textUnit
 	case []any:
 		for i := 0; i < len(v) && n <= most; i++ {
-			n += deepSize(v[i], most-n)
+			n += sizeAt(v[i], most-n, depth+1)
 		}
 	case map[string]any:
 		for k, x := range v {
 			if n > most {
 				break
 			}
-			n += 2 + len(k)/textUnit + deepSize(x, most-n)
+			n += 2 + len(k)/textUnit + sizeAt(x, most-n, depth+1)
 		}
 	default:
 		switch r := reflect.ValueOf(v); r.Kind() {
 		case reflect.Slice, reflect.Array:
 			for i := 0; i < r.Len() && n <= most; i++ {
-				n += deepSize(r.Index(i).Interface(), most-n)
+				n += sizeAt(r.Index(i).Interface(), most-n, depth+1)
 			}
 		case reflect.Map:
 			for k, x := range r.Seq2() {
 				if n > most {
 					break
 				}
-				n += deepSize(k.Interface(), most-n)
-				n += 2 + deepSize(x.Interface(), most-n)
+				n += sizeAt(k.Interface(), most-n, depth+1)
+				n += 2 + sizeAt(x.Interface(), most-n, depth+1)
 			}
 		}
 	}
