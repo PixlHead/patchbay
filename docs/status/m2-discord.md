@@ -1,6 +1,6 @@
 # M2: the discord node
 
-As of 24 December 2026, on branch `m2-discord`, from `origin/master` at `7fc96b1`. This builds `discord.send_message` from [the approved design](../design/node-interface.md). M2 is not finished.
+As of 24 December 2026, on branch `m2-discord`, from `origin/master` at `7fc96b1`, with `master` at `80d63c5` merged in on 25 December. This builds `discord.send_message` from [the approved design](../design/node-interface.md). M2 is not finished.
 
 **The code differs from the note's in four places.** One was needed to keep the webhook URL out of errors. The owner asked for the other three after the first report. See [The changes](#the-changes). The note still shows the old code.
 
@@ -33,6 +33,10 @@ The node now calls `http.DefaultTransport.RoundTrip`, which does not follow redi
 | A URL with a query, such as `…?thread_id=5` | Became `…?thread_id=5?wait=true`, so the thread was wrong and `wait` was not set | `…?thread_id=5&wait=true`. A `wait` that is already there is replaced |
 | An answer without an `id`, or with an empty one | Success, with an empty `message_id` | `bad_reply`, not retryable, because the message may have been posted |
 
+### A fix outside this module
+
+`TestCredentialsCommand` in `cmd/engine`, which came with the credentials store, failed at random, on `master` too: 8 of 48 runs. Its case "no JSON" used a random text and wanted the error at byte 0, but a text that starts with a digit starts a valid number. The input now starts with an `x`, and 102 of 102 runs pass. The owner asked for this fix on this branch.
+
 ## Tests
 
 In every test, `sdktest` looks for the whole webhook URL in the output, the error and the log, and the test also looks for the token alone.
@@ -62,7 +66,7 @@ In every test, `sdktest` looks for the whole webhook URL in the output, the erro
 | The node broken in 24 ways, one at a time, outside the repository | All caught |
 | The module registered in a scratch copy of `cmd/engine` | The start-up checks pass, and `engine nodes` lists it. Run before the three fixes, which change neither the manifest nor the types |
 | A real Discord webhook | **Not tried** |
-| CI on GitHub | **Not run.** It runs on pull requests and on `master` only |
+| CI on GitHub | **Failed** at `42636a3`, on `TestCredentialsCommand`. See [A fix outside this module](#a-fix-outside-this-module) |
 
 ## Not done
 
