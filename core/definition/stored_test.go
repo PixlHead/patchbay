@@ -191,4 +191,13 @@ func TestModules(t *testing.T) {
 			t.Errorf("%s: got %v, want %v", name, got, want)
 		}
 	}
+	for name, doc := range nested(`{"id": "a", "type": "node", "node": "test.get"}`) {
+		w, err := Load([]byte(doc), c)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := w.Modules(); !slices.Equal(got, []string{"test"}) {
+			t.Errorf("only in %s: got %v", name, got)
+		}
+	}
 }

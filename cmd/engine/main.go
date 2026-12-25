@@ -39,6 +39,9 @@ a JSON object with a string for each field. Never write it as an argument.
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The first signal ends ctx, which a command that waits for its input does not see. So
+	// a second one ends the program.
+	context.AfterFunc(ctx, stop)
 	if err := run(ctx, modules(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "engine:", err)
 		os.Exit(1)

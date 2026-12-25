@@ -183,8 +183,12 @@ func TestQuery(t *testing.T) {
 
 func TestNoConnection(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
-	s.Close() // nothing listens on its port now
-	wantError(t, send(t.Context(), t, s.URL+path, hello), "unreachable", true, "could not reach Discord: ")
+	// Nothing listens on its port once it is closed.
+	s.Close()
+	for _, scheme := range []string{"http:", "https:"} { // Discord's own URLs have https
+		webhook := scheme + strings.TrimPrefix(s.URL, "http:") + path
+		wantError(t, send(t.Context(), t, webhook, hello), "unreachable", true, "could not reach Discord: ")
+	}
 
 	webhook := serve(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
 	wantError(t, send(t.Context(), t, webhook, hello), "unreachable", true, "could not reach Discord: ")

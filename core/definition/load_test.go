@@ -203,6 +203,45 @@ func TestDefaultsMatchTheSchema(t *testing.T) {
 	}
 }
 
+// Each of the places where a definition can have steps, with one step in it.
+func nested(step string) map[string]string {
+	return map[string]string{
+		"foreach":    flow(`{"id": "f", "type": "foreach", "items": [1], "steps": [` + step + `]}`),
+		"loop":       flow(`{"id": "l", "type": "loop", "max_iterations": 1, "steps": [` + step + `]}`),
+		"case":       flow(`{"id": "s", "type": "switch", "cases": [{"id": "c", "when": "${true}", "steps": [` + step + `]}]}`),
+		"default":    flow(`{"id": "s", "type": "switch", "cases": [{"id": "c", "when": "${true}", "steps": [` + wait("w") + `]}], "default": [` + step + `]}`),
+		"on_failure": flow(wait("w"), `"on_failure": [`+step+`],`),
+	}
+}
+
+func TestDefaultsReachEveryStep(t *testing.T) {
+	c := nodes(t)
+	places := map[string]func(*Workflow) Step{
+		"foreach":    func(w *Workflow) Step { return w.Steps[0].Steps[0] },
+		"loop":       func(w *Workflow) Step { return w.Steps[0].Steps[0] },
+		"case":       func(w *Workflow) Step { return w.Steps[0].Cases[0].Steps[0] },
+		"default":    func(w *Workflow) Step { return w.Steps[0].Default[0] },
+		"on_failure": func(w *Workflow) Step { return w.OnFailure[0] },
+	}
+	for name, doc := range nested(`{"id": "a", "type": "node", "node": "test.get", "retry": {"max_attempts": 2}}`) {
+		w, err := Load([]byte(doc), c)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if s := places[name](w); s.ID != "a" || s.OnError != "fail" || s.Retry.Backoff != "exponential" {
+			t.Errorf("%s: %+v, retry %+v", name, s, s.Retry)
+		}
+	}
+
+	w, err := Load([]byte(flow(wait("a"), `"defaults": {"retry": {"max_attempts": 2}},`)), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := w.Defaults.Retry; r.Backoff != "exponential" || r.Factor != 2 {
+		t.Errorf("defaults.retry: %+v", r)
+	}
+}
+
 func TestReadingJSON(t *testing.T) {
 	wait := `{"id": "a", "type": "wait", "for": "1m"}`
 	check(t, []wrong{

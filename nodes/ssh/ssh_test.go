@@ -427,6 +427,7 @@ func TestContextEnds(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		s := &server{}
 		s.listen(t, func(conn net.Conn) {
+			conn.Read(make([]byte, 1)) // the node has connected and begun
 			cancel()
 			io.Copy(io.Discard, conn) // never answers
 		})

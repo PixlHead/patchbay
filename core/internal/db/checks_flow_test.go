@@ -108,6 +108,10 @@ func TestApprovals(t *testing.T) {
 		e.check("unknown user cannot decide", e.decide(first, "approved", uuid()) == nil)
 		off := val[pgtype.UUID](e, e.conn, `INSERT INTO users (username, disabled_at) VALUES ('old_admin', now()) RETURNING id`)
 		e.check("disabled user cannot decide", e.decide(first, "approved", off) == nil)
+		others := approval(e.step(e.q, r.top, "for_others", pending), r)
+		others.Approvers = []string{"operator"}
+		done(e.q.InsertApproval(e.ctx, others))
+		e.check("a user whose role is not among the approvers cannot decide", e.decide(others.ID, "approved", e.user) == nil)
 		e.check("only approved or denied are accepted as decisions", e.decide(first, "canceled", e.user) == nil)
 		d := e.decide(first, "approved", e.user)
 		e.check("admin approves", d != nil && d.StepID == gated)
@@ -438,6 +442,7 @@ func TestConcurrencySlot(t *testing.T) {
 		tx, q := e.begin(a)
 		done(q.LockWorkflow(e.ctx, single))
 		must(q.FinishRun(e.ctx, db.FinishRunParams{ID: s1.id, Status: "success"}))
+		e.check("neither a finished run nor a queued one takes a slot", must(q.CountRunningRuns(e.ctx, single)) == 0)
 		next := must(q.NextQueuedRun(e.ctx, single))
 		moved := maybe(q.StartQueuedRun(e.ctx, next))
 		done(tx.Commit(e.ctx))
@@ -500,6 +505,16 @@ func TestCancel(t *testing.T) {
 		waits := e.step(e.q, r.top, "pending_one", pending)
 		gated := e.step(e.q, r.top, "gated_one", pending)
 		ask := e.hold(e.q, gated, r, []byte(`{}`))
+		// What is over before the cancel must stay as it is.
+		over := e.step(e.q, r.top, "denied_one", pending)
+		denied := e.hold(e.q, over, r, []byte(`{}`))
+		must(e.q.DecideApproval(e.ctx, db.DecideApprovalParams{ID: denied, Status: "denied", DecidedBy: e.user}))
+		must(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: over, Column2: "denied"}))
+		loop := e.step(e.q, r.top, "loop", kind("loop"), pending)
+		must(e.q.StartContainer(e.ctx, db.StartContainerParams{ID: loop}))
+		round := e.scope(e.q, r, loop, "loop[0]", nil)
+		must(e.q.FinishScope(e.ctx, db.FinishScopeParams{ID: round.id, Status: "success"}))
+		must(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{ID: loop, WaitingFor: text("children"), Status: "success"}))
 		beat := e.heartbeat(c, "w")
 		e.check("heartbeat before the request: no cancel flag", beat != nil && !*beat)
 		tx, q := e.begin(e.conn)
@@ -515,6 +530,10 @@ func TestCancel(t *testing.T) {
 			requested != nil && len(gone) == 3 && gone[queued] && gone[waits] && gone[gated], gone)
 		e.check("the pending approval is closed and can no longer be approved",
 			val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, ask) == "canceled" && e.decide(ask, "approved", e.user) == nil)
+		e.check("a decided approval and a finished scope stay as they are",
+			val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, denied) == "denied" &&
+				val[string](e, e.conn, `SELECT status FROM scopes WHERE id = $1`, round.id) == "success")
+		e.check("a second cancel request returns no row", maybe(e.q.RequestCancel(e.ctx, r.id)) == nil)
 		beat = e.heartbeat(c, "w")
 		e.check("the running step is told at its next heartbeat",
 			beat != nil && *beat && must(e.q.CountRunningSteps(e.ctx, r.id)) == 1)
@@ -525,8 +544,10 @@ func TestCancel(t *testing.T) {
 			must(e.q.CountRunningSteps(e.ctx, r.id)) == 0 &&
 				maybe(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: r.id, Status: "canceled"})) != nil &&
 				val[string](e, e.conn, `SELECT status FROM scopes WHERE id = $1`, r.top.id) == "canceled")
-		e.check("a second cancel request returns no row", maybe(e.q.RequestCancel(e.ctx, r.id)) == nil)
 		e.check("IsCancelRequested agrees", must(e.q.IsCancelRequested(e.ctx, r.id)))
+		ended := e.run()
+		must(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: ended.id, Status: "success"}))
+		e.check("a run that has finished cannot be cancelled", maybe(e.q.RequestCancel(e.ctx, ended.id)) == nil)
 	})
 }
 

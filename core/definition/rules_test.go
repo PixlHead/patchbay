@@ -274,6 +274,26 @@ func TestRuleExpression(t *testing.T) {
 	}
 }
 
+// The message says where a step is that cannot be read, in every place it can be in.
+func TestStepInsideAnother(t *testing.T) {
+	loop := `{"id": "l", "type": "loop", "max_iterations": 1, "steps": [` + wait("b") + `]}`
+	branch := func(id string) string {
+		steps := map[string]string{"c": wait("x"), "default": wait("x")}
+		steps[id] = wait("b")
+		return `{"id": "l", "type": "switch", "cases": [{"id": "c", "when": "${true}", "steps": [` + steps["c"] + `]}], "default": [` + steps["default"] + `]}`
+	}
+	reader := wait("d", `"if": "${steps.b.output}"`)
+	want := func(path string) []string {
+		return []string{path + `: expression: if: step "b" is inside l and cannot be read from here; read steps.l.output, in ${steps.b.output}`}
+	}
+	check(t, []wrong{
+		{"a loop", flow(loop + ", " + reader), want("d")},
+		{"a case", flow(branch("c") + ", " + reader), want("d")},
+		{"the default branch", flow(branch("default") + ", " + reader), want("d")},
+		{"on_failure", flow(wait("w"), `"on_failure": [`+loop+", "+reader+`],`), want("@on_failure/d")},
+	})
+}
+
 // Expressions are found in every field that may hold one.
 func TestExpressionsAreCheckedEverywhere(t *testing.T) {
 	const bad = "${nope}"
