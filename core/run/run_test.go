@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -409,6 +410,7 @@ func TestInputOfAStep(t *testing.T) {
 	}
 	v.wantRun(run, "success", `{"x": 9007199254740993, "to": "you & me", "all": ["skipped"]}`, "null")
 	v.wantSteps(run, "first success, fails failed, post success, skipped skipped, end success")
+	wantJSON(t, "an input that is given", v.one(`SELECT input::text FROM runs WHERE id = $1`, v.start("flow", `{"n": 8}`)), `{"n": 8}`)
 }
 
 // Steps whose needs are met are queued together, in any shape of graph, and a skipped step
@@ -418,12 +420,12 @@ func TestOrder(t *testing.T) {
 	run := v.run(steps(
 		node("join", `"needs": ["b", "c"]`), // written first, runs last
 		node("a", `"needs": []`), node("b", `"needs": ["a"]`), node("c", `"needs": ["a"]`),
-		node("s1", `"needs": [], "if": "${false}"`), node("s2", `"if": "${steps.s1.status != 'skipped'}"`), node("s3", "")))
-	v.wantSteps(run, "join pending, a queued, b pending, c pending, s1 skipped, s2 skipped, s3 queued")
+		node("s3", `"needs": ["s2"]`), node("s2", `"needs": ["s1"], "if": "${steps.s1.status != 'skipped'}"`), node("s1", `"needs": [], "if": "${false}"`)))
+	v.wantSteps(run, "join pending, a queued, b pending, c pending, s3 queued, s2 skipped, s1 skipped")
 	v.complete(v.claim("a"), `{}`)
 	s3, b, c := v.claim("s3"), v.claim("b"), v.claim("c")
 	v.complete(c, `{}`)
-	v.wantSteps(run, "join pending, a success, b running, c success, s1 skipped, s2 skipped, s3 running")
+	v.wantSteps(run, "join pending, a success, b running, c success, s3 running, s2 skipped, s1 skipped")
 	v.complete(b, `{}`)
 	v.complete(v.claim("join"), `{}`)
 	v.wantRun(run, "running", "null", "null")
@@ -539,7 +541,11 @@ func TestWhatFailsAPendingStep(t *testing.T) {
 		}
 	}
 
-	run := v.run(steps(node("a", `"with": {"x": "${1 / 0}"}, "on_error": "continue"`), node("b", `"with": {"was": "${steps.a.error.code}"}`)))
+	// Nothing is queued after that, though it waits for nothing.
+	run := v.run(steps(node("a", `"with": {"x": "${1 / 0}"}`), node("b", `"needs": []`)))
+	v.wantEvents(run, "run.created", "scope.opened", "step.failed a", "step.skipped b", "scope.failed", "run.failed")
+
+	run = v.run(steps(node("a", `"with": {"x": "${1 / 0}"}, "on_error": "continue"`), node("b", `"with": {"was": "${steps.a.error.code}"}`)))
 	wantJSON(t, "after one that may fail", v.stepInput(run, "b"), `{"with": {"was": "bad_expression"}}`)
 	v.complete(v.claim("b"), `{}`)
 	v.wantRun(run, "success", "null", "null")
@@ -593,8 +599,10 @@ func TestAnotherBuild(t *testing.T) {
 		fmt.Sscan(version, &id)
 		v.e.versions[id] = readVersion([]byte(`{"steps": 5}`))
 		v.complete(a, `{}`)
-		if status, code := v.one(`SELECT status FROM runs WHERE id = $1`, run), v.one(`SELECT error->>'code' FROM runs WHERE id = $1`, run); status != "failed" || code != map[bool]string{false: "unknown_node", true: "bad_expression"}[last] {
-			t.Errorf("the run is %s with %s", status, code)
+		if why := v.one(`SELECT concat_ws(' ', status, error->>'code', error->>'message') FROM runs WHERE id = $1`, run); !strings.HasPrefix(why, map[bool]string{
+			false: "failed unknown_node this build of the engine cannot read the definition of the step: ",
+			true:  "failed bad_expression output: this build of the engine cannot read the definition: "}[last]) {
+			t.Error(why)
 		}
 	}
 	v.idle()
@@ -738,6 +746,80 @@ func TestCancel(t *testing.T) {
 	if err := v.e.Canceled(t.Context(), v.conn, d); !errors.Is(err, ErrNotYours) {
 		t.Errorf("a second time: %v", err)
 	}
+}
+
+// The database returns the steps it changed in no fixed order. The events have one.
+func TestOrderOfEvents(t *testing.T) {
+	v := newEnv(t)
+	var list, paths []string
+	for i := range 20 {
+		id := fmt.Sprintf("s%02d", i*7%20)
+		list, paths = append(list, node(id, `"needs": []`)), append(paths, id)
+	}
+	slices.Sort(paths)
+	first := v.run(steps(list...))
+	for range list {
+		if _, path, err := claim(t.Context(), v.conn, "w1"); err != nil || path == "" {
+			t.Fatal(path, err)
+		}
+	}
+	// In the order of the paths backwards, so that the rows are not in order by themselves.
+	backwards := func(set string) {
+		t.Helper()
+		for _, path := range slices.Backward(paths) {
+			_, err := v.conn.Exec(t.Context(), `UPDATE steps SET `+set+` WHERE run_id = $1 AND path = $2`, first, path)
+			v.ok(err)
+		}
+	}
+	backwards(`last_ping = now() - interval '1 hour'`)
+	_, err := reap(t.Context(), v.conn, v.e, time.Minute)
+	v.ok(err)
+	backwards(`priority = priority`)
+	// An index on the path would hide a missing sort.
+	_, err = v.conn.Exec(t.Context(), `SET enable_indexscan = off; SET enable_bitmapscan = off`)
+	v.ok(err)
+	_, err = v.e.Cancel(t.Context(), v.conn, first, "wf_engine")
+	v.ok(err)
+	got := map[string][]string{}
+	for _, h := range v.history(first) {
+		if h.StepID.Valid {
+			got[h.Type] = append(got[h.Type], h.data["path"].(string))
+		}
+	}
+	for _, kind := range []string{"worker.lost", "step.requeued", "step.canceled"} {
+		if !slices.Equal(got[kind], paths) {
+			t.Errorf("%s: %v", kind, got[kind])
+		}
+	}
+}
+
+// Moving a scope along once too often does no harm.
+func TestAdvanceTwice(t *testing.T) {
+	v := newEnv(t)
+	run := v.run(steps(node("a", ""), node("b", "")))
+	again := func() {
+		t.Helper()
+		before := v.events(run)
+		var id, scope pgtype.UUID
+		v.ok(id.Scan(run))
+		v.ok(v.conn.QueryRow(t.Context(), `SELECT id FROM scopes WHERE run_id = $1`, id).Scan(&scope))
+		v.ok(transact(t.Context(), v.conn, func(q *db.Queries) error {
+			m, err := v.e.open(t.Context(), q, id, q.ReadRun)
+			if err != nil {
+				return err
+			}
+			return m.advance(t.Context(), scope)
+		}))
+		v.wantEvents(run, before...)
+	}
+	again()
+	a := v.claim("a")
+	again()
+	v.complete(a, `{}`)
+	again()
+	v.complete(v.claim("b"), `{}`)
+	again()
+	v.wantRun(run, "success", "null", "null")
 }
 
 // A worker that dies takes all its steps with it. Each one's loss is recorded before

@@ -65,7 +65,10 @@ func TestTooMuchWork(t *testing.T) {
 		"count(1..900000, replace(input.text, 'b', 'c') == '')",
 		"count(1..900000, split(input.text, 'b') == [])",
 		"count(1..900000, now().Format(input.text) == '')",
-		"count(1..900000, now(timezone('Europe/Berlin')).Hour() == 25)",
+		"count(1..100000, now(timezone('Europe/Berlin')).Hour() == 25)", // each one reads a file
+		"map(filter(1..400000, # > 0), len(input.text))",
+		"'a' matches input.text",
+		"let p = '[' + input.text[:200000] + ']'; count(1..20, 'b' matches p)", // long to read, and small after that
 		"let a = 1..100000; count(1..1000, max(a) == 1)",
 		"let a = 1..100000; count(1..1000, median(a) == 1)",
 		"let a = 1..100000; count(1..10000, sum(a) == 1)",
@@ -122,6 +125,10 @@ func TestWorkIsForEachStep(t *testing.T) {
 	}
 	if _, err := step.Value("x", "${count(1..2, true)}"); err == nil {
 		t.Error("a step that is over the limit may go on")
+	}
+	step = step.ForStep()
+	if _, err := step.Value("x", "${reduce(1..40, [#acc, #acc], 1)}"); err == nil || step.work.used != workLimit {
+		t.Errorf("one that is refused at once leaves %d, error %v", workLimit-step.work.used, err)
 	}
 	again := step.ForStep()
 	if _, err := again.Value("x", third); err != nil || again.work.used != first {
@@ -187,7 +194,7 @@ func TestCountingChangesNothing(t *testing.T) {
 func TestUniq(t *testing.T) {
 	t.Parallel()
 	random := rand.New(rand.NewPCG(1, 2))
-	values := []any{0, 1, 2, 1.0, 1.5, int64(1), int64(7), uint8(2), "a", "b", "", nil, true, false, json.Number("1"), began, moment, moment.UTC(), moment.Sub(began),
+	values := []any{0, 1, 2, 1.0, 1.5, int64(1), int64(7), uint8(2), "a", "b", "", nil, true, false, json.Number("1"), began, moment, moment.UTC(), moment.Sub(began), int(moment.Sub(began)),
 		[]any{}, []any{1}, []any{1.0}, []int{1}, []any{"a", nil}, map[string]any{}, map[string]any{"a": 1}, map[string]any{"a": 1.0}, 1 << 60, float64(1 << 60), 1<<60 + 1}
 	r := resolver(t, facts())
 	for range 3000 {
