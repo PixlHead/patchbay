@@ -74,6 +74,10 @@ func TestGetWorkflow(t *testing.T) {
 		done(e.q.UpsertWorkflow(e.ctx, "empty"))
 		empty := maybe(e.q.GetWorkflow(e.ctx, "empty"))
 		e.check("4: a workflow with no version is a row of NULLs", empty != nil && !empty.CurrentVersionID.Valid && !empty.Version.Valid && empty.Definition == nil, empty)
+		// From here the plan of docs/design/m3-running.patch, which adds enabled.
+		e.check("M3 1: a saved workflow is enabled", again.Enabled)
+		e.exec(e.conn, `UPDATE workflows SET enabled = false WHERE id = $1`, workflow)
+		e.check("M3 2: and no longer after it is switched off", !must(e.q.GetWorkflow(e.ctx, workflow)).Enabled)
 	})
 }
 

@@ -101,9 +101,12 @@ func TestEveryStatement(t *testing.T) {
 	// Definitions
 	const wf = "disk_cleanup"
 	var user pgtype.UUID
-	var policy int64
 	ok(conn.QueryRow(ctx, `INSERT INTO users (username) VALUES ('admin') RETURNING id`).Scan(&user))
-	ok(conn.QueryRow(ctx, `INSERT INTO policy_versions (version, document) VALUES (1, '{}') RETURNING id`).Scan(&policy))
+	policy, err := q.InsertPolicyVersion(ctx, db.InsertPolicyVersionParams{Version: 1, Document: []byte(`{}`), CreatedBy: user})
+	ok(err)
+	rules, err := q.CurrentPolicy(ctx)
+	ok(err)
+	equal("current policy", rules, db.CurrentPolicyRow{ID: policy, Version: 1, Document: []byte(`{}`)})
 	ok(q.UpsertWorkflow(ctx, wf))
 	ok(q.LockWorkflow(ctx, wf))
 	version, err := q.InsertWorkflowVersion(ctx, db.InsertWorkflowVersionParams{
@@ -118,8 +121,12 @@ func TestEveryStatement(t *testing.T) {
 	ok(q.SetCurrentVersion(ctx, db.SetCurrentVersionParams{ID: wf, CurrentVersionID: int8(version.ID)}))
 	saved, err := q.GetWorkflow(ctx, wf)
 	ok(err)
-	equal("current version", []any{saved.CurrentVersionID, saved.Version}, []any{int8(version.ID), pgtype.Int4{Int32: 1, Valid: true}})
+	equal("current version", []any{saved.CurrentVersionID, saved.Version, saved.Enabled}, []any{int8(version.ID), pgtype.Int4{Int32: 1, Valid: true}, true})
 	sameJSON("current definition", saved.Definition, `{"id": "disk_cleanup"}`)
+	byID, err := q.GetVersion(ctx, version.ID)
+	ok(err)
+	equal("version by id", []any{byID.WorkflowID, byID.Version}, []any{wf, int32(1)})
+	sameJSON("definition by id", byID.Definition, `{"id": "disk_cleanup"}`)
 	found, err := q.FindVersion(ctx, db.FindVersionParams{WorkflowID: wf, Sha256: "sha-1"})
 	ok(err)
 	equal("found version", found, db.FindVersionRow{ID: version.ID, Version: 1})
@@ -158,6 +165,14 @@ func TestEveryStatement(t *testing.T) {
 	running, err := q.CountRunningRuns(ctx, wf)
 	ok(err)
 	equal("running runs", running, int64(1))
+	started, err := q.ReadRun(ctx, run)
+	ok(err)
+	if !started.StartedAt.Valid || !started.DbNow.Valid || !started.ScheduledFor.Time.Equal(slot) {
+		t.Errorf("times of the run: %+v", started)
+	}
+	sameJSON("run input", started.Input, `{"n": 1}`)
+	started.Input, started.ScheduledFor, started.StartedAt, started.DbNow = nil, pgtype.Timestamptz{}, pgtype.Timestamptz{}, pgtype.Timestamptz{}
+	equal("run", started, db.ReadRunRow{WorkflowID: wf, VersionID: version.ID, Status: "running", Lane: "default", Priority: 50, TriggerID: text("nightly")})
 	newScope := func(run, parent pgtype.UUID, path string, vars []byte) pgtype.UUID {
 		t.Helper()
 		id := newID()
@@ -170,6 +185,9 @@ func TestEveryStatement(t *testing.T) {
 	if locked.RunID != run || locked.ParentStepID.Valid || locked.Vars != nil || locked.Status != "running" {
 		t.Errorf("top scope: %+v", locked)
 	}
+	foundScope, err := q.FindScope(ctx, db.FindScopeParams{RunID: run, Path: ""})
+	ok(err)
+	equal("scope by path", foundScope, db.FindScopeRow{ID: top, Status: "running"})
 	newStep := func(run, scope pgtype.UUID, key, kind, status string, change func(*db.InsertStepParams)) pgtype.UUID {
 		t.Helper()
 		p := db.InsertStepParams{
@@ -199,7 +217,7 @@ func TestEveryStatement(t *testing.T) {
 	ok(err)
 	c := claim(df)
 	sameJSON("claimed input", c.Input, `{"command": "df -P /"}`)
-	equal("node, attempt and deadline", []any{c.Node, c.Attempt, c.TimeoutAt.Valid}, []any{text("ssh.exec"), int32(1), true})
+	equal("node, attempt, limit and deadline", []any{c.Node, c.Attempt, c.Timeout, c.TimeoutAt.Valid}, []any{text("ssh.exec"), int32(1), span(30 * time.Second), true})
 	beat, err := q.Heartbeat(ctx, db.HeartbeatParams{ID: df, WorkerID: text("w1"), Attempt: 1})
 	ok(err)
 	equal("cancel requested", beat, false)
@@ -229,16 +247,21 @@ func TestEveryStatement(t *testing.T) {
 	raw(`UPDATE steps SET last_ping = now() - interval '5 minutes' WHERE id = $1`, flaky)
 	lost, err := q.ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: span(30 * time.Second), Column2: 3})
 	ok(err)
-	if len(lost) != 1 || lost[0].LostWorker != text("w1") || lost[0].Restarts != 1 || lost[0].Status != "queued" {
+	if len(lost) != 1 || lost[0].LostWorker != text("w1") || lost[0].Restarts != 1 || lost[0].Attempt != 2 || lost[0].Status != "queued" {
 		t.Errorf("lost steps: %+v", lost)
 	}
 	claim(flaky)
 	raw(`UPDATE steps SET timeout_at = now() - interval '1 minute' WHERE id = $1`, flaky)
 	overdue, err := q.ExpireOverdueSteps(ctx, span(10*time.Second))
 	ok(err)
-	equal("overdue steps", overdue, []db.ExpireOverdueStepsRow{{ID: flaky, ScopeID: top, RunID: run, Path: "flaky", Kind: "node"}})
+	equal("overdue steps", overdue, []db.ExpireOverdueStepsRow{{ID: flaky, ScopeID: top, RunID: run, Path: "flaky", Kind: "node", Attempt: 3}})
 	_, err = q.SkipStep(ctx, newStep(run, top, "optional", "node", "pending", nil))
 	ok(err)
+
+	wrong := newStep(run, top, "wrong", "node", "pending", nil)
+	failedID, err := q.FailPendingStep(ctx, db.FailPendingStepParams{ID: wrong, Error: []byte(`{"code": "bad_params"}`)})
+	ok(err)
+	equal("failed pending step", failedID, wrong)
 
 	// Containers and timers
 	each := newStep(run, top, "each", "foreach", "pending", nil)
@@ -348,13 +371,23 @@ func TestEveryStatement(t *testing.T) {
 	busy := newStep(second, secondTop, "busy", "node", "queued", nil)
 	claim(busy)
 	open, _ := hold(second, secondTop, "open")
+	held, err := q.LockRun(ctx, second)
+	ok(err)
+	equal("locked run", []any{held.WorkflowID, held.VersionID, held.Status, held.CancelRequested}, []any{wf, version.ID, "running", false})
+	onFailure := newScope(second, pgtype.UUID{}, "@on_failure", nil)
+	never := newStep(second, onFailure, "never", "node", "queued", nil)
+	stopped, err := q.StopQueuedSteps(ctx, onFailure)
+	ok(err)
+	equal("stopped steps", stopped, []db.StopQueuedStepsRow{{ID: never, Path: "never", Status: "skipped"}})
 	_, err = q.RequestCancel(ctx, second)
 	ok(err)
 	canceled, err := q.CancelOpenSteps(ctx, second)
 	ok(err)
 	equal("canceled steps", canceled, []db.CancelOpenStepsRow{{ID: open, ScopeID: secondTop, Path: "open", Kind: "node"}})
 	ok(q.CancelPendingApprovals(ctx, second))
-	ok(q.CancelOpenScopes(ctx, second))
+	closed, err := q.CancelOpenScopes(ctx, second)
+	ok(err)
+	equal("canceled scopes", len(closed), 2)
 	requested, err := q.IsCancelRequested(ctx, second)
 	ok(err)
 	equal("IsCancelRequested", requested, true)

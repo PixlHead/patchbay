@@ -94,17 +94,38 @@ func (q *Queries) AppendEvent(ctx context.Context, arg AppendEventParams) error 
 	return err
 }
 
-const cancelOpenScopes = `-- name: CancelOpenScopes :exec
+const cancelOpenScopes = `-- name: CancelOpenScopes :many
 UPDATE scopes
 SET status = 'canceled', finished_at = now()
 WHERE run_id = $1 AND status = 'running'
+RETURNING id, path
 `
+
+type CancelOpenScopesRow struct {
+	ID   pgtype.UUID
+	Path string
+}
 
 // Nothing new will start in them. Steps still running in them finish on their own.
 // $1 run id
-func (q *Queries) CancelOpenScopes(ctx context.Context, runID pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, cancelOpenScopes, runID)
-	return err
+func (q *Queries) CancelOpenScopes(ctx context.Context, runID pgtype.UUID) ([]CancelOpenScopesRow, error) {
+	rows, err := q.db.Query(ctx, cancelOpenScopes, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CancelOpenScopesRow
+	for rows.Next() {
+		var i CancelOpenScopesRow
+		if err := rows.Scan(&i.ID, &i.Path); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const cancelOpenSteps = `-- name: CancelOpenSteps :many
@@ -307,7 +328,7 @@ SET status      = 'running',
 FROM next
 WHERE s.id = next.id
 RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind, s.node, s.attempt,
-          s.max_attempts, s.restarts, s.input, s.timeout_at
+          s.max_attempts, s.restarts, s.input, s.timeout, s.timeout_at
 `
 
 type ClaimStepParams struct {
@@ -326,11 +347,14 @@ type ClaimStepRow struct {
 	MaxAttempts int32
 	Restarts    int32
 	Input       []byte
+	Timeout     pgtype.Interval
 	TimeoutAt   pgtype.Timestamptz
 }
 
 // The heart of the queue. Locks one due job, skipping any that another worker is
 // claiming at this instant, and hands it to this worker. No row means nothing to do.
+// The worker measures timeout on its own clock, from the moment of the claim. timeout_at is
+// in database time, for ExpireOverdueSteps.
 // $1 worker id, $2 lanes this worker serves
 func (q *Queries) ClaimStep(ctx context.Context, arg ClaimStepParams) (ClaimStepRow, error) {
 	row := q.db.QueryRow(ctx, claimStep, arg.WorkerID, arg.Column2)
@@ -346,6 +370,7 @@ func (q *Queries) ClaimStep(ctx context.Context, arg ClaimStepParams) (ClaimStep
 		&i.MaxAttempts,
 		&i.Restarts,
 		&i.Input,
+		&i.Timeout,
 		&i.TimeoutAt,
 	)
 	return i, err
@@ -411,6 +436,8 @@ const countRunningSteps = `-- name: CountRunningSteps :one
 SELECT count(*) AS running FROM steps WHERE run_id = $1 AND status = 'running'
 `
 
+// Call after LockRun, or two workers that stop at the same moment each count the other and
+// neither finishes the run.
 // $1 run id
 func (q *Queries) CountRunningSteps(ctx context.Context, runID pgtype.UUID) (int64, error) {
 	row := q.db.QueryRow(ctx, countRunningSteps, runID)
@@ -512,6 +539,31 @@ func (q *Queries) CreateScope(ctx context.Context, arg CreateScopeParams) error 
 		arg.Vars,
 	)
 	return err
+}
+
+const currentPolicy = `-- name: CurrentPolicy :one
+
+SELECT id, version, document
+FROM policy_versions
+ORDER BY version DESC
+LIMIT 1
+`
+
+type CurrentPolicyRow struct {
+	ID       int64
+	Version  int32
+	Document []byte
+}
+
+// =====================================================================
+// Policy
+// =====================================================================
+// No row: there is no policy yet. No run can start before there is one.
+func (q *Queries) CurrentPolicy(ctx context.Context) (CurrentPolicyRow, error) {
+	row := q.db.QueryRow(ctx, currentPolicy)
+	var i CurrentPolicyRow
+	err := row.Scan(&i.ID, &i.Version, &i.Document)
+	return i, err
 }
 
 const databaseNow = `-- name: DatabaseNow :one
@@ -762,7 +814,7 @@ SET status = 'failed', waiting_for = NULL, finished_at = now(), last_ping = NULL
     error = jsonb_build_object('code', 'timeout', 'message', 'time limit reached', 'retryable', false)
 FROM overdue
 WHERE s.id = overdue.id
-RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind
+RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind, s.attempt
 `
 
 type ExpireOverdueStepsRow struct {
@@ -771,6 +823,7 @@ type ExpireOverdueStepsRow struct {
 	RunID   pgtype.UUID
 	Path    string
 	Kind    string
+	Attempt int32
 }
 
 // Backstop for time limits. A worker enforces the limit itself and reports the failure;
@@ -791,6 +844,7 @@ func (q *Queries) ExpireOverdueSteps(ctx context.Context, dollar_1 pgtype.Interv
 			&i.RunID,
 			&i.Path,
 			&i.Kind,
+			&i.Attempt,
 		); err != nil {
 			return nil, err
 		}
@@ -800,6 +854,28 @@ func (q *Queries) ExpireOverdueSteps(ctx context.Context, dollar_1 pgtype.Interv
 		return nil, err
 	}
 	return items, nil
+}
+
+const failPendingStep = `-- name: FailPendingStep :one
+UPDATE steps
+SET status = 'failed', error = $2, finished_at = now()
+WHERE id = $1 AND status = 'pending'
+RETURNING id
+`
+
+type FailPendingStepParams struct {
+	ID    pgtype.UUID
+	Error []byte
+}
+
+// The step's expressions or parameters turned out to be wrong, so it cannot be queued.
+// It has had no attempt.
+// $1 step id, $2 error
+func (q *Queries) FailPendingStep(ctx context.Context, arg FailPendingStepParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, failPendingStep, arg.ID, arg.Error)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const failStep = `-- name: FailStep :one
@@ -853,6 +929,39 @@ func (q *Queries) FailStep(ctx context.Context, arg FailStepParams) (FailStepRow
 		&i.RunID,
 		&i.Path,
 		&i.Attempt,
+	)
+	return i, err
+}
+
+const findScope = `-- name: FindScope :one
+SELECT id, status, vars, error
+FROM scopes
+WHERE run_id = $1 AND path = $2
+`
+
+type FindScopeParams struct {
+	RunID pgtype.UUID
+	Path  string
+}
+
+type FindScopeRow struct {
+	ID     pgtype.UUID
+	Status string
+	Vars   []byte
+	Error  []byte
+}
+
+// Another scope of the same run, for what its steps left behind: on_failure reads the
+// steps and the error of the top scope. Takes no lock.
+// $1 run id, $2 path
+func (q *Queries) FindScope(ctx context.Context, arg FindScopeParams) (FindScopeRow, error) {
+	row := q.db.QueryRow(ctx, findScope, arg.RunID, arg.Path)
+	var i FindScopeRow
+	err := row.Scan(
+		&i.ID,
+		&i.Status,
+		&i.Vars,
+		&i.Error,
 	)
 	return i, err
 }
@@ -1040,11 +1149,33 @@ func (q *Queries) GetCredential(ctx context.Context, name string) (GetCredential
 	return i, err
 }
 
+const getVersion = `-- name: GetVersion :one
+SELECT workflow_id, version, definition
+FROM workflow_versions
+WHERE id = $1
+`
+
+type GetVersionRow struct {
+	WorkflowID string
+	Version    int32
+	Definition []byte
+}
+
+// The definition a run was started with. A version never changes, so a process may keep
+// what it has read.
+// $1 version id
+func (q *Queries) GetVersion(ctx context.Context, id int64) (GetVersionRow, error) {
+	row := q.db.QueryRow(ctx, getVersion, id)
+	var i GetVersionRow
+	err := row.Scan(&i.WorkflowID, &i.Version, &i.Definition)
+	return i, err
+}
+
 const getWorkflow = `-- name: GetWorkflow :one
 
 
 
-SELECT w.current_version_id, v.version, v.definition
+SELECT w.current_version_id, w.enabled, v.version, v.definition
 FROM workflows w
 LEFT JOIN workflow_versions v ON v.id = w.current_version_id
 WHERE w.id = $1
@@ -1052,6 +1183,7 @@ WHERE w.id = $1
 
 type GetWorkflowRow struct {
 	CurrentVersionID pgtype.Int8
+	Enabled          bool
 	Version          pgtype.Int4
 	Definition       []byte
 }
@@ -1071,17 +1203,26 @@ type GetWorkflowRow struct {
 //	                   SetCurrentVersion, DatabaseNow, ListTriggers, DeleteTriggers,
 //	                   UpsertSchedule and InsertWebhook. SaveLayout if there are ui blocks.
 //	                   One AppendEvent per change, except the layout.
-//	Start a run        LockWorkflow, CountRunningRuns, CreateRun, CreateScope (the top scope),
-//	                   InsertStep (once per step of the scope), QueueStep (the steps with
-//	                   nothing to wait for), AppendEvent
-//	Worker loop        ClaimStep in its own short transaction. The node runs outside any
-//	                   transaction, with Heartbeat every few seconds.
-//	Report a result    CompleteStep or FailStep, then LockScope, ListStepsInScope, and whatever
-//	                   follows from the definition: QueueStep, SkipStep, HoldStepForApproval,
-//	                   StartTimer, or StartContainer with CreateScope and InsertStep for what
-//	                   it opens. When the scope has no open steps left: FinishScope, then
-//	                   ChildFinished on the step that opened it, and so on upward; at the
-//	                   top, FinishRun. One AppendEvent per change. All of it in one transaction.
+//	First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
+//	                   then CurrentPolicy
+//	Start a run        LockWorkflow, GetWorkflow, CurrentPolicy, CountRunningRuns, CreateRun,
+//	                   ReadRun, CreateScope (the top scope), InsertStep (once per step of the
+//	                   scope), QueueStep (the steps with nothing to wait for), AppendEvent
+//	Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
+//	                   runs outside any transaction, with Heartbeat every few seconds.
+//	Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope, and
+//	                   whatever follows from the definition: QueueStep, SkipStep,
+//	                   FailPendingStep, HoldStepForApproval, StartTimer, or StartContainer with
+//	                   CreateScope and InsertStep for what it opens. When a step has failed the
+//	                   scope: StopQueuedSteps, and SkipStep for the pending ones. When the scope
+//	                   has no open steps left: FinishScope, then ChildFinished on the step that
+//	                   opened it, and so on upward; at the top, FinishRun. One AppendEvent per
+//	                   change. All of it in one transaction. ReapLostSteps and
+//	                   ExpireOverdueSteps are followed up the same way, with ReadRun after them.
+//	Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
+//	                   CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
+//	                   A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
+//	                   FinishRun if it was the last. One AppendEvent per change.
 //	Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
 //	                   InsertNotification, AppendEvent
 //	Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
@@ -1095,9 +1236,15 @@ type GetWorkflowRow struct {
 // Rules for the code that calls these
 //   - A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
 //     row means the worker no longer owns the step. Throw the result away and move on.
-//   - Take locks from the inside out: a scope, then the step that opened it, then that
-//     step's scope. Cancelling works from the top down, so it can deadlock with a result being
-//     reported. Postgres aborts one side (SQLSTATE 40P01); run that transaction again.
+//   - Lock the run first: with ReadRun, which any number of transactions can hold at once, or
+//     with LockRun, which waits for all of them and keeps new ones out. Cancelling uses
+//     LockRun, so nothing is queued behind its back. If ReadRun says that a cancel was
+//     requested, roll back and begin again with LockRun: then whoever counts the running steps
+//     is the only one counting.
+//   - Then take locks from the inside out: a scope, then the step that opened it, then that
+//     step's scope. ReapLostSteps and ExpireOverdueSteps lock steps before the run, so they can
+//     still deadlock with another transaction. Postgres aborts one side (SQLSTATE 40P01); run
+//     that transaction again.
 //   - Never compare against a clock other than now().
 //   - Use the default isolation level, READ COMMITTED. The statements rely on each one
 //     seeing what was committed just before it, in particular after LockScope.
@@ -1111,7 +1258,12 @@ type GetWorkflowRow struct {
 func (q *Queries) GetWorkflow(ctx context.Context, id string) (GetWorkflowRow, error) {
 	row := q.db.QueryRow(ctx, getWorkflow, id)
 	var i GetWorkflowRow
-	err := row.Scan(&i.CurrentVersionID, &i.Version, &i.Definition)
+	err := row.Scan(
+		&i.CurrentVersionID,
+		&i.Enabled,
+		&i.Version,
+		&i.Definition,
+	)
 	return i, err
 }
 
@@ -1263,6 +1415,29 @@ func (q *Queries) InsertNotification(ctx context.Context, arg InsertNotification
 		arg.RunID,
 	)
 	return err
+}
+
+const insertPolicyVersion = `-- name: InsertPolicyVersion :one
+INSERT INTO policy_versions (version, document, created_by)
+VALUES ($1, $2, $3)
+ON CONFLICT (version) DO NOTHING
+RETURNING id
+`
+
+type InsertPolicyVersionParams struct {
+	Version   int32
+	Document  []byte
+	CreatedBy pgtype.UUID
+}
+
+// No row means that this version exists already: another engine was faster. Read
+// CurrentPolicy again.
+// $1 version (the current one plus 1, or 1), $2 document, $3 user id
+func (q *Queries) InsertPolicyVersion(ctx context.Context, arg InsertPolicyVersionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, insertPolicyVersion, arg.Version, arg.Document, arg.CreatedBy)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const insertStep = `-- name: InsertStep :exec
@@ -1567,6 +1742,51 @@ func (q *Queries) ListTriggers(ctx context.Context, workflowID string) ([]ListTr
 	return items, nil
 }
 
+const lockRun = `-- name: LockRun :one
+SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
+       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+       now()::timestamptz AS db_now
+FROM runs
+WHERE id = $1
+FOR UPDATE
+`
+
+type LockRunRow struct {
+	WorkflowID      string
+	VersionID       int64
+	Status          string
+	Lane            string
+	Priority        int16
+	TriggerID       pgtype.Text
+	ScheduledFor    pgtype.Timestamptz
+	Input           []byte
+	StartedAt       pgtype.Timestamptz
+	CancelRequested bool
+	DbNow           pgtype.Timestamptz
+}
+
+// The same, for a transaction that cancels the run or part of it. It waits until no other
+// transaction is moving the run along, and none can start to before commit.
+// $1 run id
+func (q *Queries) LockRun(ctx context.Context, id pgtype.UUID) (LockRunRow, error) {
+	row := q.db.QueryRow(ctx, lockRun, id)
+	var i LockRunRow
+	err := row.Scan(
+		&i.WorkflowID,
+		&i.VersionID,
+		&i.Status,
+		&i.Lane,
+		&i.Priority,
+		&i.TriggerID,
+		&i.ScheduledFor,
+		&i.Input,
+		&i.StartedAt,
+		&i.CancelRequested,
+		&i.DbNow,
+	)
+	return i, err
+}
+
 const lockScope = `-- name: LockScope :one
 SELECT id, run_id, parent_step_id, path, vars, status
 FROM scopes
@@ -1735,6 +1955,52 @@ func (q *Queries) QueueStep(ctx context.Context, arg QueueStepParams) (pgtype.UU
 	return id, err
 }
 
+const readRun = `-- name: ReadRun :one
+SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
+       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+       now()::timestamptz AS db_now
+FROM runs
+WHERE id = $1
+FOR KEY SHARE
+`
+
+type ReadRunRow struct {
+	WorkflowID      string
+	VersionID       int64
+	Status          string
+	Lane            string
+	Priority        int16
+	TriggerID       pgtype.Text
+	ScheduledFor    pgtype.Timestamptz
+	Input           []byte
+	StartedAt       pgtype.Timestamptz
+	CancelRequested bool
+	DbNow           pgtype.Timestamptz
+}
+
+// What a run's expressions and its next steps depend on. The first statement of every
+// transaction that moves a run along. The lock lets others do the same at the same time,
+// and keeps LockRun out until commit. db_now is the time that now() gives in expressions.
+// $1 run id
+func (q *Queries) ReadRun(ctx context.Context, id pgtype.UUID) (ReadRunRow, error) {
+	row := q.db.QueryRow(ctx, readRun, id)
+	var i ReadRunRow
+	err := row.Scan(
+		&i.WorkflowID,
+		&i.VersionID,
+		&i.Status,
+		&i.Lane,
+		&i.Priority,
+		&i.TriggerID,
+		&i.ScheduledFor,
+		&i.Input,
+		&i.StartedAt,
+		&i.CancelRequested,
+		&i.DbNow,
+	)
+	return i, err
+}
+
 const reapLostSteps = `-- name: ReapLostSteps :many
 WITH lost AS (
   SELECT id, worker_id, (rerun_safe AND restarts < $2::int) AS requeue
@@ -1756,7 +2022,7 @@ SET status      = CASE WHEN lost.requeue THEN 'queued' ELSE 'failed' END,
                     'retryable', lost.requeue)
 FROM lost
 WHERE s.id = lost.id
-RETURNING s.id, s.scope_id, s.run_id, s.path, s.status, s.restarts, lost.worker_id AS lost_worker
+RETURNING s.id, s.scope_id, s.run_id, s.path, s.status, s.attempt, s.restarts, lost.worker_id AS lost_worker
 `
 
 type ReapLostStepsParams struct {
@@ -1770,6 +2036,7 @@ type ReapLostStepsRow struct {
 	RunID      pgtype.UUID
 	Path       string
 	Status     string
+	Attempt    int32
 	Restarts   int32
 	LostWorker pgtype.Text
 }
@@ -1793,6 +2060,7 @@ func (q *Queries) ReapLostSteps(ctx context.Context, arg ReapLostStepsParams) ([
 			&i.RunID,
 			&i.Path,
 			&i.Status,
+			&i.Attempt,
 			&i.Restarts,
 			&i.LostWorker,
 		); err != nil {
@@ -1907,6 +2175,7 @@ RETURNING id
 // =====================================================================
 // Cancelling
 // =====================================================================
+// Call after LockRun. No row: the run has finished, or is being cancelled already.
 // $1 run id
 func (q *Queries) RequestCancel(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, requestCancel, id)
@@ -2085,6 +2354,51 @@ func (q *Queries) StartTimer(ctx context.Context, arg StartTimerParams) (pgtype.
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const stopQueuedSteps = `-- name: StopQueuedSteps :many
+UPDATE steps
+SET status = CASE WHEN attempt = 0 THEN 'skipped' ELSE 'failed' END, finished_at = now()
+WHERE scope_id = $1 AND status = 'queued'
+RETURNING id, path, status, attempt, error
+`
+
+type StopQueuedStepsRow struct {
+	ID      pgtype.UUID
+	Path    string
+	Status  string
+	Attempt int32
+	Error   []byte
+}
+
+// The scope has failed, so what is still in the queue must not start. A step that never
+// ran is skipped. One that was waiting for another attempt has failed, with the error it
+// has. Steps that are running are left alone. Call after LockScope.
+// $1 scope id
+func (q *Queries) StopQueuedSteps(ctx context.Context, scopeID pgtype.UUID) ([]StopQueuedStepsRow, error) {
+	rows, err := q.db.Query(ctx, stopQueuedSteps, scopeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StopQueuedStepsRow
+	for rows.Next() {
+		var i StopQueuedStepsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Path,
+			&i.Status,
+			&i.Attempt,
+			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const tryClockLock = `-- name: TryClockLock :one

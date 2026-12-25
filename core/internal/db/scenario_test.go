@@ -53,6 +53,15 @@ type unexpected struct{ error }
 // scenario runs f on a database of its own.
 func scenario(t *testing.T, f func(e *env)) {
 	t.Helper()
+	withoutPolicy(t, func(e *env) {
+		e.policy = val[int64](e, e.conn, `INSERT INTO policy_versions (version, document, created_by) VALUES (1, '{}', $1) RETURNING id`, e.user)
+		f(e)
+	})
+}
+
+// withoutPolicy is a scenario before the first policy, so no run can be created yet.
+func withoutPolicy(t *testing.T, f func(e *env)) {
+	t.Helper()
 	defer func() {
 		switch r := recover().(type) {
 		case nil:
@@ -76,7 +85,6 @@ func scenario(t *testing.T, f func(e *env)) {
 	}))
 	e.version = v.ID
 	done(e.q.SetCurrentVersion(e.ctx, db.SetCurrentVersionParams{ID: workflow, CurrentVersionID: int8(v.ID)}))
-	e.policy = val[int64](e, e.conn, `INSERT INTO policy_versions (version, document, created_by) VALUES (1, '{}', $1) RETURNING id`, e.user)
 	f(e)
 }
 
