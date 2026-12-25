@@ -1,9 +1,14 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/PixlHead/patchbay/core/testdb"
 )
@@ -41,6 +46,56 @@ func TestMigrateCommand(t *testing.T) {
 	}
 	if strings.Contains(out+err.Error(), "wrong-password") {
 		t.Errorf("the error shows the password: %v", err)
+	}
+}
+
+// A command that waits for its input does not look at its context, so the first signal
+// cannot stop it. The second one must.
+func TestSecondSignalStopsTheEngine(t *testing.T) {
+	dir := t.TempDir()
+	engine, keys := filepath.Join(dir, "engine"), filepath.Join(dir, "keys")
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", engine, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(keys, []byte(keyLine("k1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), engine, "credentials", "add", "x", "--type", "ssh.key")
+			// It waits for the value before it connects, so it needs no database.
+			cmd.Env = append(os.Environ(), "PATCHBAY_DB_HOST=127.0.0.1", "PATCHBAY_DB_PORT=1", "PATCHBAY_DB_NAME=none",
+				"PATCHBAY_DB_ENGINE_PASSWORD=none", "PATCHBAY_CREDENTIAL_KEY_FILE="+keys)
+			in, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan error, 1)
+			// More than a pipe holds, so the engine is reading once this returns.
+			_, err = in.Write(make([]byte, 512<<10))
+			go func() { ended <- cmd.Wait() }()
+			if err != nil {
+				t.Fatalf("the engine did not read its input: %v, %v", err, <-ended)
+			}
+			// Again and again, because two at once can count as one.
+			for deadline := time.After(10 * time.Second); ; {
+				cmd.Process.Signal(sig)
+				select {
+				case <-ended:
+					if status := cmd.ProcessState.Sys().(syscall.WaitStatus); status.Signal() != sig {
+						t.Errorf("it ended with %v", cmd.ProcessState)
+					}
+					return
+				case <-deadline:
+					cmd.Process.Kill()
+					t.Fatal("it did not end")
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		})
 	}
 }
 

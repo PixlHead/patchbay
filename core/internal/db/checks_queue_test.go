@@ -296,6 +296,10 @@ func TestOverdue(t *testing.T) {
 				val[int](e, e.conn, `SELECT count(*) FROM steps WHERE id = ANY($1::uuid[]) AND status = 'failed'
 					AND error->>'code' = 'timeout' AND waiting_for IS NULL`, both) == 2, expired)
 		e.check("the worker's late success is rejected", e.complete(c, "w", `{}`) == nil)
+		e.check("and so are its late failure, its report that it stopped and its heartbeat",
+			e.fail(c, "w", `{"code": "late"}`, true, 0) == nil &&
+				maybe(e.q.CancelStep(e.ctx, db.CancelStepParams{ID: s, WorkerID: text("w"), Attempt: c.Attempt})) == nil &&
+				e.heartbeat(c, "w") == nil && e.stepError(s) == "timeout")
 		free := e.step(e.q, r.top, "nolimit")
 		c = e.claim("w")
 		e.check("a step without a time limit gets no deadline", c != nil && c.ID == free && !c.TimeoutAt.Valid)
