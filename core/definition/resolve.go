@@ -56,6 +56,7 @@ type Resolver struct {
 	now   time.Time
 	reach *reach
 	env   map[string]any
+	work  *meter
 }
 
 // NewResolver reads the facts. An error means that they are not what the database returns.
@@ -65,14 +66,9 @@ func NewResolver(f Facts) (*Resolver, error) {
 	}
 	var faults []error
 	value := func(what string, b []byte) any {
-		if b == nil {
-			return nil
-		}
-		var v any
-		if err := schemas.Decode(b, &v); err != nil {
-			faults = append(faults, fmt.Errorf("%s: %w", what, err))
-		}
-		return forExpr(v)
+		v, err := fromStored(what, b)
+		faults = append(faults, err)
+		return v
 	}
 	text := func(s string) any {
 		if s == "" {
@@ -89,28 +85,54 @@ func NewResolver(f Facts) (*Resolver, error) {
 	}
 	triggerType := f.TriggerType
 	or(&triggerType, "manual")
-	siblings, steps := map[string]bool{}, map[string]any{}
-	for id, s := range f.Steps {
-		switch s.Status {
-		case "success", "failed", "skipped", "canceled":
-			siblings[id] = true
-		default:
-			siblings[id] = false
-			continue
-		}
-		steps[id] = map[string]any{
-			"status": s.Status, "output": value("the output of step "+id, s.Output), "error": value("the error of step "+id, s.Error),
-		}
-	}
-	r := &Resolver{now: f.Now.UTC(), reach: &reach{siblings: siblings}, env: map[string]any{
+	r := &Resolver{work: new(meter), now: f.Now.UTC(), reach: &reach{siblings: map[string]bool{}}, env: map[string]any{
 		"input": value("the input", f.Input),
 		"run": map[string]any{
 			"id": f.RunID, "started_at": moment(f.StartedAt), "failed_step": text(f.FailedStep), "error": value("the error of the run", f.Error),
 		},
 		"trigger": map[string]any{"id": text(f.TriggerID), "type": triggerType, "scheduled_for": moment(f.ScheduledFor)},
-		"steps":   steps,
+		"steps":   map[string]any{},
 	}}
+	for id, s := range f.Steps {
+		faults = append(faults, r.SetStep(id, s))
+	}
 	return r, errors.Join(faults...)
+}
+
+// SetStep changes what expressions can read of one step, after it was skipped or failed.
+func (r *Resolver) SetStep(id string, s StepFacts) error {
+	steps := r.env["steps"].(map[string]any)
+	switch s.Status {
+	case "success", "failed", "skipped", "canceled":
+	default:
+		r.reach.siblings[id] = false
+		delete(steps, id)
+		return nil
+	}
+	output, err := fromStored("the output of step "+id, s.Output)
+	failure, err2 := fromStored("the error of step "+id, s.Error)
+	r.reach.siblings[id] = true
+	steps[id] = map[string]any{"status": s.Status, "output": output, "error": failure}
+	return errors.Join(err, err2)
+}
+
+func fromStored(what string, b []byte) (any, error) {
+	if b == nil {
+		return nil, nil
+	}
+	var v any
+	if err := schemas.Decode(b, &v); err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return forExpr(v), nil
+}
+
+// ForStep returns a resolver for the same facts that may use the whole limit on work
+// again. Each step gets its own, for its if and its with together.
+func (r *Resolver) ForStep() *Resolver {
+	fresh := *r
+	fresh.work = new(meter)
+	return &fresh
 }
 
 // Condition evaluates a field that must be one expression that gives true or false.
@@ -243,11 +265,15 @@ func (r *Resolver) text(field, s string) (any, error) {
 }
 
 func (r *Resolver) eval(field, source string) (any, error) {
-	program, problems := compile(source, reflect.Invalid, r.reach, nil, r.now)
+	program, problems := compile(source, reflect.Invalid, r.reach, nil, r.now, r.work)
 	if problems != nil {
 		return nil, badExpression(field, "%s, in ${%s}", strings.Join(problems, "; "), source)
 	}
 	v, err := expr.Run(program, r.env)
+	if err == nil {
+		// A list can hold another one many times over, and the result has to be written out.
+		err = r.work.spendOn(v, 20)
+	}
 	if err != nil {
 		return nil, badExpression(field, "%s, in ${%s}", exprMessage(err), source)
 	}

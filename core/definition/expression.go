@@ -147,8 +147,9 @@ func nowIs(now time.Time) expr.Option {
 // compile gets one expression ready to run, with the names it may use. It returns what is
 // wrong instead, if anything is. The checks on saving and the run itself both use it, so
 // one cannot accept what the other refuses. want is the kind of value the expression must
-// give, or reflect.Invalid for any. inside may be nil. now is what now() gives.
-func compile(source string, want reflect.Kind, r *reach, inside map[string]string, now time.Time) (*vm.Program, []string) {
+// give, or reflect.Invalid for any. inside may be nil. now is what now() gives. The program
+// counts its work on m.
+func compile(source string, want reflect.Kind, r *reach, inside map[string]string, now time.Time, m *meter) (*vm.Program, []string) {
 	tree, err := parser.Parse(source)
 	if err != nil {
 		return nil, []string{exprMessage(err)}
@@ -183,7 +184,7 @@ func compile(source string, want reflect.Kind, r *reach, inside map[string]strin
 	case reflect.Slice:
 		options = append(options, expr.AsKind(reflect.Slice))
 	}
-	program, err := expr.Compile(source, options...)
+	program, err := m.compileMetered(source, options...)
 	if len(bare.found) > 0 {
 		return nil, []string{fmt.Sprintf("%s is a function and not a value; add brackets to call it", bare.first())}
 	}
@@ -201,7 +202,7 @@ func compile(source string, want reflect.Kind, r *reach, inside map[string]strin
 
 // checkExpr checks one expression of a definition.
 func (c *checker) checkExpr(path, field, source string, want reflect.Kind, r *reach) {
-	_, problems := compile(source, want, r, c.inside, time.Time{})
+	_, problems := compile(source, want, r, c.inside, time.Time{}, new(meter))
 	for _, p := range problems {
 		c.add(path, field, RuleExpression, "%s, in ${%s}", p, source)
 	}
