@@ -56,7 +56,8 @@ func TestCredentialsCommand(t *testing.T) {
 		{"add, with the type first", line1, "add --type=discord.webhook alerts", string(short), "alerts: added (type discord.webhook, key k1)\n" + strings.Replace(warning, "passphrase", "url", 1), ""},
 		{"add again", line1, "add ops_ssh --type ssh.key", second, "", `there is a credential "ops_ssh" already: rotate replaces its value`},
 		{"an unlisted field", line1, "add other --type discord.webhook", first, "", "the value was not accepted: it has a field that the type discord.webhook does not list. The type has: url"},
-		{"no JSON", line1, "add other --type ssh.key", secrets[0], "", "the value was not accepted: it is not valid JSON, or has a name twice, near byte 0"},
+		// The x is needed: a random text can start with a digit, which is the start of valid JSON.
+		{"no JSON", line1, "add other --type ssh.key", "x" + secrets[0], "", "the value was not accepted: it is not valid JSON, or has a name twice, near byte 0"},
 		{"too much", line1, "add other --type ssh.key", strings.Repeat(" ", longestValue+1), "", "the value has more than 1048576 bytes"},
 		{"rotate", line1, "rotate ops_ssh", second, "ops_ssh: value replaced (type ssh.key, key k1)\n" + warning, ""},
 		{"rotate --key, without the old key", line2, "rotate --key", "", "", "no credential was changed: " +
