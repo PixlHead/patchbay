@@ -8,7 +8,7 @@ require (
 	github.com/expr-lang/expr v1.18.2
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
-	golang.org/x/text v0.41.0
+	golang.org/x/text v0.45.0
 )
 
 require (

@@ -205,87 +205,13 @@ These three fields are what `steps.error` stores. `%w` works in both functions, 
 
 ## An example node
 
-This is `discord.send_message` in full, apart from its manifest.
+`discord.send_message` is a whole node in about 100 lines: [discord.go](../../nodes/discord/discord.go), with its manifest and its tests beside it. This note first showed a draft of it. Four faults in that draft were fixed when the node was built, so do not copy it from an older version of this note. [m2-discord.md](../status/m2-discord.md) explains them.
 
-```go
-// Package discord provides the discord.send_message node.
-package discord
+What to take from it:
 
-import (
-	"bytes"
-	"context"
-	_ "embed"
-	"encoding/json"
-	"errors"
-	"net/http"
-	"net/url"
-
-	"github.com/PixlHead/patchbay/sdk"
-)
-
-//go:embed manifest.json
-var manifest []byte
-
-// Module returns the nodes of this package.
-func Module() sdk.Module {
-	return sdk.Module{
-		Manifest: manifest,
-		Nodes:    map[string]sdk.Node{"send_message": sdk.New(sendMessage)},
-	}
-}
-
-type message struct {
-	Content  string `json:"content"`
-	Username string `json:"username,omitempty"`
-}
-
-type credentials struct {
-	Webhook struct {
-		URL sdk.Secret `json:"url"`
-	} `json:"webhook"`
-}
-
-type sent struct {
-	MessageID string `json:"message_id"`
-}
-
-func sendMessage(ctx context.Context, call sdk.Call[message, credentials]) (sent, error) {
-	body, err := json.Marshal(call.Params)
-	if err != nil {
-		return sent{}, err
-	}
-	// With wait=true, Discord answers with the message it created.
-	to := call.Credentials.Webhook.URL.Reveal() + "?wait=true"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, to, bytes.NewReader(body))
-	if err != nil { // the error quotes the URL, which is the secret
-		return sent{}, sdk.Fail("bad_webhook", "the stored webhook URL is not valid")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		if e, ok := errors.AsType[*url.Error](err); ok {
-			err = e.Err // without the URL
-		}
-		return sent{}, sdk.Retry("unreachable", "could not reach Discord: %w", err)
-	}
-	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode >= 500:
-		return sent{}, sdk.Retry("unavailable", "Discord answered %s", resp.Status)
-	case resp.StatusCode != http.StatusOK:
-		return sent{}, sdk.Fail("rejected", "Discord answered %s", resp.Status)
-	}
-	var reply struct {
-		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
-		return sent{}, sdk.Fail("bad_reply", "could not read Discord's answer: %w", err)
-	}
-	return sent{MessageID: reply.ID}, nil
-}
-```
-
-Go's HTTP errors print the full URL, and a Discord webhook URL is the credential. That is why the example removes it twice, and why there is a filter behind it.
+- **`Module()`** joins the embedded manifest and the Go functions. The engine compares the two when it starts.
+- **A credential can hide in an error.** Go's HTTP errors print the full URL, and a Discord webhook URL is the credential. So the node calls `http.DefaultTransport.RoundTrip` and not an `http.Client`, which would put the URL in its errors and could pass it on after a redirect. The filter is only a second line of defence.
+- **`sdk.Retry` or `sdk.Fail`** says whether trying again could help.
 
 The node is `unsafe`, so it does not use `call.Key`. A `keyed` node for a system that supports it would add one line:
 

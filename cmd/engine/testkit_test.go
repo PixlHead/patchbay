@@ -9,7 +9,12 @@ import (
 
 func TestTestkitBuild(t *testing.T) {
 	var out strings.Builder
-	want := "testkit.crash  no capabilities\ntestkit.echo   no capabilities\ntestkit.fail   no capabilities\ntestkit.sleep  no capabilities\n"
+	want := "discord.send_message  net.outbound, message.send\n" +
+		"ssh.exec              net.outbound, remote.exec\n" +
+		"testkit.crash         no capabilities\n" +
+		"testkit.echo          no capabilities\n" +
+		"testkit.fail          no capabilities\n" +
+		"testkit.sleep         no capabilities\n"
 	if err := run(t.Context(), modules(), []string{"nodes"}, noEnv, nil, &out); err != nil || out.String() != want {
 		t.Errorf("printed %q, error %v", &out, err)
 	}

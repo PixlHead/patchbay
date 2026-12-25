@@ -1,8 +1,8 @@
 # Status
 
-As of 24 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 25 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0 and M1 are merged. The first part of M2, the SDK, is complete on branch `m2-sdk`, which is not merged yet. Until the ssh and discord nodes are built, the normal binary has no nodes and refuses workflows that use one.
+**Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It cannot run a workflow yet: that is M3, whose design is approved.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -17,9 +17,14 @@ As of 24 December 2026. Each session writes its own report in `docs/status/` and
 | M1 | [m1-saving.md](status/m1-saving.md) | Saving, `engine apply`, and M1's whole "Done when" list |
 | M2 | [m2-design.md](status/m2-design.md) | The design of the node interface |
 | M2 | [m2-sdk.md](status/m2-sdk.md) | The SDK, the start-up checks, the testkit nodes, `engine nodes`, and the SQL for credentials and step logs |
+| M2 | [m2-credentials.md](status/m2-credentials.md) | The credentials store, the key file, the filter and `engine credentials` |
+| M2 | [m2-ssh.md](status/m2-ssh.md) | The node `ssh.exec` |
+| M2 | [m2-discord.md](status/m2-discord.md) | The node `discord.send_message` |
+| M2 | [m2-close.md](status/m2-close.md) | Registering both nodes, and M2's whole "Done when" list |
+| M3 | [m3-design.md](status/m3-design.md) | The design of running a workflow, with a patch for `queries.sql` that is approved and not applied yet |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** review and merge `m2-sdk`. What is left of M2: the credentials store, `nodes/ssh` and `nodes/discord`, as [the design note](design/node-interface.md) describes them.
+**Next:** session 1 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: apply the patch, generate the Go code, and resolve expressions.
 
-**Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Finding 19 lists what is out of date on this page.
+**Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.

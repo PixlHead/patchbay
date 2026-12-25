@@ -7,13 +7,14 @@ import (
 	"text/tabwriter"
 
 	"github.com/PixlHead/patchbay/core/catalog"
+	"github.com/PixlHead/patchbay/nodes/discord"
+	"github.com/PixlHead/patchbay/nodes/ssh"
 	"github.com/PixlHead/patchbay/sdk"
 )
 
-// modules is the only list of the node modules in this binary. The ssh and discord
-// modules join it when they are built.
+// modules is the only list of the node modules in this binary.
 func modules() []sdk.Module {
-	return testModules()
+	return append([]sdk.Module{discord.Module(), ssh.Module()}, testModules()...)
 }
 
 // loadNodes checks the modules. Every command that uses nodes calls it first, before it

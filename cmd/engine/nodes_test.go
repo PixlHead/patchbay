@@ -1,12 +1,19 @@
 package main
 
 import (
+	"bytes"
+	"io/fs"
 	"os/exec"
+	"path"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/PixlHead/patchbay/core/definition"
 	"github.com/PixlHead/patchbay/core/testnodes"
 	"github.com/PixlHead/patchbay/sdk"
+	"github.com/PixlHead/patchbay/spec"
 )
 
 func noEnv(string) string { return "" }
@@ -44,9 +51,41 @@ func TestBrokenModule(t *testing.T) {
 	}
 }
 
+// The build with the tag testkit has more nodes, which TestTestkitBuild lists.
 func TestModulesOfThisBuild(t *testing.T) {
-	if _, err := loadNodes(modules()); err != nil {
-		t.Error(err)
+	var out strings.Builder
+	if err := run(t.Context(), modules(), []string{"nodes"}, noEnv, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{`discord\.send_message +net\.outbound, message\.send`, `ssh\.exec +net\.outbound, remote\.exec`} {
+		if !regexp.MustCompile(`(?m)^` + line + `$`).MatchString(out.String()) {
+			t.Errorf("no line like %q in\n%s", line, &out)
+		}
+	}
+
+	nodes, err := loadNodes(modules())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"minimal", "disk-cleanup"} {
+		if _, err := definition.Load(specFile(t, name+".workflow.json"), nodes); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Go cannot embed a file from outside a module, so each node module has a copy of its
+// manifest. Every manifest in spec/examples must have a module here with the same one.
+func TestManifestsMatchTheSpec(t *testing.T) {
+	examples, err := fs.Glob(spec.FS, "examples/*.manifest.json")
+	if err != nil || len(examples) == 0 {
+		t.Fatalf("manifests in spec/examples: %v, %v", examples, err)
+	}
+	for _, example := range examples {
+		want := specFile(t, path.Base(example))
+		if !slices.ContainsFunc(modules(), func(m sdk.Module) bool { return bytes.Equal(m.Manifest, want) }) {
+			t.Errorf("no module of this build has the manifest spec/%s", example)
+		}
 	}
 }
 
