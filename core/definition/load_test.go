@@ -270,6 +270,12 @@ func TestSchemaStage(t *testing.T) {
 		{"a bad name is reported where it is", flow(`{"id": "l", "type": "loop", "max_iterations": 1, "steps": [
 			{"id": "a", "type": "node", "node": "ssh.exec", "credentials": {"Key": "ops"}}, ` + wait("b") + `]}, ` + wait("c")),
 			[]string{`l/a: schema: credentials: "Key" is not an allowed name`}},
+		{"credentials that can never exist", flow(`{"id": "a", "type": "node", "node": "ssh.exec", "credentials": {"key": "Ops SSH"}}`,
+			`"triggers": [{"id": "h", "type": "webhook", "path": "/x", "auth": {"type": "bearer", "credential": "ops-hook"}}],`),
+			[]string{
+				`a: schema: credentials.key: "Ops SSH" is not the name of a credential: use lowercase letters, digits and underscores, start with a letter, and use at most 63 characters`,
+				`trigger h: schema: auth.credential: "ops-hook" is not the name of a credential: use lowercase letters, digits and underscores, start with a letter, and use at most 63 characters`,
+			}},
 		{"in on_failure", flow(`{"id": "a", "type": "wait", "for": "1m"}`, `"on_failure": [{"id": "b", "type": "wait"}],`),
 			[]string{`@on_failure/b: schema: give either "for" or "until", and only one of them`}},
 	})

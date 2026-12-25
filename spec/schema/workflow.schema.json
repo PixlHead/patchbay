@@ -64,7 +64,7 @@
       "description": "Steps that run once when the run fails. They form their own scope and may read run.error, run.failed_step and the outputs of steps that finished."
     },
     "output": {
-      "description": "The run's result: any JSON value, which may contain expressions. Returned to a webhook caller that waits, and to a parent workflow."
+      "description": "The run's result: any JSON value, which may contain expressions. Returned to a webhook caller that waits."
     },
     "ui": {
       "$ref": "#/$defs/ui"
@@ -84,6 +84,11 @@
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$",
       "description": "A node type as module.node, for example ssh.exec. It must exist in a manifest compiled into the engine."
+    },
+    "credential_name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,62}$",
+      "description": "The name of a stored credential, in the form that the credentials table accepts. Whether it exists is known only when it is used."
     },
     "duration": {
       "type": "string",
@@ -152,7 +157,7 @@
       "type": "object",
       "description": "Maps each credential slot the node declares to the name of a stored credential. Secret values never appear in a definition and cannot be read by expressions.",
       "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
-      "additionalProperties": { "type": "string", "minLength": 1 }
+      "additionalProperties": { "$ref": "#/$defs/credential_name" }
     },
     "trigger": {
       "type": "object",
@@ -224,7 +229,7 @@
           "properties": {
             "type": { "enum": ["hmac_sha256", "bearer", "none"] },
             "credential": {
-              "type": "string",
+              "$ref": "#/$defs/credential_name",
               "description": "Name of the stored credential holding the shared secret or token."
             },
             "header": {
@@ -338,7 +343,7 @@
       }
     },
     "step_switch": {
-      "description": "Chooses one branch. Cases are tested in order and the first whose 'when' is true runs, as a child run. If none is true the default branch runs; with no default the step is skipped. One case plus a default is an if/else. Output: the output of the chosen branch's last step.",
+      "description": "Chooses one branch. Cases are tested in order and the first whose 'when' is true runs, in a scope of its own. If none is true the default branch runs; with no default the step is skipped. One case plus a default is an if/else. Output: the output of the chosen branch's last step.",
       "required": ["cases"],
       "properties": {
         "type": { "const": "switch" },
@@ -368,7 +373,7 @@
       }
     },
     "step_foreach": {
-      "description": "Runs the nested steps once per item, each iteration as a child run. Output: an array with one entry per item, holding the output of that iteration's last step.",
+      "description": "Runs the nested steps once per item, each iteration in a scope of its own. Output: an array with one entry per item, holding the output of that iteration's last step.",
       "required": ["items", "steps"],
       "properties": {
         "type": { "const": "foreach" },
@@ -403,7 +408,7 @@
       }
     },
     "step_loop": {
-      "description": "Repeats the nested steps, one iteration at a time, each as a child run. Always bounded. Output: the output of the final iteration's last step.",
+      "description": "Repeats the nested steps, one iteration at a time, each in a scope of its own. Always bounded. Output: the output of the final iteration's last step.",
       "required": ["max_iterations", "steps"],
       "properties": {
         "type": { "const": "loop" },

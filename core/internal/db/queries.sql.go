@@ -1059,8 +1059,8 @@ type GetWorkflowRow struct {
 // queries.sql
 // The statements the engine runs against 001_init.sql. Reference, not a migration.
 //
-// Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec"),
-// so this file can later be given to sqlc to generate the Go functions.
+// Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec").
+// "make generate" writes the Go functions in core/internal/db from this file.
 // Parameters are positional and described above each statement.
 //
 // Which statements share a transaction

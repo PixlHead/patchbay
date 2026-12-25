@@ -17,5 +17,6 @@ As of 24 December 2026. Each session writes its own report in `docs/status/` and
 | M1 | [m1-saving.md](status/m1-saving.md) | Saving, `engine apply`, and M1's whole "Done when" list |
 | M2 | [m2-design.md](status/m2-design.md) | The design of the node interface |
 | M2 | [m2-sdk.md](status/m2-sdk.md) | The SDK, the start-up checks, the testkit nodes, `engine nodes`, and the SQL for credentials and step logs |
+| Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 
 **Next:** review and merge `m2-sdk`. What is left of M2: the credentials store, `nodes/ssh` and `nodes/discord`, as [the design note](design/node-interface.md) describes them.

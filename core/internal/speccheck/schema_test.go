@@ -1,6 +1,7 @@
 package speccheck
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/PixlHead/patchbay/spec"
@@ -167,6 +168,9 @@ func TestBrokenWorkflowsAreRejected(t *testing.T) {
 		{"workflow: on_error unknown value", func(d object) { set(step(d, "report"), "on_error", "ignore") }},
 		{"workflow: webhook trigger without auth", func(d object) { remove(webhook(d), "auth") }},
 		{"workflow: webhook hmac without credential", func(d object) { remove(in(webhook(d), "auth"), "credential") }},
+		{"workflow: webhook credential name with a space", func(d object) { set(in(webhook(d), "auth"), "credential", "alert hook") }},
+		{"workflow: credential name with capitals", func(d object) { set(in(step(d, "report"), "credentials"), "webhook", "Ops") }},
+		{"workflow: credential name of 64 characters", func(d object) { set(in(step(d, "report"), "credentials"), "webhook", strings.Repeat("a", 64)) }},
 		{"workflow: schedule with 4 cron fields", func(d object) { set(schedule(d), "cron", "0 2 * *") }},
 		{"workflow: schedule with webhook field", func(d object) { set(schedule(d), "path", "/x") }},
 		{"workflow: input schema not an object schema", func(d object) { set(d, "input", object{"type": "string"}) }},
@@ -195,6 +199,7 @@ func TestWorkflowVariantsStayLegal(t *testing.T) {
 	tool := func(d object) object { return at(step(d, "triage"), "tools", 0) }
 
 	accepts(t, compile(t, load(t, workflowSchema)), diskCleanup, []variant{
+		{"workflow variant: credential name of 63 characters", func(d object) { set(in(step(d, "report"), "credentials"), "webhook", strings.Repeat("a", 63)) }},
 		{"workflow variant: webhook with auth none", func(d object) { set(at(d, "triggers", 1), "auth", object{"type": "none"}) }},
 		{"workflow variant: wait until timestamp", func(d object) {
 			remove(step(d, "settle"), "for")
@@ -217,6 +222,18 @@ func TestWorkflowVariantsStayLegal(t *testing.T) {
 		{"workflow variant: catch_up none", func(d object) { set(schedule(d), "catch_up", "none") }},
 		{"workflow variant: catch_up unlimited", func(d object) { set(schedule(d), "catch_up", "unlimited") }},
 	})
+}
+
+// The schema and the credentials table each have the pattern for a credential's name.
+func TestCredentialNamesMatchTheTable(t *testing.T) {
+	sql, err := spec.FS.ReadFile("db/001_init.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := in(in(load(t, workflowSchema), "$defs"), "credential_name")["pattern"].(string)
+	if !strings.Contains(string(sql), "CHECK (name ~ '"+pattern+"')") {
+		t.Errorf("the credentials table does not have the pattern %s", pattern)
+	}
 }
 
 func TestBrokenManifestsAreRejected(t *testing.T) {
