@@ -2,7 +2,11 @@ package definition
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/PixlHead/patchbay/sdk"
 )
 
 // Whatever is sent, Load answers with a workflow or with problems that name their
@@ -47,6 +51,35 @@ func FuzzLoad(f *testing.F) {
 			if p.Path == "" || p.Rule == "" || p.Message == "" {
 				t.Errorf("%+v", p)
 			}
+		}
+	})
+}
+
+// Whatever an expression does, the result is a JSON value that Postgres can hold, or an
+// error that it can hold. Anything else would fail the transaction that moves the run.
+func FuzzValue(f *testing.F) {
+	for _, s := range []string{
+		"${input.n + 1} and ${input.list}", "${now() - run.started_at}", "${fromBase64('AP8=')}", "${date(fromBase64('AP8='))}",
+		"${groupBy(input.ports, #)}", "${map(1..3, {'x': now()})}", "${steps.done.output.code / 0}", "${[now, len]}", "${let x = input.host; x[0:2]}",
+		"${input.large} $${", "${fromJSON('[1e400, \"\\\\u0000\"]')}", "${now(timezone('Asia/Tokyo')).Format('Jan')}",
+	} {
+		f.Add(s)
+	}
+	r := resolver(f, facts())
+	holds := func(s string) bool { return utf8.ValidString(s) && !strings.ContainsRune(s, 0) }
+	f.Fuzz(func(t *testing.T, s string) {
+		if !holds(s) {
+			return // not in a saved definition
+		}
+		v, err := r.Value("x", s)
+		if err != nil {
+			if e, ok := errors.AsType[*sdk.Error](err); !ok || e.Code != "bad_expression" || !holds(e.Message) {
+				t.Errorf("a %T: %q", err, err)
+			}
+			return
+		}
+		if b, err := appendCanonical(nil, v); err != nil || !holds(string(b)) {
+			t.Errorf("%#v: %v", v, err)
 		}
 	})
 }

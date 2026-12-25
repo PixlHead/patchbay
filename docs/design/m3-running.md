@@ -1,8 +1,6 @@
 # Running a workflow
 
-Design note for M3, as of 24 December 2026. The owner has approved it, with the SQL in [m3-running.patch](m3-running.patch). Nothing in it is built yet. Session 1 applies the patch.
-
-M3 depends on M2, which is not finished: the credentials store and the filter for secrets come first.
+Design note for M3, as of 24 December 2026. The owner has approved it, with the SQL in [m3-running.patch](m3-running.patch), which is now applied. The build takes four sessions; [the status page](../STATUS.md) says what is done.
 
 ## In short
 
@@ -265,7 +263,7 @@ Four, in this order, each on its own branch and merged before the next. The firs
 | # | Builds | Done when |
 | --- | --- | --- |
 | 1 | The patch, `make generate`, and the tests in its plan. Resolving expressions: `now()`, the table of values, manifest defaults, the check against `params`, the two error codes | Every statement passes its plan. `now()` equals the database's time with the machine in another time zone |
-| 2 | `core/run`: starting, advancing, failing, `on_failure`, the output, cancelling, the first policy. `engine run` and `engine cancel` | The sequences above come out exactly, with a test that plays the worker. A storm of cancels leaves nothing open |
+| 2 | First a proposal for a time limit on expressions, which the owner decides on (asked for on 25 December 2026, see [the report of session 1](../status/m3-expressions.md#decided-by-the-owner)). Then `core/run`: starting, advancing, failing, `on_failure`, the output, cancelling, the first policy. `engine run` and `engine cancel` | The sequences above come out exactly, with a test that plays the worker. A storm of cancels leaves nothing open |
 | 3 | `core/worker`: the loop, heartbeat, time limits, retries, credentials, the filter on results, log batches. `engine worker` | The minimal example, two parallel steps, 300 steps, and cancelling |
 | 4 | The reaper, `ExpireOverdueSteps`, the pings and their check on `attempts`, `engine serve`, stopping | Killed worker processes, late results, stopping and starting again. Then the whole "Done when" list of M3 |
 

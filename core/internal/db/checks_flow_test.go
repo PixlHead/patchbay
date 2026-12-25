@@ -524,7 +524,7 @@ func TestCancel(t *testing.T) {
 			gone[s.ID] = true
 		}
 		done(q.CancelPendingApprovals(e.ctx, r.id))
-		done(q.CancelOpenScopes(e.ctx, r.id))
+		must(q.CancelOpenScopes(e.ctx, r.id))
 		done(tx.Commit(e.ctx))
 		e.check("everything not yet started is cancelled at once",
 			requested != nil && len(gone) == 3 && gone[queued] && gone[waits] && gone[gated], gone)

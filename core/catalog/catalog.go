@@ -19,8 +19,9 @@ import (
 // Node is one node as a workflow names it.
 type Node struct {
 	manifest.Node
-	Ref  string   // module.node, for example ssh.exec
-	Func sdk.Node // runs it
+	Ref         string             // module.node, for example ssh.exec
+	Func        sdk.Node           // runs it
+	ParamSchema *jsonschema.Schema // Params, ready for use
 }
 
 // CredentialType returns the type of credential a slot takes, such as ssh.key.
@@ -153,7 +154,7 @@ func (c *Catalog) add(module sdk.Module) (name string, faults []error) {
 			continue
 		}
 		declared[n.Name] = true
-		compile(n.Name+": the params", n.Params)
+		params := compile(n.Name+": the params", n.Params)
 		if n.Output != nil {
 			compile(n.Name+": the output", n.Output)
 		}
@@ -174,7 +175,7 @@ func (c *Catalog) add(module sdk.Module) (name string, faults []error) {
 			}
 		}
 		ref := name + "." + n.Name
-		c.nodes[ref] = Node{Node: n, Ref: ref, Func: run}
+		c.nodes[ref] = Node{Node: n, Ref: ref, Func: run, ParamSchema: params}
 	}
 	for _, extra := range slices.Sorted(maps.Keys(module.Nodes)) {
 		if !declared[extra] {

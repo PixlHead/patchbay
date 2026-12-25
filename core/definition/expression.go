@@ -7,21 +7,24 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/file"
 	"github.com/expr-lang/expr/parser"
 	"github.com/expr-lang/expr/types"
+	"github.com/expr-lang/expr/vm"
 )
 
 // The names that are always there, and the ones a container adds. A foreach may
-// not use one of them for its item, because it would hide it.
+// not use one of them for its item, because it would hide it. What can be null is Any:
+// compiled as a text, a comparison such as trigger.id == 'nightly' fails on a null.
 var (
 	alwaysInReach = types.Map{
 		"input":   types.Any,
-		"run":     types.Map{"id": types.String, "started_at": types.Any, "failed_step": types.String, "error": types.Any},
-		"trigger": types.Map{"id": types.String, "type": types.String, "scheduled_for": types.Any},
+		"run":     types.Map{"id": types.String, "started_at": types.Any, "failed_step": types.Any, "error": types.Any},
+		"trigger": types.Map{"id": types.Any, "type": types.String, "scheduled_for": types.Any},
 	}
 	reserved = []string{"input", "run", "trigger", "steps", "index", "loop"}
 
@@ -105,56 +108,102 @@ func (s *stepNames) Visit(n *ast.Node) {
 	}
 }
 
-// checkExpr compiles one expression with the names it may use. want is the kind
-// of value it must give, or reflect.Invalid for any.
-func (c *checker) checkExpr(path, field, source string, want reflect.Kind, r *reach) {
-	fail := func(format string, args ...any) {
-		c.add(path, field, RuleExpression, "%s, in ${%s}", fmt.Sprintf(format, args...), source)
+// bareFunctions collects the functions that an expression names without calling them,
+// such as now or len. Expr accepts them, and gives a function or a null for each.
+type bareFunctions struct{ found map[ast.Node]bool }
+
+func (b *bareFunctions) Visit(n *ast.Node) {
+	switch node := (*n).(type) {
+	case *ast.CallNode:
+		// A node is visited after the ones below it, so the function comes first.
+		delete(b.found, node.Callee)
+	case *ast.IdentifierNode, *ast.MemberNode:
+		if t := node.Type(); t != nil && t.Kind() == reflect.Func {
+			b.found[node] = true
+		}
 	}
+}
+
+func (b *bareFunctions) first() ast.Node {
+	return slices.SortedFunc(maps.Keys(b.found), func(x, y ast.Node) int {
+		return x.Location().From - y.Location().From
+	})[0]
+}
+
+// nowIs replaces Expr's own now, which reads the clock and the time zone of the machine.
+func nowIs(now time.Time) expr.Option {
+	return expr.Function("now", func(args ...any) (any, error) {
+		if len(args) == 0 {
+			return now, nil
+		}
+		zone, _ := args[0].(*time.Location)
+		if zone == nil {
+			return nil, errors.New(`now takes a time zone, as in now(timezone("Europe/Berlin"))`)
+		}
+		return now.In(zone), nil
+	}, new(func() time.Time), new(func(*time.Location) time.Time))
+}
+
+// compile gets one expression ready to run, with the names it may use. It returns what is
+// wrong instead, if anything is. The checks on saving and the run itself both use it, so
+// one cannot accept what the other refuses. want is the kind of value the expression must
+// give, or reflect.Invalid for any. inside may be nil. now is what now() gives.
+func compile(source string, want reflect.Kind, r *reach, inside map[string]string, now time.Time) (*vm.Program, []string) {
 	tree, err := parser.Parse(source)
 	if err != nil {
-		fail("%s", exprMessage(err))
-		return
+		return nil, []string{exprMessage(err)}
 	}
 	names := stepNames{named: map[*ast.IdentifierNode]bool{}}
 	ast.Walk(&tree.Node, &names)
 	for _, named := range names.named {
 		if !named {
-			fail(`name one step, as in steps.<id>`)
-			return
+			return nil, []string{`name one step, as in steps.<id>`}
 		}
 	}
-	unreachable := false
+	var unreachable []string
 	for _, id := range names.ids {
 		if ready, exists := r.step(id); ready {
 			continue
 		} else if exists {
-			fail("step %q is not sure to have finished at this point; add it to needs", id)
-		} else if in, nested := c.inside[id]; nested {
-			fail("step %q is inside %s and cannot be read from here; read steps.%s.output", id, in, in[strings.LastIndexByte(in, '/')+1:])
+			unreachable = append(unreachable, fmt.Sprintf("step %q is not sure to have finished at this point; add it to needs", id))
+		} else if in, nested := inside[id]; nested {
+			unreachable = append(unreachable, fmt.Sprintf("step %q is inside %s and cannot be read from here; read steps.%s.output", id, in, in[strings.LastIndexByte(in, '/')+1:]))
 		} else {
-			fail("there is no step %q", id)
+			unreachable = append(unreachable, fmt.Sprintf("there is no step %q", id))
 		}
-		unreachable = true
 	}
-	if unreachable {
-		return
+	if unreachable != nil {
+		return nil, unreachable
 	}
-	options := []expr.Option{expr.Env(r.env()), expr.DisableBuiltin("$env")}
+	bare := &bareFunctions{map[ast.Node]bool{}}
+	options := []expr.Option{expr.Env(r.env()), expr.DisableBuiltin("$env"), nowIs(now), expr.Patch(bare)}
 	switch want {
 	case reflect.Bool:
 		options = append(options, expr.AsBool())
 	case reflect.Slice:
 		options = append(options, expr.AsKind(reflect.Slice))
 	}
-	if _, err := expr.Compile(source, options...); err != nil {
+	program, err := expr.Compile(source, options...)
+	if len(bare.found) > 0 {
+		return nil, []string{fmt.Sprintf("%s is a function and not a value; add brackets to call it", bare.first())}
+	}
+	if err != nil {
 		message := exprMessage(err)
 		if got, wrong := strings.CutPrefix(message, "expected slice, but got "); wrong {
 			message = "must give a list, not " + got
 		} else if got, wrong := strings.CutPrefix(message, "expected bool, but got "); wrong {
 			message = "must give true or false, not " + got
 		}
-		fail("%s", message)
+		return nil, []string{message}
+	}
+	return program, nil
+}
+
+// checkExpr checks one expression of a definition.
+func (c *checker) checkExpr(path, field, source string, want reflect.Kind, r *reach) {
+	_, problems := compile(source, want, r, c.inside, time.Time{})
+	for _, p := range problems {
+		c.add(path, field, RuleExpression, "%s, in ${%s}", p, source)
 	}
 }
 

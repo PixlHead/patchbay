@@ -155,8 +155,8 @@ func TestErrorsOfANode(t *testing.T) {
 			t.Errorf("%s: the cause is lost", tc.name)
 		}
 	}
-	// Every code of the design's table belongs to the engine.
-	for _, code := range []string{"timeout", "node_error", "panic", "bad_params", "bad_output", "bad_credential", "worker_lost", "denied", "timed_out"} {
+	// Every code of the design's tables belongs to the engine.
+	for _, code := range []string{"timeout", "node_error", "panic", "bad_params", "bad_output", "bad_credential", "worker_lost", "denied", "timed_out", "bad_expression", "unknown_node"} {
 		if got := fails(t, sdk.Fail(code, "x"), nil); got.Code != "node_error" {
 			t.Errorf("a node used the code %s", code)
 		}
