@@ -44,13 +44,13 @@ As of 25 December 2026, on branch `claude/m3-session-1`, from `origin/master` at
 | The generated code, with sqlc 1.32.0 built from source | Matches |
 | `make db-up`, `make generate` and `make generate-check` as written | **Not run.** There was no Docker daemon |
 | `spec/checks/db_test.py` on the changed SQL | **Not run** in this session |
-| CI | **Not run.** It starts with a pull request |
+| CI | **Not finished** when this was written. It runs on [pull request 21](https://github.com/PixlHead/patchbay/pull/21) |
 
 No dependency is new.
 
 ## How some things were read
 
-The design does not say these. Each can be changed easily.
+The design does not say these. The owner has confirmed the first. The others can be changed easily.
 
 - **A condition that gives null fails the step** with `bad_expression`. Expr would take null for false, and a misspelt field would then skip a step without a word.
 - **A whole number that would lose digits** can be passed on as it is. Counting with it is an error, not a rounded result.
@@ -61,7 +61,13 @@ The design does not say these. Each can be changed easily.
 - Sessions 2 to 4. The 13 open findings of [the review](../reviews/2026-12-25.md) are untouched, and none got in the way.
 - An author can still ask for the machine's time zone, with `now().Local()` or `timezone("Local")`.
 
+## Decided by the owner
+
+On 25 December 2026, both questions of this session:
+
+1. **An expression gets a time limit.** Expr has none. `${let a = 1..900; count(a, count(a, count(a, false) > 0) > 0)}` ran for 11 seconds, and from session 2 on that time is spent inside a transaction that holds locks on the run and its scope. Session 2 starts by proposing how to add the limit, and the owner decides on that proposal. Nothing of it is built here.
+2. **A condition that gives null fails the step** with `bad_expression`, as the code does now.
+
 ## Open questions
 
-1. **Should an expression have a time limit?** Expr has none. `${let a = 1..900; count(a, count(a, count(a, false) > 0) > 0)}` ran for 11 seconds, and in session 2 that time is spent inside a transaction that holds locks on the run and its scope. Only someone who can save a workflow can cause this. It is best settled before session 2.
-2. **Is failing on a null condition right,** or should null count as false?
+None.

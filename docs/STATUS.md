@@ -26,6 +26,6 @@ As of 25 December 2026. Each session writes its own report in `docs/status/` and
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** session 2 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: `core/run`, `engine run` and `engine cancel`. It starts when session 1 is merged.
+**Next:** session 2 of M3, as [the design note](design/m3-running.md#the-sessions) lists it. **First, a proposal for a time limit on expressions,** which the owner decides on. Then `core/run`, `engine run` and `engine cancel`. It starts when session 1 is merged.
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.
