@@ -19,3 +19,5 @@ As of 24 December 2026. Each session writes its own report in `docs/status/` and
 | M2 | [m2-sdk.md](status/m2-sdk.md) | The SDK, the start-up checks, the testkit nodes, `engine nodes`, and the SQL for credentials and step logs |
 
 **Next:** review and merge `m2-sdk`. What is left of M2: the credentials store, `nodes/ssh` and `nodes/discord`, as [the design note](design/node-interface.md) describes them.
+
+**Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Finding 19 lists what is out of date on this page.
