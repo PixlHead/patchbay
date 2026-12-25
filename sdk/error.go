@@ -48,6 +48,7 @@ const (
 var engineCodes = map[string]bool{
 	codeNodeError: true, codePanic: true, codeBadParams: true, codeBadOutput: true, codeBadCredential: true,
 	"timeout": true, "worker_lost": true, "denied": true, "timed_out": true,
+	"bad_expression": true, "unknown_node": true,
 }
 
 var codeForm = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
