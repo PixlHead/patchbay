@@ -22,6 +22,9 @@ commands:
   nodes            list the nodes in this build and what each is able to do
   validate <file>  check a workflow definition and list everything wrong with it
   apply <file>     check a workflow definition and save it
+  run <workflow> [--input <json>]
+                   start a run of a saved workflow and print its id
+  cancel <run id>  cancel a run
 
   credentials add <name> --type <type>
                    store a new credential, such as one of the type ssh.key
@@ -64,6 +67,10 @@ func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(s
 		return runValidate(modules, args, out)
 	case "apply":
 		return runApply(ctx, modules, args, getenv, out)
+	case "run":
+		return runRun(ctx, modules, args, getenv, out)
+	case "cancel":
+		return runCancel(ctx, modules, args, getenv, out)
 	case "credentials":
 		return runCredentials(ctx, modules, args, getenv, in, out)
 	}
