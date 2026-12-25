@@ -194,6 +194,8 @@ These three fields are what `steps.error` stores. `%w` works in both functions, 
 | `bad_output` | The output is not a JSON object, or is over 4 MiB | No |
 | `bad_credential` | Missing, of the wrong type, or cannot be decrypted | No |
 | `worker_lost`, `denied`, `timed_out` | Already in `queries.sql` | As set there |
+| `bad_expression` | An expression fails, or gives something that JSON cannot hold. Added with M3 | No |
+| `unknown_node` | This build of the engine does not have the node. Added with M3 | No |
 
 **`timeout` is retryable** because the workflow schema names timeouts as an example of what a retry is for. `ExpireOverdueSteps` records it as not retryable, but it only catches a step that no worker reported on.
 

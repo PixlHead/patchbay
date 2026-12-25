@@ -1,8 +1,6 @@
 # Running a workflow
 
-Design note for M3, as of 24 December 2026. The owner has approved it, with the SQL in [m3-running.patch](m3-running.patch). Nothing in it is built yet. Session 1 applies the patch.
-
-M3 depends on M2, which is not finished: the credentials store and the filter for secrets come first.
+Design note for M3, as of 24 December 2026. The owner has approved it, with the SQL in [m3-running.patch](m3-running.patch), which is now applied. The build takes four sessions; [the status page](../STATUS.md) says what is done.
 
 ## In short
 

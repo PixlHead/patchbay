@@ -2,7 +2,7 @@
 
 As of 25 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It cannot run a workflow yet: that is M3, whose design is approved.
+**Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It cannot run a workflow yet: that is M3, of which session 1 of 4 is done.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -21,10 +21,11 @@ As of 25 December 2026. Each session writes its own report in `docs/status/` and
 | M2 | [m2-ssh.md](status/m2-ssh.md) | The node `ssh.exec` |
 | M2 | [m2-discord.md](status/m2-discord.md) | The node `discord.send_message` |
 | M2 | [m2-close.md](status/m2-close.md) | Registering both nodes, and M2's whole "Done when" list |
-| M3 | [m3-design.md](status/m3-design.md) | The design of running a workflow, with a patch for `queries.sql` that is approved and not applied yet |
+| M3 | [m3-design.md](status/m3-design.md) | The design of running a workflow |
+| M3 | [m3-expressions.md](status/m3-expressions.md) | Session 1: the SQL for running a workflow, and resolving expressions |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** session 1 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: apply the patch, generate the Go code, and resolve expressions.
+**Next:** session 2 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: `core/run`, `engine run` and `engine cancel`. It starts when session 1 is merged.
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.
