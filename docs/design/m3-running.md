@@ -188,6 +188,7 @@ The outbox row is written with the change it announces, so neither exists withou
 - A ping names the workflow, the run, the step and the error code. It also has the first 300 characters of the message, with mentions such as `@everyone` switched off.
 - A failed send is tried again after 10 seconds, then twice as long each time, at most 1 hour, 10 times in all.
 - A run's ping is sent when the run ends, so after `on_failure`, and after steps that were still running when it failed. With a slow step that can be long after the failure.
+- **A late report is ignored.** `MarkNotificationSent` and `MarkNotificationFailed` also check `attempts`, as a step's statements do, and return no row when another process has taken the ping since. Then no event is written. The owner approved this on 25 December 2026. It is not in the patch: session 4 changes both statements and their tests.
 - Without `PATCHBAY_PING_CREDENTIAL`, `serve` says so at the start and sends nothing. The rows wait, and go out once it is set.
 
 ## The commands
@@ -266,7 +267,7 @@ Four, in this order, each on its own branch and merged before the next. The firs
 | 1 | The patch, `make generate`, and the tests in its plan. Resolving expressions: `now()`, the table of values, manifest defaults, the check against `params`, the two error codes | Every statement passes its plan. `now()` equals the database's time with the machine in another time zone |
 | 2 | `core/run`: starting, advancing, failing, `on_failure`, the output, cancelling, the first policy. `engine run` and `engine cancel` | The sequences above come out exactly, with a test that plays the worker. A storm of cancels leaves nothing open |
 | 3 | `core/worker`: the loop, heartbeat, time limits, retries, credentials, the filter on results, log batches. `engine worker` | The minimal example, two parallel steps, 300 steps, and cancelling |
-| 4 | The reaper, `ExpireOverdueSteps`, the pings, `engine serve`, stopping | Killed worker processes, late results, stopping and starting again. Then the whole "Done when" list of M3 |
+| 4 | The reaper, `ExpireOverdueSteps`, the pings and their check on `attempts`, `engine serve`, stopping | Killed worker processes, late results, stopping and starting again. Then the whole "Done when" list of M3 |
 
 - **The end-to-end tests live in `cmd/engine`,** with the tag `testkit`, because `core` may import no node module. They start real processes and kill them.
 - **The minimal example uses `discord.send_message`.** The test runs it with that node replaced by `testkit.echo`, which is how I read "with testkit nodes".
@@ -291,5 +292,6 @@ Four, in this order, each on its own branch and merged before the next. The firs
 - **M4:** `StopQueuedSteps` leaves waiting steps alone. When containers and approvals exist, a failed scope must close those as well.
 - **M5:** whether triggered runs may use nodes with capabilities before there are approvals. See [the first policy](#the-first-policy).
 - **M5:** a queued run needs an event `run.started`. The end of a run must call `NextQueuedRun`, also when it was cancelled.
+- **M5:** cancelling a run that is still queued. The owner decided on 25 December 2026 that `FinishRun` then also accepts a queued run, but only with the status `canceled`. `RequestCancel` and `FinishRun` must share one transaction, or the run could start in between. Such a run has no `started_at`. Until this is built, a cancelled queued run cannot be ended and can still start.
 - **M6:** `CancelPendingApprovals` returns nothing, so its events cannot be written.
 - **M10:** a step's `node_version` is set when the scope opens. After an upgrade in the middle of a run, it names the older version.

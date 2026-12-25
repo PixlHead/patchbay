@@ -44,6 +44,7 @@ var forms = map[string]string{
 	"/$defs/duration":                         "a duration, such as 30s, 5m, 12h or 3d",
 	"/$defs/step_id":                          "an id: use lowercase letters, digits and underscores, and start with a letter",
 	"/$defs/workflow_id":                      "an id: use lowercase letters, digits, underscores and dashes, and start with a letter",
+	"/$defs/credential_name":                  "the name of a credential: use lowercase letters, digits and underscores, start with a letter, and use at most 63 characters",
 	"/$defs/node_ref":                         "a node: write module.node, such as ssh.exec",
 	"/$defs/expression":                       "an expression: write ${...}",
 	"/$defs/trigger_schedule/properties/cron": "a schedule: write five fields, such as 0 2 * * *",

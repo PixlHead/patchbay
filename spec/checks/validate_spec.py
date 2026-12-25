@@ -104,6 +104,9 @@ neg_wf = {
     "on_error unknown value": lambda d: step(d, "report").update(on_error="ignore"),
     "webhook trigger without auth": lambda d: d["triggers"][1].pop("auth"),
     "webhook hmac without credential": lambda d: d["triggers"][1]["auth"].pop("credential"),
+    "webhook credential name with a space": lambda d: d["triggers"][1]["auth"].update(credential="alert hook"),
+    "credential name with capitals": lambda d: step(d, "report")["credentials"].update(webhook="Ops"),
+    "credential name of 64 characters": lambda d: step(d, "report")["credentials"].update(webhook="a" * 64),
     "schedule with 4 cron fields": lambda d: d["triggers"][0].update(cron="0 2 * *"),
     "schedule with webhook field": lambda d: d["triggers"][0].update(path="/x"),
     "input schema not an object schema": lambda d: d.update(input={"type": "string"}),
@@ -130,6 +133,7 @@ for label, fn in neg_wf.items():
 
 # things that must stay legal
 pos_wf = {
+    "credential name of 63 characters": lambda d: step(d, "report")["credentials"].update(webhook="a" * 63),
     "webhook with auth none": lambda d: d["triggers"][1].update(auth={"type": "none"}),
     "wait until timestamp": lambda d: (step(d, "settle").pop("for"), step(d, "settle").update(until="2027-01-01T00:00:00Z")),
     "foreach over literal array": lambda d: step(d, "check_hosts").update(items=["a", "b"]),
