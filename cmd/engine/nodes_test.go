@@ -20,7 +20,7 @@ func TestNodesCommand(t *testing.T) {
 		{nil, "this build has no nodes\n"},
 	} {
 		var out strings.Builder
-		if err := run(t.Context(), tc.modules, []string{"nodes"}, noEnv, &out); err != nil || out.String() != tc.want {
+		if err := run(t.Context(), tc.modules, []string{"nodes"}, noEnv, nil, &out); err != nil || out.String() != tc.want {
 			t.Errorf("printed %q, error %v", &out, err)
 		}
 	}
@@ -36,9 +36,9 @@ func TestBrokenModule(t *testing.T) {
 	const want = "the nodes of this build are not usable:\n" +
 		"module ssh: exec: the manifest has the credential slot \"key\", but the Go type does not\n" +
 		"module discord: the manifest: /: missing properties 'manifest_version', 'version', 'title', 'nodes'"
-	for _, args := range [][]string{{"nodes"}, {"validate", flow}, {"apply", flow}} {
+	for _, args := range [][]string{{"nodes"}, {"validate", flow}, {"apply", flow}, {"credentials", "add", "x", "--type", "ssh.key"}, {"credentials", "rotate", "x"}} {
 		var out strings.Builder
-		if err := run(t.Context(), broken, args, noEnv, &out); err == nil || err.Error() != want || out.Len() != 0 {
+		if err := run(t.Context(), broken, args, noEnv, nil, &out); err == nil || err.Error() != want || out.Len() != 0 {
 			t.Errorf("%s: printed %q, error %v", args[0], &out, err)
 		}
 	}

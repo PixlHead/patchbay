@@ -21,7 +21,7 @@ func TestMigrateCommand(t *testing.T) {
 	}
 	migrate := func() (string, error) {
 		var out strings.Builder
-		err := run(t.Context(), nil, []string{"migrate"}, func(k string) string { return env[k] }, &out)
+		err := run(t.Context(), nil, []string{"migrate"}, func(k string) string { return env[k] }, nil, &out)
 		return out.String(), err
 	}
 
@@ -46,7 +46,7 @@ func TestMigrateCommand(t *testing.T) {
 
 func TestUnknownCommand(t *testing.T) {
 	for _, args := range [][]string{nil, {"serve"}, {"migrate", "extra"}, {"nodes", "extra"}} {
-		if err := run(t.Context(), nil, args, func(string) string { return "" }, &strings.Builder{}); err == nil {
+		if err := run(t.Context(), nil, args, func(string) string { return "" }, nil, &strings.Builder{}); err == nil {
 			t.Errorf("%v: want the usage text", args)
 		}
 	}

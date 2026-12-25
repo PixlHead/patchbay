@@ -44,9 +44,36 @@ PATCHBAY_DB_HOST=127.0.0.1 PATCHBAY_DB_PORT=54316 PATCHBAY_DB_NAME=patchbay_dev 
 
 It checks the file as `validate` does and then stores it. Run `make migrate` first. A definition that differs from all the saved ones makes a new version. One that was saved before makes that version current again. The `ui` blocks are stored apart and never make a version.
 
+### Credentials
+
+A workflow names a credential, and its value is stored encrypted. The key is in a file outside the database. Each line of it is a key id, a space and 32 random bytes in base64. Make one like this:
+
+```bash
+(umask 077 && echo "k1 $(openssl rand -base64 32)" > credentials.key)
+```
+
+The engine refuses the file if other users of the machine can open it. Keep it out of the repository and back it up apart from the database: **without it, the credentials are lost.**
+
+| Command | What it does |
+| --- | --- |
+| `engine credentials add <name> --type ssh.key` | Stores a new credential |
+| `engine credentials rotate <name>` | Replaces its value |
+| `engine credentials rotate --key` | Encrypts every credential again with the first key in the file |
+| `engine credentials delete <name>` | Deletes it |
+
+They need the settings that `apply` needs, and all but `delete` need `PATCHBAY_CREDENTIAL_KEY_FILE`. `add` and `rotate <name>` read the value from standard input as JSON, so that it is not in the shell history:
+
+```bash
+jq -n --rawfile private_key ~/.ssh/ops --rawfile known_hosts hosts '{$private_key, $known_hosts}' | engine credentials add ops_ssh --type ssh.key
+```
+
+The credential types come with the nodes, so **this build has none yet.** A value with a field that its type does not list, or with anything but strings, is refused.
+
+To change the key, put a new line above the old one, run `rotate --key`, and then delete the old line.
+
 ### Settings
 
-The Makefile gives each of these a default for development. `engine migrate` and `engine apply` themselves have no defaults. `apply` signs in as `wf_engine` and needs only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last a default for development. The engine itself has no defaults. `apply` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -56,7 +83,8 @@ The Makefile gives each of these a default for development. `engine migrate` and
 | `PATCHBAY_TEST_DB_NAME` | `patchbay_test` | The start of every test database's name. It must contain `test` |
 | `PATCHBAY_DB_ADMIN_USER`, `PATCHBAY_DB_ADMIN_PASSWORD` | `postgres` | The superuser that applies `000_roles.sql`. Leave the user unset if you ran that file by hand |
 | `PATCHBAY_DB_OWNER_PASSWORD` | | The password of `wf_owner` |
-| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created and by `engine apply` |
+| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created, by `engine apply` and by `engine credentials` |
+| `PATCHBAY_CREDENTIAL_KEY_FILE` | | The file with the keys that encrypt the credentials |
 
 ### Several sessions side by side
 

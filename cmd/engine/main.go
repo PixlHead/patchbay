@@ -22,19 +22,31 @@ commands:
   nodes            list the nodes in this build and what each is able to do
   validate <file>  check a workflow definition and list everything wrong with it
   apply <file>     check a workflow definition and save it
+
+  credentials add <name> --type <type>
+                   store a new credential, such as one of the type ssh.key
+  credentials rotate <name>
+                   replace the value of a credential
+  credentials rotate --key
+                   encrypt every credential again with the first key in the key file
+  credentials delete <name>
+                   delete a credential
+
+"credentials add" and "credentials rotate <name>" read the value from standard input, as
+a JSON object with a string for each field. Never write it as an argument.
 `
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, modules(), os.Args[1:], os.Getenv, os.Stdout); err != nil {
+	if err := run(ctx, modules(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "engine:", err)
 		os.Exit(1)
 	}
 }
 
 // run does what the arguments say. modules are the node modules to offer.
-func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
+func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, in io.Reader, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -49,6 +61,8 @@ func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(s
 		return runValidate(modules, args, out)
 	case "apply":
 		return runApply(ctx, modules, args, getenv, out)
+	case "credentials":
+		return runCredentials(ctx, modules, args, getenv, in, out)
 	}
 	return errors.New(usage)
 }
