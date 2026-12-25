@@ -265,6 +265,9 @@ func TestRuleExpression(t *testing.T) {
 		{"a", `${1 + 1}`, bad("a", "${1 + 1}", "expression: if: must give true or false, not int")},
 		{"a", `${input.x} and ${input.y}`, []string{"a: expression: if: must be one ${...} expression and nothing else"}},
 		{"a", `${ {'x': '}'}.x == run.id}`, nil}, // a brace in a string
+
+		// What can be null has no fixed type, so comparing it cannot fail in a run.
+		{"a", `${trigger.id == 'nightly' || run.failed_step == 'a'}`, nil},
 	} {
 		t.Run(tc.where+" "+tc.expression, func(t *testing.T) {
 			if got := problemsOf(t, c, at(tc.where, tc.expression)); !slices.Equal(got, tc.want) {
@@ -329,6 +332,31 @@ func TestExpressionsAreCheckedEverywhere(t *testing.T) {
 		{"a sibling hides a step further out", flow(wait("a") + `, {"id": "l", "type": "loop", "max_iterations": 1, "steps": [` + wait("b", `"if": "${steps.a.output}"`) + "," + wait("a") + `]}`),
 			[]string{`l/b: expression: if: step "a" is not sure to have finished at this point; add it to needs, in ${steps.a.output}`}},
 	})
+}
+
+// Expr accepts a function without its brackets and gives a function or a null for it.
+func TestFunctionsNeedBrackets(t *testing.T) {
+	message := func(expression string) string {
+		return flow(`{"id": "a", "type": "approval", "message": "${` + expression + `}"}`)
+	}
+	bare := func(name, expression string) wrong {
+		return wrong{"wrong: " + expression, message(expression),
+			[]string{"a: expression: message: " + name + " is a function and not a value; add brackets to call it, in ${" + expression + "}"}}
+	}
+	cases := []wrong{
+		bare("now", "now"), bare("len", "len"), bare("now", "[now]"), bare("now", "{'x': [now]}"), bare("now", "map(input.x, now)"),
+		bare("now", "input.x ?? now"), bare("len", "let f = len; 1"), bare("len", "input.x ? len : now"), bare("now().Unix", "now().Unix"),
+		{"in a condition", flow(wait("a", `"if": "${now}"`)), []string{"a: expression: if: now is a function and not a value; add brackets to call it, in ${now}"}},
+		{"now of something that is no zone", message("now(1)"), []string{"a: expression: message: cannot use int as argument (type *time.Location) to call now , in ${now(1)}"}},
+		{"an item with the name of a function", flow(`{"id": "f", "type": "foreach", "items": [], "as": "len", "steps": [{"id": "a", "type": "approval", "message": "${len}"}]}`), nil},
+	}
+	for _, fine := range []string{
+		"now()", "now(timezone('Europe/Berlin'))", "timezone('Europe/Berlin') | now()", "now().Unix()", "(now() - run.started_at).Seconds()",
+		"len(input.x)", "input.x | len()", "input.now", "input.x.len", "{'now': 1}", "map(input.x, upper(#))", "let x = now(); x.Year()",
+	} {
+		cases = append(cases, wrong{"fine: " + fine, message(fine), nil})
+	}
+	check(t, cases)
 }
 
 func TestTemplate(t *testing.T) {
