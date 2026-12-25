@@ -1,0 +1,337 @@
+Statements for spec/db/queries.sql, for running a workflow (M3).
+
+APPROVED by the owner on 24 December 2026, and NOT APPLIED yet: session 1 of M3 does that,
+once M2 is merged. The reasons are in docs/design/m3-running.md.
+
+Eight new statements: GetVersion, CurrentPolicy, InsertPolicyVersion, ReadRun, LockRun,
+FindScope, FailPendingStep, StopQueuedSteps.
+
+Five changed ones. Each does what it did and returns more:
+  GetWorkflow         + enabled
+  ClaimStep           + timeout
+  ReapLostSteps       + attempt
+  ExpireOverdueSteps  + attempt
+  CancelOpenScopes    :exec becomes :many, with id and path
+
+The header says which statements share a transaction, and that the run is locked first.
+Nothing in 001_init.sql changes, so there is no migration.
+
+Two existing test files must follow: checks_flow_test.go and queries_test.go use
+CancelOpenScopes, and queries_test.go compares a whole row of ExpireOverdueSteps and must
+call the new statements.
+
+TEST PLAN
+
+Every test runs on Postgres as wf_engine, in a database of its own. All of them passed on
+a scratch copy with Postgres 16.16.
+
+GetWorkflow
+  1. A saved workflow: enabled is true.
+  2. After it is switched off: false.
+
+GetVersion
+  1. The older version's definition while a newer one is current.
+  2. An unknown id: no row.
+
+CurrentPolicy
+  1. No policy yet: no row.
+  2. Versions 1, 2 and 10: 10, so the order is by number.
+
+InsertPolicyVersion
+  1. Two engines insert version 1 at once: the second waits.
+  2. The first rolls back: the second gets the version.
+  3. The first commits: the second gets no row, and CurrentPolicy gives the first one's.
+  4. Version 0: refused (23514).
+
+ReadRun
+  1. Returns what an expression needs: the input, the trigger, the start.
+  2. db_now is now() of the transaction, also after a pause.
+  3. An unknown run: no row.
+  4. Two transactions hold it at once, without waiting.
+  5. One that holds it can call FinishRun while another holds it and LockRun waits.
+  6. After waiting for a cancel, it returns cancel_requested as true.
+
+LockRun
+  1. Waits for every transaction that holds ReadRun.
+  2. Still waits when only one of two has ended.
+  3. Then returns the run as it is now.
+  4. Keeps ReadRun out until commit.
+  5. A step fails and opens on_failure while the run is cancelled: nothing is left to claim.
+  6. The same without the two locks: a step can be claimed after the cancel. This shows
+     that they are needed.
+  7. Two workers stop the last two steps of a cancelled run at once: the second counts 0.
+  8. The same without LockRun: each counts 1, and nobody finishes the run.
+
+RequestCancel
+  1. A run that has finished: no row.
+
+FindScope
+  1. The top scope, with its error.
+  2. The on_failure scope.
+  3. An unknown path: no row.
+  4. The same path in another run: that run's scope.
+
+FailPendingStep
+  1. A pending step: failed, with the error, a finish time, attempt 0 and no input.
+  2. A second time: no row.
+  3. A queued or a running step: no row, and it is left alone.
+
+StopQueuedSteps
+  1. A step that never ran: skipped.
+  2. One that waits for another attempt: failed, with its last error.
+  3. One whose worker was lost: failed, with worker_lost.
+  4. Running and pending steps, and queued steps of another scope: left alone.
+  5. A second time: no rows.
+  6. A step that a worker is claiming at that moment: waits, then leaves it running.
+
+ClaimStep
+  1. Returns limits of 1.5 seconds, 90 seconds and 72 hours as they were given.
+  2. A step without a limit: NULL.
+
+ReapLostSteps, ExpireOverdueSteps
+  1. Return the attempt that was lost or ran out of time.
+
+CancelOpenScopes
+  1. Returns the scopes it closed, and none the second time.
+
+diff --git a/spec/db/queries.sql b/spec/db/queries.sql
+index 628c161..b0b81c1 100644
+--- a/spec/db/queries.sql
++++ b/spec/db/queries.sql
+@@ -13,17 +13,26 @@
+ --                      SetCurrentVersion, DatabaseNow, ListTriggers, DeleteTriggers,
+ --                      UpsertSchedule and InsertWebhook. SaveLayout if there are ui blocks.
+ --                      One AppendEvent per change, except the layout.
+---   Start a run        LockWorkflow, CountRunningRuns, CreateRun, CreateScope (the top scope),
+---                      InsertStep (once per step of the scope), QueueStep (the steps with
+---                      nothing to wait for), AppendEvent
+---   Worker loop        ClaimStep in its own short transaction. The node runs outside any
+---                      transaction, with Heartbeat every few seconds.
+---   Report a result    CompleteStep or FailStep, then LockScope, ListStepsInScope, and whatever
+---                      follows from the definition: QueueStep, SkipStep, HoldStepForApproval,
+---                      StartTimer, or StartContainer with CreateScope and InsertStep for what
+---                      it opens. When the scope has no open steps left: FinishScope, then
+---                      ChildFinished on the step that opened it, and so on upward; at the
+---                      top, FinishRun. One AppendEvent per change. All of it in one transaction.
++--   First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
++--                      then CurrentPolicy
++--   Start a run        LockWorkflow, GetWorkflow, CurrentPolicy, CountRunningRuns, CreateRun,
++--                      ReadRun, CreateScope (the top scope), InsertStep (once per step of the
++--                      scope), QueueStep (the steps with nothing to wait for), AppendEvent
++--   Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
++--                      runs outside any transaction, with Heartbeat every few seconds.
++--   Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope, and
++--                      whatever follows from the definition: QueueStep, SkipStep,
++--                      FailPendingStep, HoldStepForApproval, StartTimer, or StartContainer with
++--                      CreateScope and InsertStep for what it opens. When a step has failed the
++--                      scope: StopQueuedSteps, and SkipStep for the pending ones. When the scope
++--                      has no open steps left: FinishScope, then ChildFinished on the step that
++--                      opened it, and so on upward; at the top, FinishRun. One AppendEvent per
++--                      change. All of it in one transaction. ReapLostSteps and
++--                      ExpireOverdueSteps are followed up the same way, with ReadRun after them.
++--   Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
++--                      CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
++--                      A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
++--                      FinishRun if it was the last. One AppendEvent per change.
+ --   Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
+ --                      InsertNotification, AppendEvent
+ --   Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
+@@ -37,9 +46,15 @@
+ -- Rules for the code that calls these
+ --   * A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
+ --     row means the worker no longer owns the step. Throw the result away and move on.
+---   * Take locks from the inside out: a scope, then the step that opened it, then that
+---     step's scope. Cancelling works from the top down, so it can deadlock with a result being
+---     reported. Postgres aborts one side (SQLSTATE 40P01); run that transaction again.
++--   * Lock the run first: with ReadRun, which any number of transactions can hold at once, or
++--     with LockRun, which waits for all of them and keeps new ones out. Cancelling uses
++--     LockRun, so nothing is queued behind its back. If ReadRun says that a cancel was
++--     requested, roll back and begin again with LockRun: then whoever counts the running steps
++--     is the only one counting.
++--   * Then take locks from the inside out: a scope, then the step that opened it, then that
++--     step's scope. ReapLostSteps and ExpireOverdueSteps lock steps before the run, so they can
++--     still deadlock with another transaction. Postgres aborts one side (SQLSTATE 40P01); run
++--     that transaction again.
+ --   * Never compare against a clock other than now().
+ --   * Use the default isolation level, READ COMMITTED. The statements rely on each one
+ --     seeing what was committed just before it, in particular after LockScope.
+@@ -53,11 +68,19 @@
+ -- The workflow and its current version. No row: it has never been saved.
+ -- Call after LockWorkflow.
+ -- $1 workflow id
+-SELECT w.current_version_id, v.version, v.definition
++SELECT w.current_version_id, w.enabled, v.version, v.definition
+ FROM workflows w
+ LEFT JOIN workflow_versions v ON v.id = w.current_version_id
+ WHERE w.id = $1;
+ 
++-- name: GetVersion :one
++-- The definition a run was started with. A version never changes, so a process may keep
++-- what it has read.
++-- $1 version id
++SELECT workflow_id, version, definition
++FROM workflow_versions
++WHERE id = $1;
++
+ -- name: FindVersion :one
+ -- The version that already holds this definition. No row: the definition is new.
+ -- Call after LockWorkflow, so two saves of one definition cannot both find nothing.
+@@ -140,6 +163,27 @@ FROM trigger_state
+ WHERE type = 'webhook' AND webhook_method = $1 AND webhook_path = $2;
+ 
+ 
++-- =====================================================================
++-- Policy
++-- =====================================================================
++
++-- name: CurrentPolicy :one
++-- No row: there is no policy yet. No run can start before there is one.
++SELECT id, version, document
++FROM policy_versions
++ORDER BY version DESC
++LIMIT 1;
++
++-- name: InsertPolicyVersion :one
++-- No row means that this version exists already: another engine was faster. Read
++-- CurrentPolicy again.
++-- $1 version (the current one plus 1, or 1), $2 document, $3 user id
++INSERT INTO policy_versions (version, document, created_by)
++VALUES ($1, $2, $3)
++ON CONFLICT (version) DO NOTHING
++RETURNING id;
++
++
+ -- =====================================================================
+ -- Credentials
+ -- The engine encrypts and decrypts. The database only ever sees ciphertext.
+@@ -217,6 +261,29 @@ VALUES ($1, $2, $3, $4, $5, $6,
+ ON CONFLICT (dedupe_key) DO NOTHING
+ RETURNING id;
+ 
++-- name: ReadRun :one
++-- What a run's expressions and its next steps depend on. The first statement of every
++-- transaction that moves a run along. The lock lets others do the same at the same time,
++-- and keeps LockRun out until commit. db_now is the time that now() gives in expressions.
++-- $1 run id
++SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
++       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
++       now()::timestamptz AS db_now
++FROM runs
++WHERE id = $1
++FOR KEY SHARE;
++
++-- name: LockRun :one
++-- The same, for a transaction that cancels the run or part of it. It waits until no other
++-- transaction is moving the run along, and none can start to before commit.
++-- $1 run id
++SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
++       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
++       now()::timestamptz AS db_now
++FROM runs
++WHERE id = $1
++FOR UPDATE;
++
+ -- name: NextQueuedRun :one
+ -- After a run finishes and frees a concurrency slot. Call after LockWorkflow.
+ -- $1 workflow id
+@@ -267,6 +334,14 @@ FROM scopes
+ WHERE id = $1
+ FOR NO KEY UPDATE;
+ 
++-- name: FindScope :one
++-- Another scope of the same run, for what its steps left behind: on_failure reads the
++-- steps and the error of the top scope. Takes no lock.
++-- $1 run id, $2 path
++SELECT id, status, vars, error
++FROM scopes
++WHERE run_id = $1 AND path = $2;
++
+ -- name: ListStepsInScope :many
+ -- $1 scope id
+ SELECT id, step_key, path, kind, status, waiting_for, output, error
+@@ -323,9 +398,30 @@ SET status = 'skipped', finished_at = now()
+ WHERE id = $1 AND status = 'pending'
+ RETURNING id;
+ 
++-- name: FailPendingStep :one
++-- The step's expressions or parameters turned out to be wrong, so it cannot be queued.
++-- It has had no attempt.
++-- $1 step id, $2 error
++UPDATE steps
++SET status = 'failed', error = $2, finished_at = now()
++WHERE id = $1 AND status = 'pending'
++RETURNING id;
++
++-- name: StopQueuedSteps :many
++-- The scope has failed, so what is still in the queue must not start. A step that never
++-- ran is skipped. One that was waiting for another attempt has failed, with the error it
++-- has. Steps that are running are left alone. Call after LockScope.
++-- $1 scope id
++UPDATE steps
++SET status = CASE WHEN attempt = 0 THEN 'skipped' ELSE 'failed' END, finished_at = now()
++WHERE scope_id = $1 AND status = 'queued'
++RETURNING id, path, status, attempt, error;
++
+ -- name: ClaimStep :one
+ -- The heart of the queue. Locks one due job, skipping any that another worker is
+ -- claiming at this instant, and hands it to this worker. No row means nothing to do.
++-- The worker measures timeout on its own clock, from the moment of the claim. timeout_at is
++-- in database time, for ExpireOverdueSteps.
+ -- $1 worker id, $2 lanes this worker serves
+ WITH next AS (
+   SELECT id
+@@ -348,7 +444,7 @@ SET status      = 'running',
+ FROM next
+ WHERE s.id = next.id
+ RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind, s.node, s.attempt,
+-          s.max_attempts, s.restarts, s.input, s.timeout_at;
++          s.max_attempts, s.restarts, s.input, s.timeout, s.timeout_at;
+ 
+ -- name: Heartbeat :one
+ -- Fenced. No row: the step was taken away (reaped, timed out or cancelled); stop work.
+@@ -420,7 +516,7 @@ SET status      = CASE WHEN lost.requeue THEN 'queued' ELSE 'failed' END,
+                     'retryable', lost.requeue)
+ FROM lost
+ WHERE s.id = lost.id
+-RETURNING s.id, s.scope_id, s.run_id, s.path, s.status, s.restarts, lost.worker_id AS lost_worker;
++RETURNING s.id, s.scope_id, s.run_id, s.path, s.status, s.attempt, s.restarts, lost.worker_id AS lost_worker;
+ 
+ -- name: ExpireOverdueSteps :many
+ -- Backstop for time limits. A worker enforces the limit itself and reports the failure;
+@@ -439,7 +535,7 @@ SET status = 'failed', waiting_for = NULL, finished_at = now(), last_ping = NULL
+     error = jsonb_build_object('code', 'timeout', 'message', 'time limit reached', 'retryable', false)
+ FROM overdue
+ WHERE s.id = overdue.id
+-RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind;
++RETURNING s.id, s.scope_id, s.run_id, s.path, s.kind, s.attempt;
+ 
+ -- name: InsertStepLogs :exec
+ -- Stores a batch of lines in the order given. The two arrays have the same length: the
+@@ -621,6 +717,7 @@ WHERE workflow_id = $1 AND trigger_id = $2;
+ -- =====================================================================
+ 
+ -- name: RequestCancel :one
++-- Call after LockRun. No row: the run has finished, or is being cancelled already.
+ -- $1 run id
+ UPDATE runs
+ SET cancel_requested_at = now()
+@@ -638,14 +735,17 @@ SET status = 'canceled', waiting_for = NULL, finished_at = now(), timeout_at = N
+ WHERE run_id = $1 AND status IN ('pending', 'queued', 'waiting')
+ RETURNING id, scope_id, path, kind;
+ 
+--- name: CancelOpenScopes :exec
++-- name: CancelOpenScopes :many
+ -- Nothing new will start in them. Steps still running in them finish on their own.
+ -- $1 run id
+ UPDATE scopes
+ SET status = 'canceled', finished_at = now()
+-WHERE run_id = $1 AND status = 'running';
++WHERE run_id = $1 AND status = 'running'
++RETURNING id, path;
+ 
+ -- name: CountRunningSteps :one
++-- Call after LockRun, or two workers that stop at the same moment each count the other and
++-- neither finishes the run.
+ -- $1 run id
+ SELECT count(*) AS running FROM steps WHERE run_id = $1 AND status = 'running';
+ 
