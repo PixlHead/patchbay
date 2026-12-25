@@ -1,6 +1,6 @@
 # Running a workflow
 
-Design note for M3, as of 24 December 2026. **It waits for the owner's approval.** Nothing in it is built, and the SQL in [m3-running.patch](m3-running.patch) is not applied.
+Design note for M3, as of 24 December 2026. The owner has approved it, with the SQL in [m3-running.patch](m3-running.patch). Nothing in it is built yet. Session 1 applies the patch.
 
 M3 depends on M2, which is not finished: the credentials store and the filter for secrets come first.
 
@@ -12,9 +12,11 @@ M3 depends on M2, which is not finished: the credentials store and the filter fo
 - The SQL needs eight new statements and five small changes. No table changes.
 - I tried the SQL with a throwaway engine on Postgres 16.16. Every "Done when" item worked, also with a worker process killed by `kill -9`. Two races turned up that today's rules for cancelling allow; the patch closes both.
 
-## For the owner to decide
+## The owner's decisions
 
-| # | Question | Proposed |
+On 24 December 2026 the owner approved all seven as proposed.
+
+| # | Question | Approved |
 | --- | --- | --- |
 | 1 | May `queries.sql` change as in the patch? | Yes: 8 new statements, 5 that return more. See [the SQL](#what-the-sql-cannot-do-yet) |
 | 2 | Every run must name a policy, and M6 designs policies. What until then? | The engine creates version 1 with the document `{}`, meaning "no rule". See [the first policy](#the-first-policy) |
@@ -63,6 +65,8 @@ One deadlock remains possible. The reaper has to lock steps before it knows thei
 Before it starts a run, the engine calls `InsertPolicyVersion` with version 1 and `{}`. If the version exists already, nothing happens. Otherwise it writes `policy.changed` in the same transaction. If two engines do this at once, one waits and then reads the other's.
 
 `{}` has no rule, so **no node needs approval before M6, not even `ssh.exec`.** M6 must keep reading `{}` this way, or add a version 2, because versions never change and old runs point to this one.
+
+**Decide again before M5 starts.** In M3 and M4 a person starts every run. From M5 on, schedules and webhooks start them, and M5 comes before M6. A workflow with `ssh.exec` would then run with nobody watching. One way out is to refuse nodes that declare a capability in triggered runs until M6.
 
 ## Starting a run
 
@@ -183,7 +187,7 @@ The outbox row is written with the change it announces, so neither exists withou
 
 - A ping names the workflow, the run, the step and the error code. It also has the first 300 characters of the message, with mentions such as `@everyone` switched off.
 - A failed send is tried again after 10 seconds, then twice as long each time, at most 1 hour, 10 times in all.
-- A run's ping is sent when the run ends, so after `on_failure`.
+- A run's ping is sent when the run ends, so after `on_failure`, and after steps that were still running when it failed. With a slow step that can be long after the failure.
 - Without `PATCHBAY_PING_CREDENTIAL`, `serve` says so at the start and sends nothing. The rows wait, and go out once it is set.
 
 ## The commands
@@ -209,6 +213,8 @@ After every commit, a run that is not over has a step that is queued or running.
 | A ping that was not sent | The next `serve`. If it stopped between sending and noting it, the ping is sent twice |
 
 **On the first Ctrl-C or SIGTERM** the engine claims nothing more and waits up to 30 seconds for its running steps. After that, or on a second signal, it exits, and the steps left count as lost. Without the wait, every restart would fail the `unsafe` steps that were running. Handing a step back stays in M10.
+
+`docker stop` kills a container after 10 seconds unless told otherwise, so its limit must be raised above 30. An `unsafe` step that needs longer than the wait still fails.
 
 All workers must be the same build. A step claimed by a worker without its node fails with `unknown_node`.
 
@@ -283,6 +289,7 @@ Four, in this order, each on its own branch and merged before the next. The firs
 
 - **M4:** `ListStepsInScope` reads every output of the scope each time a step ends. 300 small steps took about 1 second in all with 12 slots. Large outputs would be slower.
 - **M4:** `StopQueuedSteps` leaves waiting steps alone. When containers and approvals exist, a failed scope must close those as well.
+- **M5:** whether triggered runs may use nodes with capabilities before there are approvals. See [the first policy](#the-first-policy).
 - **M5:** a queued run needs an event `run.started`. The end of a run must call `NextQueuedRun`, also when it was cancelled.
 - **M6:** `CancelPendingApprovals` returns nothing, so its events cannot be written.
 - **M10:** a step's `node_version` is set when the scope opens. After an upgrade in the middle of a run, it names the older version.

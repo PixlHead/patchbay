@@ -1,6 +1,7 @@
 Statements for spec/db/queries.sql, for running a workflow (M3).
 
-NOT APPLIED. The owner decides. The reasons are in docs/design/m3-running.md.
+APPROVED by the owner on 24 December 2026, and NOT APPLIED yet: session 1 of M3 does that,
+once M2 is merged. The reasons are in docs/design/m3-running.md.
 
 Eight new statements: GetVersion, CurrentPolicy, InsertPolicyVersion, ReadRun, LockRun,
 FindScope, FailPendingStep, StopQueuedSteps.

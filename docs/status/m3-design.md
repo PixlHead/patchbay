@@ -1,11 +1,13 @@
 # M3 design
 
-As of 24 December 2026, on branch `m3-design`, from `origin/master` at `7fc96b1`. This is a design only, and it waits for the owner's approval.
+As of 24 December 2026, on branch `m3-design`, from `origin/master` at `7fc96b1`. This is a design only.
+
+**Since then:** the owner has approved the note and the patch, with all seven answers as proposed.
 
 ## What was written
 
 - [m3-running.md](../design/m3-running.md): what the SQL cannot do yet, how a scope advances, `now()`, the worker loop, restarts, the event types, and four sessions to build it in.
-- [m3-running.patch](../design/m3-running.patch): eight new statements and five changed ones for `spec/db/queries.sql`, with a test plan. **It is not applied.**
+- [m3-running.patch](../design/m3-running.patch): eight new statements and five changed ones for `spec/db/queries.sql`, with a test plan. **It is not applied yet.** Session 1 of M3 does that, once M2 is merged.
 
 No engine code was written, and nothing under `spec/` was changed. `docs/STATUS.md` was left alone, as asked.
 
@@ -73,11 +75,15 @@ These are described in the note only:
 
 `github.com/jackc/puddle/v2` (MIT) and `golang.org/x/sync` (BSD-3-Clause), both needed by the connection pool in pgx. Nothing was added yet.
 
+## Decided by the owner
+
+On 24 December 2026, all seven questions in the note, as proposed. Two have consequences to remember:
+
+- **Before M6 there are no approvals.** A workflow with `ssh.exec` runs without asking anyone.
+- **M3 refuses to start a workflow that uses `concurrency`, `require_approval` or any step type but `node`.** So the disk-cleanup example can be saved but not run until M7.
+
 ## Open questions
 
-The seven under "For the owner to decide" in the note. Two matter most:
-
-- **Before M6 there are no approvals.** With the first policy as proposed, a workflow with `ssh.exec` runs without asking anyone.
-- **M3 would refuse to start a workflow that uses `concurrency`, `require_approval` or any step type but `node`.** So the disk-cleanup example can be saved but not run until M7.
+1. **Before M5 starts:** may runs started by a schedule or a webhook use nodes such as `ssh.exec` before M6 brings approvals? Nobody would be watching. See "The first policy" in the note.
 
 Question 2 in [m1-validation.md](m1-validation.md), on `now()`, is answered by the owner: the database clock. The questions in [m0-scaffold.md](m0-scaffold.md) are still open.
