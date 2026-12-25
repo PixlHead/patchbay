@@ -23,7 +23,7 @@ func TestApplyCommand(t *testing.T) {
 	apply := func(content string) (string, error) {
 		t.Helper()
 		var out strings.Builder
-		err := run(t.Context(), testnodes.Examples(), []string{"apply", writeFile(t, dir, "flow.json", []byte(content))}, func(k string) string { return env[k] }, &out)
+		err := run(t.Context(), testnodes.Examples(), []string{"apply", writeFile(t, dir, "flow.json", []byte(content))}, func(k string) string { return env[k] }, nil, &out)
 		return out.String(), err
 	}
 	first := string(specFile(t, "disk-cleanup.workflow.json"))
@@ -63,7 +63,7 @@ func TestApplyCommand(t *testing.T) {
 
 func TestApplyUsage(t *testing.T) {
 	for _, args := range [][]string{{"apply"}, {"apply", "a.json", "b.json"}, {"apply", "--manifests", "spec/examples", "a.json"}} {
-		if err := run(t.Context(), testnodes.Examples(), args, func(string) string { return "" }, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "usage: engine") {
+		if err := run(t.Context(), testnodes.Examples(), args, func(string) string { return "" }, nil, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "usage: engine") {
 			t.Errorf("%v: %v", args, err)
 		}
 	}

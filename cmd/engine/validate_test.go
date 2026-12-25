@@ -23,7 +23,7 @@ func writeFile(t *testing.T, dir, name string, b []byte) string {
 func validate(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var out strings.Builder
-	err := run(t.Context(), testnodes.Examples(), append([]string{"validate"}, args...), func(string) string { return "" }, &out)
+	err := run(t.Context(), testnodes.Examples(), append([]string{"validate"}, args...), func(string) string { return "" }, nil, &out)
 	return out.String(), err
 }
 
@@ -57,7 +57,7 @@ func TestValidateWithoutNodes(t *testing.T) {
 	dir := t.TempDir()
 	validate := func(content []byte) (string, error) {
 		var out strings.Builder
-		err := run(t.Context(), nil, []string{"validate", writeFile(t, dir, "flow.json", content)}, noEnv, &out)
+		err := run(t.Context(), nil, []string{"validate", writeFile(t, dir, "flow.json", content)}, noEnv, nil, &out)
 		return out.String(), err
 	}
 	out, err := validate([]byte(`{"schema_version": "v1alpha1", "id": "pause", "steps": [{"id": "a", "type": "wait", "for": "5m"}]}`))
