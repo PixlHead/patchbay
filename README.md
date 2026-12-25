@@ -22,11 +22,16 @@ You need Go 1.27 or newer and Docker with Compose. `go.work` pins the exact Go v
 go run ./cmd/engine nodes
 ```
 
-It lists the nodes in the binary, and what each is able to do. **There are none yet:** `ssh.exec` and `discord.send_message` come later in M2. Until then the engine refuses every workflow that uses them, and that includes both examples.
+It lists the nodes in the binary, and what each is able to do:
+
+| Node | What it does |
+| --- | --- |
+| `ssh.exec` | Runs a command on another machine |
+| `discord.send_message` | Posts a message to a Discord channel |
 
 `-tags testkit` adds four nodes for the engine's own tests: `testkit.echo`, `fail`, `sleep` and `crash`. `make test` uses it. Never deploy that build, because `crash` ends the worker.
 
-A new node starts from the package `sdk`, and `sdk/sdktest` runs it in a test. [The design note](docs/design/node-interface.md) explains both, with an example.
+A new node starts from the package `sdk`, and `sdk/sdktest` runs it in a test. [The design note](docs/design/node-interface.md) explains both, and `nodes/discord` is a short example. The engine only has the modules that `cmd/engine/nodes.go` lists.
 
 ### Checking a workflow
 
@@ -67,7 +72,7 @@ They need the settings that `apply` needs, and all but `delete` need `PATCHBAY_C
 jq -n --rawfile private_key ~/.ssh/ops --rawfile known_hosts hosts '{$private_key, $known_hosts}' | engine credentials add ops_ssh --type ssh.key
 ```
 
-The credential types come with the nodes, so **this build has none yet.** A value with a field that its type does not list, or with anything but strings, is refused.
+The credential types come with the nodes: `ssh.key` and `discord.webhook`. A value with a field that its type does not list, or with anything but strings, is refused.
 
 To change the key, put a new line above the old one, run `rotate --key`, and then delete the old line.
 
