@@ -1,6 +1,7 @@
 package definition
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -53,7 +54,7 @@ type measure string
 const (
 	free    measure = ""          // it costs the same whatever it is given
 	perText measure = "work text" // the length of a text; nothing for anything else
-	perItem measure = "work item" // the length of a text, a list or an object
+	perItem measure = "work item" // the length of a text or a list, or of an object and its names
 	perPart measure = "work part" // the same, and that of everything inside
 )
 
@@ -80,15 +81,15 @@ var prices = map[string]price{
 	"count": {}, "groupBy": {}, "sortBy": {}, "reduce": {},
 	"sum": {perItem, 5}, "mean": {perPart, 2}, "median": {perPart, 20}, "min": {perPart, 6}, "max": {perPart, 6},
 
-	"type": {}, "abs": {}, "log2": {}, "ceil": {}, "floor": {}, "round": {}, "first": {}, "last": {}, "get": {}, "take": {}, "now": {}, "timezone": {},
+	"type": {}, "abs": {}, "log2": {}, "ceil": {}, "floor": {}, "round": {}, "first": {}, "last": {}, "take": {}, "now": {}, "timezone": {},
 	"bitand": {}, "bitor": {}, "bitxor": {}, "bitnand": {}, "bitshl": {}, "bitshr": {}, "bitushr": {}, "bitnot": {},
 
-	"len": {perText, 20}, "int": {perText, 5}, "float": {perText, 20}, "date": {perText, 30}, "duration": {perText, 30},
+	"get": {perText, 1}, "len": {perText, 20}, "int": {perText, 5}, "float": {perText, 20}, "date": {perText, 30}, "duration": {perText, 30},
 	"trim": {perText, 5}, "trimPrefix": {perText, 1}, "trimSuffix": {perText, 1}, "hasPrefix": {perText, 1}, "hasSuffix": {perText, 1},
 	"upper": {perText, 16}, "lower": {perText, 16}, "split": {perText, 16}, "splitAfter": {perText, 16}, "replace": {perText, 16}, "repeat": {perText, 1},
 	"indexOf": {perText, 5}, "lastIndexOf": {perText, 5}, "toBase64": {perText, 5}, "fromBase64": {perText, 5}, "fromJSON": {perText, 50},
 
-	"keys": {perItem, 5}, "values": {perItem, 5}, "toPairs": {perItem, 20}, "fromPairs": {perItem, 20}, "merge": {perItem, 20},
+	"keys": {perItem, 5}, "values": {perItem, 5}, "toPairs": {perItem, 20}, "fromPairs": {perPart, 20}, "merge": {perItem, 20},
 	"reverse": {perItem, 3}, "concat": {perItem, 3},
 	"join": {perPart, 5}, "flatten": {perPart, 10}, "sort": {perPart, 40}, "toJSON": {perPart, 20}, "string": {perPart, 20},
 
@@ -100,16 +101,27 @@ var roundsOf = map[string]int{"sortBy": 50, "groupBy": 50}
 
 // size is what perText, perItem and perPart multiply a price with.
 func (by measure) size(v any, most int) int {
-	if s, ok := v.(string); ok {
-		return len(s) / textUnit
+	switch v := v.(type) {
+	case string:
+		return len(v) / textUnit
+	case json.Number: // one that Expr cannot count with. It can have 100,000 digits
+		return len(v) / textUnit
 	}
 	switch by {
 	case perPart:
 		return deepSize(v, most)
 	case perItem:
 		switch r := reflect.ValueOf(v); r.Kind() {
-		case reflect.Slice, reflect.Array, reflect.Map:
+		case reflect.Slice, reflect.Array:
 			return r.Len()
+		case reflect.Map:
+			n := r.Len()
+			for k := range r.Seq() {
+				if s, ok := k.Interface().(string); ok {
+					n += len(s) / textUnit
+				}
+			}
+			return n
 		}
 	}
 	return 0
@@ -132,6 +144,8 @@ func sizeAt(v any, most, depth int) int {
 	switch v := v.(type) {
 	case nil, bool, int, float64:
 	case string:
+		n += len(v) / textUnit
+	case json.Number:
 		n += len(v) / textUnit
 	case []any:
 		for i := 0; i < len(v) && n <= most; i++ {
@@ -330,6 +344,7 @@ func (v metering) Visit(at *ast.Node) {
 				charge(&n.Left, price{perPart, 10})
 			}
 		case "in":
+			charge(&n.Left, name)
 			if !constantMap(n.Right) {
 				charge(&n.Right, price{perPart, 6})
 			}
@@ -350,6 +365,10 @@ func (v metering) Visit(at *ast.Node) {
 				*at = call(matches, n, n.Left, n.Right)
 			}
 		}
+	case *ast.MemberNode:
+		charge(&n.Property, name)
+	case *ast.PairNode:
+		charge(&n.Key, name)
 	case *ast.CallNode: // such as now().Format(...)
 		for i := range n.Arguments {
 			charge(&n.Arguments[i], price{perText, 5})
@@ -372,10 +391,17 @@ func (v metering) Visit(at *ast.Node) {
 			if n.Map != nil {
 				round += weight(n.Map)
 			}
+			if n.Name == "groupBy" || n.Name == "sortBy" {
+				charge(&body.Node, name)
+			}
 			body.Node = call(perRound, body.Node, whole(round), body.Node)
 		}
 	}
 }
+
+// name is the price of looking a text up or storing something under it, which reads all of
+// it. Comparing it with another one while sorting costs about the same.
+var name = price{perText, 1}
 
 // charge puts a call around an operand, which counts its size and gives it back.
 func charge(at *ast.Node, p price) {
