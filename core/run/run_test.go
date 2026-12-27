@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,17 +149,23 @@ func (v *env) reap(a Attempt) {
 }
 
 func reap(ctx context.Context, conn Database, e *Engine, silence time.Duration) (n int, err error) {
+	err = reaping(ctx, conn, func(tx pgx.Tx) error {
+		lost, err := db.New(tx).ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: interval(silence), Column2: 3})
+		if err != nil {
+			return err
+		}
+		n = len(lost)
+		return e.Lost(ctx, tx, lost)
+	})
+	return n, err
+}
+
+// reaping runs a transaction of the reaper, and again after a deadlock.
+func reaping(ctx context.Context, conn Database, f func(pgx.Tx) error) error {
 	for retries := 0; ; retries++ {
-		err = pgx.BeginFunc(ctx, conn.(*pgx.Conn), func(tx pgx.Tx) error {
-			lost, err := db.New(tx).ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: interval(silence), Column2: 3})
-			if err != nil {
-				return err
-			}
-			n = len(lost)
-			return e.Lost(ctx, tx, lost)
-		})
+		err := pgx.BeginFunc(ctx, conn.(*pgx.Conn), f)
 		if err == nil || !strings.Contains(err.Error(), "40P01") || retries == mostRetries {
-			return n, err
+			return err
 		}
 	}
 }
@@ -552,6 +560,15 @@ func TestWhatFailsAPendingStep(t *testing.T) {
 
 	// Each step has the whole limit on work, also when one transaction queues several.
 	half := `"needs": [], "with": {"x": "${count(1..900000, # % 7 == 3 && # % 5 == 2)}"}`
+	// But its if and its with share one. This takes two thirds of it. With "> 0" in place
+	// of "!= 0", Expr would stop at the first one it finds.
+	const most = `count(1..800000, # % 7 == 3 && # % 5 == 2 && # > 5 || # < 9)`
+	run = v.run(steps(node("a", `"needs": [], "if": "${`+most+` != 0}"`), node("b", `"needs": [], "with": {"x": "${`+most+`}"}`)))
+	v.wantSteps(run, "a queued, b queued")
+	v.complete(v.claim("a"), `{}`)
+	v.complete(v.claim("b"), `{}`)
+	run = v.run(steps(node("a", `"if": "${`+most+` != 0}", "with": {"x": "${`+most+`}"}`)))
+	wantJSON(t, "if and with", v.stepError(run, "a"), `{"code": "bad_expression", "message": "with.x: takes too much work, in ${`+most+`}", "retryable": false}`)
 	run = v.run(steps(node("a", half), node("b", half), node("c", half)))
 	v.wantSteps(run, "a queued, b queued, c queued")
 	v.complete(v.claim("a"), `{}`)
@@ -909,4 +926,60 @@ func TestTextThatPostgresRefuses(t *testing.T) {
 	wantJSON(t, "the output", v.one(`SELECT output::text FROM steps WHERE run_id = $1 AND path = 'a'`, run), `{"x": "a�b", "y": "a\\u0000b", "z": "\\�", "�": 1}`)
 	v.ok(v.e.Fail(t.Context(), v.conn, v.claim("b"), &sdk.Error{Code: "x", Message: "a\x00b\xffc"}, 0))
 	wantJSON(t, "the error", v.stepError(run, "b"), `{"code": "x", "message": "a�b�c", "retryable": false}`)
+}
+
+// Two reapers each take one of the last two steps of a cancelled run at the same moment.
+// Whoever is second must see that nothing is running any more, or nobody ends the run.
+func TestTwoReapersInACancelledRun(t *testing.T) {
+	v := newEnv(t)
+	run := v.run(steps(node("a", `"needs": []`), node("b", `"needs": []`)))
+	v.claim("a")
+	v.claim("b")
+	_, err := v.e.Cancel(t.Context(), v.conn, run, "wf_engine")
+	v.ok(err)
+
+	// Both have taken their step before either follows it up. And neither commits before the
+	// other has followed up its own, unless the other is waiting for a lock.
+	var taken sync.WaitGroup
+	taken.Add(2)
+	var followed atomic.Int32
+	done := make(chan error, 2)
+	conns := [2]*pgx.Conn{testdb.Engine(t, v.cfg), testdb.Engine(t, v.cfg)}
+	for i, path := range []string{"a", "b"} {
+		conn, other, e := conns[i], conns[1-i].PgConn().PID(), New(v.e.nodes)
+		go func() {
+			var once sync.Once
+			defer once.Do(taken.Done)
+			done <- reaping(t.Context(), conn, func(tx pgx.Tx) error {
+				// Only this step is silent, and only for this reaper.
+				if _, err := tx.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE run_id = $1 AND path = $2`, run, path); err != nil {
+					return err
+				}
+				lost, err := db.New(tx).ReapLostSteps(t.Context(), db.ReapLostStepsParams{Column1: interval(time.Minute), Column2: 3})
+				if err != nil {
+					return err
+				}
+				if len(lost) != 1 || lost[0].Path != path {
+					return fmt.Errorf("the reaper for %s took %v", path, lost)
+				}
+				once.Do(taken.Done)
+				taken.Wait()
+				if err := e.Lost(t.Context(), tx, lost); err != nil {
+					return err
+				}
+				followed.Add(1)
+				for waits := false; followed.Load() < 2 && !waits; time.Sleep(time.Millisecond) {
+					if err := tx.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)`, other).Scan(&waits); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}()
+	}
+	for range 2 {
+		v.ok(<-done)
+	}
+	v.wantSteps(run, "a canceled, b canceled")
+	v.wantRun(run, "canceled", "null", "null")
 }
