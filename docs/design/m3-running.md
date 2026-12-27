@@ -142,6 +142,78 @@ A length of time would otherwise become a count of nanoseconds without a word. T
 
 `bad_expression` and `unknown_node`, neither retryable. The `sdk` must reserve them, so that no node can use them.
 
+### A limit on expressions
+
+**Approved by the owner on 25 December 2026, as proposed, and built in session 2** in `core/definition/work.go`. It needed no change under `spec/`, no new dependency and no new error code.
+
+**The decision:** count the work an expression does, and stop it at a fixed count. The expression that session 1 reported stops after about 0.3 seconds, and it stops at the same count every time. The measurements below were made with a throwaway version before the decision.
+
+It is a limit on work and not on time. On a slower machine the same count takes longer.
+
+#### The problem is wider than nested loops
+
+With Expr 1.18.2, on 4 processors:
+
+| Expression | Without a limit |
+| --- | --- |
+| The reported one, three loops over 900 numbers | 10 seconds, and 555 MiB of memory |
+| `uniq(list)`, with 20,000 small objects | Still running after 15 seconds |
+| `text matches "((a?){30}){30}b"`, with 4 MiB of text | Still running after 15 seconds |
+| `reduce(1..22, [#acc, #acc], 1)` | 1 second. Each step more doubles the time and the size of the result, so `1..40` would use up the memory |
+
+A step's output may be 4 MiB, so lists and texts of this size can occur. The second and third have no loop that the author could see. In the last one the time goes into writing the result as JSON, after Expr is done.
+
+**What it does to the locks:** on Postgres, an `engine cancel` had to wait 11 seconds for the reported expression. With the count it waited 0.6 seconds. The transaction is not harmed in either case, and can still record the failed step.
+
+#### The options
+
+| Option | Does it stop? | Same result on a retry or another machine? | What I measured |
+| --- | --- | --- | --- |
+| **Count the work (chosen)** | Yes | Yes | The count was identical in four processes with 1, 2 and 4 processors |
+| Give up waiting after a time | No. Expr has no way to stop it from outside | No | The caller went on after 0.1 seconds. The expression used a processor for 9 seconds more |
+| Look at the clock inside each loop | Only between two rounds of a loop | No | `uniq` over 6,000 objects ran 6 seconds past a limit of 0.1. An expression near the limit passed 5 times of 10 on an idle machine, and never on a busy one |
+| A child process that can be killed | Yes | No | About 12 ms to start the engine for each evaluation, and all data has to be copied to it |
+
+Also rejected:
+
+- **Expr's own memory limit.** It is on already, and none of the four expressions above reaches it.
+- **Forbidding loops inside loops.** It would refuse useful expressions, and would not catch `uniq` or `matches`.
+- **Evaluating before the transaction.** No locks would be held, but the values could be out of date and `now()` would no longer be the transaction's time.
+
+#### How it works
+
+- After Expr has checked and optimized an expression, the engine adds small counting calls to it, and Expr runs them with the rest. A call that goes over the limit returns an error, and Expr stops.
+- Each round of a loop costs by the size of its body. Functions and operators that go through a list or a text cost by its size. The result costs by its size too.
+- `uniq`, and `matches` with a pattern that is not fixed, are replaced by versions that count as they go.
+- **The limit is 50 million units for each step,** shared by its `if` and all of its `with`. The run's `output` has the same limit of its own. It is a constant and not a setting, so that all workers agree.
+- A step over the limit fails with `bad_expression`, **not retryable**, because a retry would give the same answer. The message says that the expression takes too much work. `on_error` and `on_failure` work as for any failed step.
+
+What 50 million units allow:
+
+| | Time | Share of the limit |
+| --- | --- | --- |
+| `steps.a.output.code == 3` | Under 0.1 ms | Almost none |
+| `filter` and `map` over 20,000 objects | 6 ms | 3% |
+| Matching two lists of 500 objects | 30 ms | 12% |
+| Searching a 4 MiB log for `ERROR\|FATAL` | 0.1 s | 51% |
+| Splitting that log into 70,000 lines, with a pattern on each | 0.04 s | 90 to 97% |
+| The slowest I could make out of 39 bad ones | 0.7 s | 85% |
+
+#### What it costs
+
+- About 500 lines of code, with a price for each function of Expr. A test fails if Expr gets a function that has no price.
+- It uses more of Expr's packages than today (`checker`, `optimizer`, `compiler`, `conf`, `builtin`). They are public, but an update of Expr may need changes here.
+- Small expressions took about the same time as before: 19 µs with and without for `input.host`, and 35 instead of 30 µs for a condition. A tight loop is up to four times slower.
+- **Some expressions are refused that would have finished.** Prices are estimates, and patterns are priced for their worst case. The two rows on a 4 MiB log show how close that can come.
+- `engine validate` cannot warn about it, because the count depends on the data.
+- **The limit is for one step.** A transaction that queues many steps can take the sum of theirs.
+- Expr gives the names of an object in random order. An expression that stops early in such a list can differ in its count, as it can in its result today.
+
+Two things were added while building it:
+
+- **Joining texts with `+` has a price too.** Expr charges only for what is added, but copies the whole text each time.
+- **A value may be nested 5,000 levels deep at most.** An expression can build far more with little work, and Postgres refuses to store 20,000. That would have failed the whole transaction and not the step.
+
 ## The worker loop
 
 One process has one loop, some slots (10 unless set) and one id, new at each start: host name, process id and a random part.

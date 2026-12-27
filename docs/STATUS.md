@@ -2,7 +2,7 @@
 
 As of 25 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It cannot run a workflow yet: that is M3, of which session 1 of 4 is done.
+**Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It can start a run (`engine run`) and cancel one (`engine cancel`), but nothing carries out the steps yet, so a run waits. That is the rest of M3, of which sessions 1 and 2 of 4 are done.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -23,9 +23,10 @@ As of 25 December 2026. Each session writes its own report in `docs/status/` and
 | M2 | [m2-close.md](status/m2-close.md) | Registering both nodes, and M2's whole "Done when" list |
 | M3 | [m3-design.md](status/m3-design.md) | The design of running a workflow |
 | M3 | [m3-expressions.md](status/m3-expressions.md) | Session 1: the SQL for running a workflow, and resolving expressions |
+| M3 | [m3-run.md](status/m3-run.md) | Session 2: the limit on expressions, `core/run`, `engine run` and `engine cancel` |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** session 2 of M3, as [the design note](design/m3-running.md#the-sessions) lists it. **First, a proposal for a time limit on expressions,** which the owner decides on. Then `core/run`, `engine run` and `engine cancel`. It starts when session 1 is merged.
+**Next:** session 3 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: `core/worker` and `engine worker`. It brings the pool of pgx and its dependencies.
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.

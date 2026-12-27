@@ -49,6 +49,17 @@ PATCHBAY_DB_HOST=127.0.0.1 PATCHBAY_DB_PORT=54316 PATCHBAY_DB_NAME=patchbay_dev 
 
 It checks the file as `validate` does and then stores it. Run `make migrate` first. A definition that differs from all the saved ones makes a new version. One that was saved before makes that version current again. The `ui` blocks are stored apart and never make a version.
 
+### Running a workflow
+
+| Command | What it does |
+| --- | --- |
+| `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
+| `engine cancel <run id>` | Cancels the run. A step that is running stops at its worker's next heartbeat |
+
+They need the settings that `apply` needs. **Nothing carries out the steps yet:** the worker comes with the next part of M3. A workflow that uses `concurrency`, `require_approval` or a step type other than `node` can be saved but not started.
+
+The expressions of one step may do a limited amount of work together. A step that needs more fails with `bad_expression`. [The design note](docs/design/m3-running.md#a-limit-on-expressions) shows how much that is.
+
 ### Credentials
 
 A workflow names a credential, and its value is stored encrypted. The key is in a file outside the database. Each line of it is a key id, a space and 32 random bytes in base64. Make one like this:
@@ -78,7 +89,7 @@ To change the key, put a new line above the old one, run `rotate --key`, and the
 
 ### Settings
 
-The Makefile gives each of these but the last a default for development. The engine itself has no defaults. `apply` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last a default for development. The engine itself has no defaults. `apply`, `run`, `cancel` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -88,7 +99,7 @@ The Makefile gives each of these but the last a default for development. The eng
 | `PATCHBAY_TEST_DB_NAME` | `patchbay_test` | The start of every test database's name. It must contain `test` |
 | `PATCHBAY_DB_ADMIN_USER`, `PATCHBAY_DB_ADMIN_PASSWORD` | `postgres` | The superuser that applies `000_roles.sql`. Leave the user unset if you ran that file by hand |
 | `PATCHBAY_DB_OWNER_PASSWORD` | | The password of `wf_owner` |
-| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created, by `engine apply` and by `engine credentials` |
+| `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created and by every command that signs in as that role |
 | `PATCHBAY_CREDENTIAL_KEY_FILE` | | The file with the keys that encrypt the credentials |
 
 ### Several sessions side by side
