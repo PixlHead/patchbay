@@ -22,6 +22,7 @@ import (
 	"github.com/PixlHead/patchbay/core/testnodes"
 	"github.com/PixlHead/patchbay/sdk"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -922,10 +923,119 @@ func TestRetryDelay(t *testing.T) {
 func TestTextThatPostgresRefuses(t *testing.T) {
 	v := newEnv(t)
 	run := v.run(steps(node("a", ""), node("b", "")))
-	v.complete(v.claim("a"), `{"x": "a\u0000b", "y": "a\\u0000b", "z": "\\\u0000", "\u0000": 1}`)
-	wantJSON(t, "the output", v.one(`SELECT output::text FROM steps WHERE run_id = $1 AND path = 'a'`, run), `{"x": "a�b", "y": "a\\u0000b", "z": "\\�", "�": 1}`)
+	v.complete(v.claim("a"), `{"x": "a\u0000b", "y": "a\\u0000b", "z": "\\\u0000", "\u0000": 1, "u": "a`+"\xff"+`b"}`)
+	wantJSON(t, "the output", v.one(`SELECT output::text FROM steps WHERE run_id = $1 AND path = 'a'`, run), `{"x": "a�b", "y": "a\\u0000b", "z": "\\�", "�": 1, "u": "a�b"}`)
 	v.ok(v.e.Fail(t.Context(), v.conn, v.claim("b"), &sdk.Error{Code: "x", Message: "a\x00b\xffc"}, 0))
 	wantJSON(t, "the error", v.stepError(run, "b"), `{"code": "x", "message": "a�b�c", "retryable": false}`)
+}
+
+// Some outputs cannot be stored, or not read again. The node has run by then, so the step
+// ends, and the run goes on as after any other error.
+func TestOutputsThatCannotBeKept(t *testing.T) {
+	v := newEnv(t)
+	nested := func(n int) string { // n in all, with the object around them
+		return `{"x": ` + strings.Repeat("[", n-1) + strings.Repeat("]", n-1) + `}`
+	}
+	many := func(number string, n int) string {
+		return `{"x": [` + strings.Repeat(number+", ", n-1) + number + `]}`
+	}
+	const refused = "the database cannot store the output: "
+	for name, tc := range map[string]struct{ output, message string }{
+		"the first half of a surrogate pair":   {`{"x": "\ud800"}`, refused + "invalid input syntax for type json: Unicode low surrogate must follow a high surrogate."},
+		"the second half, in a name":           {`{"\udc00": 1}`, refused + "invalid input syntax for type json: Unicode low surrogate must follow a high surrogate."},
+		"a number that is too large":           {`{"x": 1e200000}`, refused + "value overflows numeric format"},
+		"a number that is too close to 0":      {`{"x": -1e-20000}`, refused + "value overflows numeric format"},
+		"an exponent that does not fit an int": {`{"x": 1e99999999999999999999}`, refused + "value overflows numeric format"},
+		"an exponent that is only just an int": {`{"x": 1e999999999}`, refused + "value overflows numeric format"},
+		"lists that Postgres would store":      {nested(10_001), "the engine cannot read the output: "},
+		"lists that it would not":              {nested(100_000), "the engine cannot read the output: "},
+		"numbers with too many digits":         {many("1e131071", 9000), "the numbers of the output have more than 268435456 digits together"},
+		"the same after the point":             {many("1E-16383", 20_000), "the numbers of the output have more than 268435456 digits together"},
+		"no JSON":                              {`{"x": `, "the engine cannot read the output: "},
+	} {
+		run := v.run(steps(node("a", `"retry": {"max_attempts": 3}, "on_error": "continue"`), node("b", `"with": {"code": "${steps.a.error.code}", "output": "${steps.a.output}"}`)))
+		v.complete(v.claim("a"), tc.output)
+		v.wantEvents(run, "run.created", "scope.opened", "step.queued a", "step.claimed a", "step.failed a", "step.queued b")
+		var failure sdk.Error
+		v.ok(json.Unmarshal([]byte(v.stepError(run, "a")), &failure))
+		if failure.Code != "bad_output" || failure.Retryable || !strings.HasPrefix(failure.Message, tc.message) || tc.message == "" {
+			t.Errorf("%s: %+v", name, failure)
+		}
+		wantJSON(t, name, v.stepInput(run, "b"), `{"with": {"code": "bad_output", "output": null}}`)
+		v.complete(v.claim("b"), `{}`)
+		v.wantRun(run, "success", "null", "null")
+	}
+
+	// What is just inside the limits is kept, and later steps can use it.
+	for name, output := range map[string]string{
+		"nested":  nested(10_000),
+		"numbers": many("1e131071", 100),
+		"a pair":  `{"x": "\ud83d\ude00"}`,
+		"twice":   `{"x": 1, "x": 2}`,
+	} {
+		run := v.run(steps(node("a", ""), node("b", `"with": {"has": "${steps.a.output.x != nil}"}`)))
+		v.complete(v.claim("a"), output)
+		wantJSON(t, name, v.stepInput(run, "b"), `{"with": {"has": true}}`)
+		v.complete(v.claim("b"), `{}`)
+	}
+
+	// A server can be set to hold less than the engine can read.
+	admin := testdb.Connect(t, v.cfg, v.cfg.AdminUser, v.cfg.AdminPassword)
+	_, err := admin.Exec(t.Context(), `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET max_stack_depth = ''200kB''', current_database()); END $$`)
+	v.ok(err)
+	small := v.run(steps(node("a", "")))
+	v.ok(v.e.Complete(t.Context(), dialer{v}, v.claim("a"), []byte(nested(10_000))))
+	v.wantRun(small, "failed", "null", `{"code": "bad_output", "message": "the database cannot store the output: stack depth limit exceeded", "step": "a"}`)
+
+	// In a run that is being cancelled the step ends too, and an output that comes late is dropped.
+	run := v.run(steps(node("a", "")))
+	a := v.claim("a")
+	_, err = v.e.Cancel(t.Context(), v.conn, run, "wf_engine")
+	v.ok(err)
+	v.complete(a, `{"x": 1e200000}`)
+	v.wantSteps(run, "a failed")
+	v.wantRun(run, "canceled", "null", "null")
+	for _, output := range []string{`{"x": 1e200000}`, nested(10_001)} {
+		if err := v.e.Complete(t.Context(), v.conn, a, []byte(output)); !errors.Is(err, ErrNotYours) {
+			t.Errorf("a late output: %v", err)
+		}
+	}
+}
+
+// dialer opens a connection for each transaction, so that the next one works after an error
+// has closed one, as it does with a pool.
+type dialer struct{ *env }
+
+func (d dialer) BeginTx(ctx context.Context, o pgx.TxOptions) (pgx.Tx, error) {
+	return testdb.Engine(d.t, d.cfg).BeginTx(ctx, o)
+}
+
+// Only an output that Postgres refuses is a bad one. After any other error the worker can
+// report the same output again, so the step must be left as it is.
+func TestErrorsThatAreNotAboutTheOutput(t *testing.T) {
+	v := newEnv(t)
+	owner := testdb.Owner(t, v.cfg)
+	for name, tc := range map[string]struct{ when, do, code string }{
+		"the connection is lost":            {"success", `PERFORM pg_terminate_backend(pg_backend_pid());`, "57P01"},
+		"Postgres has no memory left":       {"success", `RAISE EXCEPTION 'no' USING ERRCODE = '53200';`, "53200"},
+		"what follows from the step failed": {"queued", `RAISE EXCEPTION 'no' USING ERRCODE = '22003';`, "22003"},
+	} {
+		run := v.run(steps(node("a", ""), node("b", "")))
+		a := v.claim("a")
+		_, err := owner.Exec(t.Context(), `CREATE FUNCTION break() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+tc.do+` RETURN NEW; END $$;
+			CREATE TRIGGER break BEFORE UPDATE ON steps FOR EACH ROW WHEN (NEW.status = '`+tc.when+`') EXECUTE FUNCTION break()`)
+		v.ok(err)
+		err = v.e.Complete(t.Context(), dialer{v}, a, []byte(`{"x": 1}`))
+		if pg, ok := errors.AsType[*pgconn.PgError](err); !ok || pg.Code != tc.code {
+			t.Errorf("%s: %v", name, err)
+		}
+		v.wantSteps(run, "a running, b pending")
+		_, err = owner.Exec(t.Context(), `DROP FUNCTION break() CASCADE`)
+		v.ok(err)
+		v.complete(a, `{"x": 1}`)
+		v.complete(v.claim("b"), `{}`)
+		v.wantRun(run, "success", "null", "null")
+	}
 }
 
 // Two reapers each take one of the last two steps of a cancelled run at the same moment.
