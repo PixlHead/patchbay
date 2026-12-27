@@ -1,6 +1,6 @@
 # Status
 
-As of 25 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 27 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
 **Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It can start a run (`engine run`) and cancel one (`engine cancel`), but nothing carries out the steps yet, so a run waits. That is the rest of M3, of which sessions 1 and 2 of 4 are done.
 
@@ -30,3 +30,5 @@ As of 25 December 2026. Each session writes its own report in `docs/status/` and
 **Next:** session 3 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: `core/worker` and `engine worker`. It brings the pool of pgx and its dependencies.
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.
+
+**Review of session 2 of M3:** [2026-12-27-m3-session-2.md](reviews/2026-12-27-m3-session-2.md). Four findings, all open. Finding 2 is best settled in session 3.
