@@ -24,6 +24,7 @@ As of 27 December 2026. Each session writes its own report in `docs/status/` and
 | M3 | [m3-design.md](status/m3-design.md) | The design of running a workflow |
 | M3 | [m3-expressions.md](status/m3-expressions.md) | Session 1: the SQL for running a workflow, and resolving expressions |
 | M3 | [m3-run.md](status/m3-run.md) | Session 2: the limit on expressions, `core/run`, `engine run` and `engine cancel` |
+| M3 | [m3-run-fixes.md](status/m3-run-fixes.md) | Fixes for the four findings of the review of session 2 |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
@@ -31,4 +32,4 @@ As of 27 December 2026. Each session writes its own report in `docs/status/` and
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.
 
-**Review of session 2 of M3:** [2026-12-27-m3-session-2.md](reviews/2026-12-27-m3-session-2.md). Four findings, all open. Finding 2 is best settled in session 3.
+**Review of session 2 of M3:** [2026-12-27-m3-session-2.md](reviews/2026-12-27-m3-session-2.md). Four findings, all fixed. Its suggestion on which step a failed run names waits for the owner, who should decide before session 4.
