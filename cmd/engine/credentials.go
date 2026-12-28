@@ -88,11 +88,7 @@ func runCredentials(ctx context.Context, modules []sdk.Module, args []string, ge
 		}
 	}
 	if c.action != "delete" {
-		path := getenv(keyFileVariable)
-		if path == "" {
-			return fmt.Errorf("%s is not set", keyFileVariable)
-		}
-		if store.Keys, err = credentials.ReadKeys(path); err != nil {
+		if store.Keys, err = readKeys(getenv); err != nil {
 			return err
 		}
 	}
