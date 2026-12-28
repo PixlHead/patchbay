@@ -191,7 +191,7 @@ These three fields are what `steps.error` stores. `%w` works in both functions, 
 | `node_error` | The node returned an error without a code | No |
 | `panic` | The node panicked. The engine recovers and logs the stack | No |
 | `bad_params` | The resolved parameters do not match the manifest | No |
-| `bad_output` | The output is not a JSON object, or is over 4 MiB | No |
+| `bad_output` | The output is not a JSON object, is over 4 MiB, or cannot be stored and read back. See below | No |
 | `bad_credential` | Missing, of the wrong type, or cannot be decrypted | No |
 | `worker_lost`, `denied`, `timed_out` | Already in `queries.sql` | As set there |
 | `bad_expression` | An expression fails, or gives something that JSON cannot hold. Added with M3 | No |
@@ -202,6 +202,8 @@ These three fields are what `steps.error` stores. `%w` works in both functions, 
 **When the context ends**, the engine knows why, so it ignores the node's error and records `timeout` or a cancellation. If the node still returned an output, the output counts. A node that has not returned 10 seconds later is abandoned: Go cannot stop it, so the worker reports the step without it.
 
 **A panic in a goroutine that the node started** cannot be recovered. It ends the whole worker, and every step on that worker is lost. Such goroutines need their own `recover`.
+
+**Outputs that cannot be kept.** A node that passes on JSON from elsewhere can return some that is valid and still cannot be stored, or not read again: half of a surrogate pair such as `"\ud800"`, a number such as `1e200000`, lists nested more than 10,000 deep, or numbers with more than 256 million digits together once they are written out. The step fails with `bad_output`. `Complete` in `core/run` decides this, and not the `sdk`, which knows nothing of the database. An error of the connection is never a `bad_output`: the worker reports the same output again.
 
 **Text that Postgres refuses.** A command can print bytes that are not UTF-8, or a NUL, which neither `jsonb` nor `text` can hold. The engine replaces them with `�` in outputs, errors and log lines. Otherwise storing the result would fail after the command had already run.
 

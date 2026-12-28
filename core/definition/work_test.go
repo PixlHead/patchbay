@@ -25,7 +25,12 @@ func large(t testing.TB) *Resolver {
 	for i := range 200 {
 		texts = append(texts, strings.Repeat("x", 20_000)+fmt.Sprint(i))
 	}
+	names := map[string]any{} // enough of them that each look-up reads the whole name
+	for i := range 20 {
+		names[fmt.Sprint("name-", i)] = i
+	}
 	input, err := json.Marshal(map[string]any{
+		"names": names, "named": map[string]any{strings.Repeat("n", 1<<20): 1},
 		"objects": objects, "lists": lists, "texts": texts, "text": strings.Repeat("a", 4<<20-20),
 		"log": strings.Repeat("2026-12-25T10:00:00 host-7 INFO request served in 12 ms\n", 70_000),
 	})
@@ -34,6 +39,8 @@ func large(t testing.TB) *Resolver {
 	}
 	f := facts()
 	f.Input = input
+	// Postgres gives a number back with all its digits.
+	f.Steps["counts"] = StepFacts{Status: "success", Output: []byte(`{"n": 1` + strings.Repeat("0", 131_000) + `}`)}
 	return resolver(t, f)
 }
 
@@ -75,11 +82,20 @@ func TestTooMuchWork(t *testing.T) {
 		"count(1..1000, sortBy(input.objects, .name)[0] == '')",
 		"count(1..1000, len(groupBy(input.objects, .name)) == 0)",
 		"count(1..1000, len(map(filter(input.objects, .id > 5), .name)) == 0)",
+		// Texts used as names. Without a price, 15,000 rounds of these take 3 to 12 seconds.
+		"len(groupBy(1..2000, input.text[#:]))", "len(sortBy(1..2000, input.text[#:]))",
+		"count(1..2000, input.text in input.names)", "count(1..2000, input.text in ['a', 'b'])",
+		"count(1..2000, input.names[input.text] == 1)", "count(1..2000, input.names?.[input.text] == 1)", "count(1..2000, get(input.names, input.text) == 1)",
+		"count(1..2000, len({(input.text): 1}) == 0)", "count(1..2000, len(fromPairs([[input.text, 1]])) == 0)",
+		"count(1..2000, len(merge(input.named, {'a': 1})) == 0)",
+		"count(1..100000, input.names['" + strings.Repeat("n", 16_000) + "'] == 1)", "count(1..100000, len({'" + strings.Repeat("n", 16_000) + "': 1}) == 0)",
+		// Numbers with so many digits that they stay texts.
+		"len(groupBy(1..100000, steps.counts.output.n))", "map(1..8000, steps.counts.output.n)",
 	} {
 		_, err := r.ForStep().Value("x", "${"+source+"}")
 		e, ok := errors.AsType[*sdk.Error](err)
 		if !ok || e.Code != "bad_expression" || e.Retryable || e.Message != "x: takes too much work, in ${"+source+"}" {
-			t.Errorf("%s: %v", source, err)
+			t.Errorf("%.200s: %.300v", source, err)
 		}
 	}
 }
@@ -97,6 +113,8 @@ func TestAllowedWork(t *testing.T) {
 		"reduce(1..4000, [#acc], 1)",
 		"count(1..100000, len(input.objects) == 0)", // a list knows its length
 		"count(1..10000, input.objects == nil)",
+		"fromPairs(map(input.objects, [.name, .id]))", "len(merge(input.names, fromPairs(map(input.objects, [.name, #]))))",
+		"count(input.objects, .name in input.names || input.names[.name] == 1)", "input.names[input.text]", "map(input.objects, ({(.name): .id}))",
 	} {
 		if _, err := r.ForStep().Value("x", "${"+source+"}"); err != nil {
 			t.Errorf("%.200v", err)
@@ -174,7 +192,9 @@ func TestCountingChangesNothing(t *testing.T) {
 		"sort([3, 1, 2])", "sort(['b', 'a'], 'desc')", "max(1, [2, 3])", "min([3, 1.5])", "mean([1, 2])", "median(1..4)", "join(input.ports, '-')", "flatten([1, [2, [3]]])", "string(input.list)", "toJSON({'a': [1]})", "fromJSON('{\"a\": [1]}').a",
 		"split('a b', ' ')", "split('a b c', ' ', 2)", "replace('aa', 'a', 'b', 1)", "upper(input.host)", "trim(' x ')", "trim('xax', 'x')", "indexOf('ab', 'b')", "repeat('ab', 2)", "len(input.host)", "len(input.list)", "len(5)", "int('5')", "int('x')", "float('1.5')",
 		"date('2026-12-25').Year()", "now().Format('2006')", "now(timezone('Asia/Tokyo')).Hour()", "duration('90s').Minutes()", "concat([1], [2])", "reverse([1, 2])", "first(input.list)", "take(input.list, 2)", "get(input.object, 'a')",
-		"fromPairs([['a', 1]])", "merge({'a': 1}, {'b': 2})", "keys({'a': 1})", "values({'a': 1})", "toBase64('a')", "fromBase64('YQ==')", "input.host[0:3]", "if input.yes { 1 } else { 2 }",
+		"fromPairs([['a', 1]])", "merge({'a': 1}, {'b': 2})", "keys({'a': 1})", "values({'a': 1})", "toBase64('a')", "fromBase64('YQ==')", "input.host[0:3]", "input.object['a']", "input.object[input.none ?? 'b']", "input.object[input.host]", "{(input.host): 1}", "{(input.host): 1}[input.host]",
+		"input.object['" + strings.Repeat("n", 100) + "']", "{'" + strings.Repeat("n", 100) + "': 1}", "input.list[input.n - 5]", "input.list[input.host]", "input.n[input.host]", "{(input.n): 1}", "input.n in input.object",
+		"input.host not in input.object", "groupBy(input.ports, #)", "groupBy(input.list, #)", "sortBy(input.list, #)", "get(input.list, 1)", "get(input.object, input.host)", "fromPairs([[1, 2]])", "merge(input.object, input.object)", "if input.yes { 1 } else { 2 }",
 		"input.list + 1", "input.large + 1", "input.none.x", "input.list[9]", "1 < 'a'", "'a' - 1", "input.host * 2", "[1] contains 2", "input.host matches '('", "upper(5)", "nope(1)", "sort(1)",
 	} {
 		want, wantErr := unmetered(r, source)

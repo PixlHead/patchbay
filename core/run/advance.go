@@ -333,13 +333,35 @@ func (m *move) failScope(ctx context.Context, s *scope) error {
 	if slices.ContainsFunc(s.steps, func(s *step) bool { return s.Status == "running" || s.Status == "queued" }) {
 		return nil
 	}
-	first := s.broken()
+	first, err := m.cause(ctx, s)
+	if err != nil {
+		return err
+	}
 	var why failure
 	if err := json.Unmarshal(first.Error, &why); err != nil {
 		return err
 	}
 	why.Step = &first.Path
 	return m.finishScope(ctx, s, &why)
+}
+
+// cause is the step that made a scope fail: the first whose failure is in the log. Its row
+// does not say so, because a step that was stopped while it waited for another attempt has
+// failed too, at the same time. But that comes later in the log, as it follows from the first.
+func (m *move) cause(ctx context.Context, s *scope) (*step, error) {
+	history, err := m.q.RunHistory(ctx, m.run)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range history {
+		if h.Type != "step.failed" {
+			continue
+		}
+		if i := slices.IndexFunc(s.steps, func(s *step) bool { return s.ID == h.StepID && s.broke() }); i >= 0 {
+			return s.steps[i], nil
+		}
+	}
+	return s.broken(), nil // the owner of the database has dropped that month of the log
 }
 
 // completeScope ends a scope whose steps have all gone well. The output of the run belongs

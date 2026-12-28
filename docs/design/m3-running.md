@@ -101,7 +101,7 @@ This is about a step with `on_error: fail`, which is the default.
 
 - Pending steps are skipped, and queued ones stop (`StopQueuedSteps`). A queued step that never ran is skipped. One that was waiting for another attempt has failed, with the error it has.
 - **Running steps finish,** and their output is kept. Stopping an `unsafe` node halfway would leave nobody sure of what it did.
-- When none is left, the top scope fails. Its error holds the code, the message and the path of the step. If two steps failed, it is the one that comes first in the definition.
+- When none is left, the top scope fails. Its error holds the code, the message and the path of the step. If several steps failed, it is the one that caused the failure: the first whose `step.failed` is in the log. A step that was stopped while it waited for another attempt comes after it. The owner decided this on 28 December 2026. Before, it was the one that comes first in the definition.
 - If there is an `on_failure` block, it opens as the scope `@on_failure`, in the same transaction. When it has ended, the run fails with the original error, even if a step of `on_failure` failed too.
 
 ### The end of a run
@@ -209,10 +209,11 @@ What 50 million units allow:
 - **The limit is for one step.** A transaction that queues many steps can take the sum of theirs.
 - Expr gives the names of an object in random order. An expression that stops early in such a list can differ in its count, as it can in its result today.
 
-Two things were added while building it:
+Three things were added, two while building it and the last after [the review of session 2](../reviews/2026-12-27-m3-session-2.md):
 
 - **Joining texts with `+` has a price too.** Expr charges only for what is added, but copies the whole text each time.
 - **A value may be nested 5,000 levels deep at most.** An expression can build far more with little work, and Postgres refuses to store 20,000. That would have failed the whole transaction and not the step.
+- **A text used as a name has a price too,** 1 unit for each 16 bytes: in `x[name]`, `get`, `name in x`, `{(name): 1}`, `fromPairs` and `merge`, and as the result of the body of `groupBy` and `sortBy`. Looking a name up reads all of it. A number with so many digits that Expr cannot count with it is priced as a text as well.
 
 ## The worker loop
 
@@ -222,7 +223,7 @@ One process has one loop, some slots (10 unless set) and one id, new at each sta
 2. **Wait** when there is nothing to claim, until `step_queued` arrives or 2 seconds pass. The worker starts listening before its first claim, so nothing slips in between. A retry sends no notification when its delay ends, so it can start up to 2 seconds late.
 3. **Run** the node as [the M2 note](node-interface.md) describes: read the credentials, count the time limit from the claim on the worker's own clock, and store log lines in batches.
 4. **Heartbeat** every 5 seconds for each step, on its own timer. If a cancel was requested, or there is no row, stop the node.
-5. **Report** as above, after the last log lines are stored. If the database cannot be reached, keep trying, with the heartbeat still going.
+5. **Report** as above, after the last log lines are stored. If the database cannot be reached, keep trying, with the heartbeat still going. An output that cannot be stored is no such case: `Complete` fails the step with `bad_output` itself and returns no error.
 
 **Connections.** One to listen, and a pool of 10 for everything else, however many slots there are. No connection is held while a node runs. My throwaway engine used three per slot and soon hit the server's limit of 100.
 
