@@ -60,9 +60,9 @@ func TestStormOfCancels(t *testing.T) {
 				case canceling != nil && *canceling && n < 16:
 					err = e.Canceled(ctx, conn, a)
 				case n < 3:
-					err = e.Fail(ctx, conn, a, &sdk.Error{Code: "broken", Message: "no"}, 0)
+					err = e.fail(ctx, conn, a, &sdk.Error{Code: "broken", Message: "no"}, after(0))
 				case n < 6:
-					err = e.Fail(ctx, conn, a, &sdk.Error{Code: "busy", Message: "no", Retryable: true}, 0)
+					err = e.fail(ctx, conn, a, &sdk.Error{Code: "busy", Message: "no", Retryable: true}, after(0))
 				case n == 6:
 					err = e.Complete(ctx, conn, a, []byte(`{"n": 1}`))
 				default:

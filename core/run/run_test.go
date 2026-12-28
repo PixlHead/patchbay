@@ -100,20 +100,15 @@ func (v *env) claim(path string) Attempt {
 
 // claim returns an empty path when there is nothing to do.
 func claim(ctx context.Context, conn Database, worker string) (a Attempt, path string, err error) {
-	err = transact(ctx, conn, func(q *db.Queries) error {
-		s, err := q.ClaimStep(ctx, db.ClaimStepParams{WorkerID: text(worker), Column2: []string{"default"}})
-		if errors.Is(err, pgx.ErrNoRows) {
-			path = ""
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		a, path = Attempt{s.RunID, s.ID, worker, s.Attempt}, s.Path
-		return appendEvent(ctx, q, "step.claimed", s.RunID, subject{s.ScopeID, s.ID}, by("worker", worker), data{"path": s.Path, "attempt": s.Attempt})
-	})
-	return a, path, err
+	c, err := Claim(ctx, conn, worker, []string{"default"})
+	if err != nil || c == nil {
+		return Attempt{}, "", err
+	}
+	return c.Attempt, c.Path, nil
 }
+
+// after makes a step wait this long, whatever its definition says.
+func after(d time.Duration) func(*move) time.Duration { return func(*move) time.Duration { return d } }
 
 func (v *env) idle() {
 	v.t.Helper()
@@ -129,12 +124,12 @@ func (v *env) complete(a Attempt, output string) {
 
 func (v *env) fail(a Attempt, code string) {
 	v.t.Helper()
-	v.ok(v.e.Fail(v.t.Context(), v.conn, a, &sdk.Error{Code: code, Message: code + " happened"}, 0))
+	v.ok(v.e.Fail(v.t.Context(), v.conn, a, &sdk.Error{Code: code, Message: code + " happened"}))
 }
 
 func (v *env) retry(a Attempt, code string, delay time.Duration) {
 	v.t.Helper()
-	v.ok(v.e.Fail(v.t.Context(), v.conn, a, &sdk.Error{Code: code, Message: code + " happened", Retryable: true}, delay))
+	v.ok(v.e.fail(v.t.Context(), v.conn, a, &sdk.Error{Code: code, Message: code + " happened", Retryable: true}, after(delay)))
 }
 
 // reap plays the reaper, after making the worker of a step silent.
@@ -501,7 +496,7 @@ func TestAFailureDuringAClaim(t *testing.T) {
 	v.ok(err)
 	other := testdb.Engine(t, v.cfg)
 	failed := make(chan error)
-	go func() { failed <- v.e.Fail(t.Context(), other, a, &sdk.Error{Code: "bad", Message: "no"}, 0) }()
+	go func() { failed <- v.e.Fail(t.Context(), other, a, &sdk.Error{Code: "bad", Message: "no"}) }()
 	for v.one(`SELECT count(*)::text FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == "0" {
 		select {
 		case err := <-failed:
@@ -513,7 +508,7 @@ func TestAFailureDuringAClaim(t *testing.T) {
 	v.ok(<-failed)
 	v.wantSteps(run, "a failed, b running")
 	v.wantRun(run, "running", "null", "null")
-	v.complete(Attempt{b.RunID, b.ID, "w2", b.Attempt}, `{}`)
+	v.complete(Attempt{Run: b.RunID, Step: b.ID, Path: b.Path, Worker: "w2", Number: b.Attempt}, `{}`)
 	v.wantSteps(run, "a failed, b success")
 	v.wantRun(run, "failed", "null", `{"code": "bad", "message": "no", "step": "a"}`)
 }
@@ -942,7 +937,7 @@ func TestLateResults(t *testing.T) {
 	for _, a := range []Attempt{first, stranger, gone} {
 		for name, err := range map[string]error{
 			"complete": v.e.Complete(t.Context(), v.conn, a, []byte(`{}`)),
-			"fail":     v.e.Fail(t.Context(), v.conn, a, &sdk.Error{Code: "x"}, 0),
+			"fail":     v.e.Fail(t.Context(), v.conn, a, &sdk.Error{Code: "x"}),
 		} {
 			if !errors.Is(err, ErrNotYours) {
 				t.Errorf("%s: %v", name, err)
@@ -981,7 +976,7 @@ func TestTextThatPostgresRefuses(t *testing.T) {
 	run := v.run(steps(node("a", ""), node("b", "")))
 	v.complete(v.claim("a"), `{"x": "a\u0000b", "y": "a\\u0000b", "z": "\\\u0000", "\u0000": 1, "u": "a`+"\xff"+`b"}`)
 	wantJSON(t, "the output", v.one(`SELECT output::text FROM steps WHERE run_id = $1 AND path = 'a'`, run), `{"x": "a�b", "y": "a\\u0000b", "z": "\\�", "�": 1, "u": "a�b"}`)
-	v.ok(v.e.Fail(t.Context(), v.conn, v.claim("b"), &sdk.Error{Code: "x", Message: "a\x00b\xffc"}, 0))
+	v.ok(v.e.Fail(t.Context(), v.conn, v.claim("b"), &sdk.Error{Code: "x", Message: "a\x00b\xffc"}))
 	wantJSON(t, "the error", v.stepError(run, "b"), `{"code": "x", "message": "a�b�c", "retryable": false}`)
 }
 
