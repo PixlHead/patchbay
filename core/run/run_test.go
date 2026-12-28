@@ -602,6 +602,53 @@ func TestWrongOutput(t *testing.T) {
 	v.wantRun(run, "failed", "null", failure)
 }
 
+// An expression may give 5,000 lists inside each other, and the definition can have more
+// around it. JSON is written up to 10,000 deep. What is deeper fails the step or the output,
+// and not the transaction: the reaper would then fail for all other runs too.
+func TestListsNestedTooDeeply(t *testing.T) {
+	v := newEnv(t)
+	nested := func(n int, in string) string { return strings.Repeat("[", n) + in + strings.Repeat("]", n) }
+	given := `{"x": ` + nested(4900, "1") + `}`
+	around := func(n int) string { return nested(n, `"${steps.a.output.x}"`) }
+
+	// The object of the input and the one of with count too.
+	run := v.run(steps(node("a", ""), node("b", `"with": {"x": `+around(5098)+`}`)) + `, "output": ` + around(5100))
+	v.complete(v.claim("a"), given)
+	v.complete(v.claim("b"), `{}`)
+	v.wantSteps(run, "a success, b success")
+	if got := v.one(`SELECT status || ' ' || length(output::text) FROM runs WHERE id = $1`, run); got != "success 20001" {
+		t.Errorf("as deep as it can be: %s", got)
+	}
+
+	const input = `{"code": "bad_expression", "message": "with: cannot be written as JSON: exceeded max depth", "step": "b"}`
+	run = v.run(steps(node("a", ""), node("b", `"with": {"x": `+around(5099)+`}`)))
+	v.complete(v.claim("a"), given)
+	v.wantRun(run, "failed", "null", input)
+	v.wantEvents(run, "run.created", "scope.opened", "step.queued a", "step.claimed a", "step.succeeded a", "step.failed b", "scope.failed", "run.failed")
+
+	run = v.run(steps(node("a", "")) + `, "output": ` + around(5101) + onFailure(node("tell", `"with": {"code": "${run.error.code}"}`)))
+	v.complete(v.claim("a"), given)
+	wantJSON(t, "tell", v.stepInput(run, "@on_failure/tell"), `{"with": {"code": "bad_expression"}}`)
+	v.complete(v.claim("@on_failure/tell"), `{}`)
+	v.wantRun(run, "failed", "null", `{"code": "bad_expression", "message": "output: cannot be written as JSON: exceeded max depth", "step": null}`)
+
+	// The reaper takes the last step that b waits for, and one of another run.
+	run = v.run(steps(node("a", ""), node("lost", `"needs": [], "node": "t.unsafe", "on_error": "continue"`), node("b", `"needs": ["a", "lost"], "with": {"x": `+around(5099)+`}`)))
+	v.complete(v.claim("a"), given)
+	v.claim("lost")
+	v.save("other", steps(node("c", "")))
+	other := v.start("other", `{}`)
+	v.claim("c")
+	_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE status = 'running'`)
+	v.ok(err)
+	n, err := reap(t.Context(), v.conn, v.e, time.Minute)
+	if n != 2 || err != nil {
+		t.Errorf("reaped %d steps, error %v", n, err)
+	}
+	v.wantRun(run, "failed", "null", input)
+	v.wantSteps(other, "c queued")
+}
+
 // A run outlives the build that started it.
 func TestAnotherBuild(t *testing.T) {
 	v := newEnv(t)

@@ -244,8 +244,18 @@ func (m *move) resolve(r *definition.Resolver, step *step) (input []byte, wanted
 	if len(step.def.Credentials) > 0 {
 		stored["credentials"] = step.def.Credentials // the names only
 	}
-	input, err = json.Marshal(stored)
+	input, err = written("with", stored)
 	return input, true, err
+}
+
+// written is what expressions gave, as JSON. An expression has a limit on how deep its
+// result is, but the definition can have more lists around it than JSON allows.
+func written(field string, v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, sdk.Fail("bad_expression", "%s: cannot be written as JSON: %w", field, err)
+	}
+	return b, nil
 }
 
 func (m *move) skip(ctx context.Context, s *scope, step *step, reason string) error {
@@ -395,7 +405,7 @@ func (m *move) output(r *definition.Resolver) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(v)
+	return written("output", v)
 }
 
 // finishScope ends a scope, and with it the run if nothing comes after. The run of a top

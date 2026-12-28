@@ -34,4 +34,4 @@ As of 28 December 2026. Each session writes its own report in `docs/status/` and
 
 **Review of session 2 of M3:** [2026-12-27-m3-session-2.md](reviews/2026-12-27-m3-session-2.md). Four findings, all fixed. The owner has also decided that a failed run names the step that caused the failure, and that is built.
 
-**Review and stress test of everything so far:** [2026-12-28.md](reviews/2026-12-28.md). Three new errors, none fixed yet, and all need unusual input. Number 1 (one run can stop the reaper) should be fixed before session 4, and number 2 (no limit on error messages) belongs in session 3.
+**Review and stress test of everything so far:** [2026-12-28.md](reviews/2026-12-28.md). Three new errors, and all need unusual input. Number 1 (one run can stop the reaper) is fixed. Number 2 (no limit on error messages) belongs in session 3. Number 3 (the limit on work does not cover the input schema) is open and matters more from M5 on.

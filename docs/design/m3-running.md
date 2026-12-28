@@ -212,7 +212,7 @@ What 50 million units allow:
 Three things were added, two while building it and the last after [the review of session 2](../reviews/2026-12-27-m3-session-2.md):
 
 - **Joining texts with `+` has a price too.** Expr charges only for what is added, but copies the whole text each time.
-- **A value may be nested 5,000 levels deep at most.** An expression can build far more with little work, and Postgres refuses to store 20,000. That would have failed the whole transaction and not the step.
+- **A value may be nested 5,000 levels deep at most.** An expression can build far more with little work, and Postgres refuses to store 20,000. That would have failed the whole transaction and not the step. The definition can have more lists around that value. If a step's input or the run's output is more than 10,000 deep in all, which JSON does not allow, it fails with `bad_expression` too.
 - **A text used as a name has a price too,** 1 unit for each 16 bytes: in `x[name]`, `get`, `name in x`, `{(name): 1}`, `fromPairs` and `merge`, and as the result of the body of `groupBy` and `sortBy`. Looking a name up reads all of it. A number with so many digits that Expr cannot count with it is priced as a text as well.
 
 ## The worker loop
