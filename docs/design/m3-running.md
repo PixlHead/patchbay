@@ -101,7 +101,7 @@ This is about a step with `on_error: fail`, which is the default.
 
 - Pending steps are skipped, and queued ones stop (`StopQueuedSteps`). A queued step that never ran is skipped. One that was waiting for another attempt has failed, with the error it has.
 - **Running steps finish,** and their output is kept. Stopping an `unsafe` node halfway would leave nobody sure of what it did.
-- When none is left, the top scope fails. Its error holds the code, the message and the path of the step. If two steps failed, it is the one that comes first in the definition.
+- When none is left, the top scope fails. Its error holds the code, the message and the path of the step. If several steps failed, it is the one that caused the failure: the first whose `step.failed` is in the log. A step that was stopped while it waited for another attempt comes after it. The owner decided this on 28 December 2026. Before, it was the one that comes first in the definition.
 - If there is an `on_failure` block, it opens as the scope `@on_failure`, in the same transaction. When it has ended, the run fails with the original error, even if a step of `on_failure` failed too.
 
 ### The end of a run

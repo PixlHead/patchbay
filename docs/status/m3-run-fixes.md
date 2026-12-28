@@ -23,6 +23,15 @@ Looking for other places turned up five. All are fixed and tested.
 | An output with thousands of numbers such as `1e131071` | 81 KB. Postgres stores it, but cannot give it back with all digits, so the step stayed `running` |
 | An output with bytes that are not UTF-8 | The `sdk` lets them through in a `json.RawMessage`, and Postgres refuses them. They are now replaced with `�`, as the design already said |
 
+## Which step a failed run names
+
+The owner decided on 28 December 2026: the step that caused the failure. Before, it was the first failed step in the definition, which could be one that was only waiting for another attempt.
+
+- **How it is found:** by the first `step.failed` in the log, read with `RunHistory` once, when the scope ends. The rows of the steps cannot tell the two apart. Nothing under `spec/` had to change.
+- **Several steps lost with one worker** fail at the same moment. The run then names the first by path.
+- **If that month of the log was dropped,** the run names the first failed step in the definition, as before.
+- `run.failed_step` and `run.error` in `on_failure`, the error of the run and the event `run.failed` all follow this. So will the pings of session 4.
+
 ## Why finding 2 is solved in `core/run`
 
 - **The `sdk` knows nothing of the database,** and the filter for secrets still changes the output after it. `Complete` is the last place before the database.
@@ -43,7 +52,7 @@ On Go 1.27.5 and an installed Postgres 16.16, in the session's own container.
 | `TestStormOfCancels`, about 100 times | **Failed once.** See below |
 | `FuzzValue` for 15 seconds | No failure |
 | `go mod tidy -diff` in all seven modules | No difference |
-| 32 breaks of the changed code, one at a time | All caught. The first tests missed three, so cases were added |
+| 35 breaks of the changed code, one at a time | All caught. The first tests missed three, so cases were added |
 | `make generate-check` | **Not run:** there is no Docker daemon. No SQL and no generated code changed |
 | CI | **Not run:** it runs on pull requests and `master` only |
 
@@ -62,9 +71,8 @@ It did not happen again in 86 more runs, some of them under load. How many steps
 
 ## Not done
 
-- The suggestion of the review on which step a failed run names.
 - The 13 open findings of [the review of 25 December](../reviews/2026-12-25.md).
 
 ## Open questions
 
-**Which step should a failed run name?** If `b` fails while an earlier step `a` waits for another attempt, the run names `a` today. The review suggests naming the first step that failed by itself. This needs an answer before session 4, which sends the pings.
+None.

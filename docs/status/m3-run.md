@@ -54,7 +54,7 @@ No dependency is new, and nothing under `spec/` changed.
 The design does not say these. Each can be changed easily.
 
 - **A wrong `output` fails the top scope too,** though all its steps went well. Its error is where `on_failure` reads `run.error` from. `run.failed_step` is null then.
-- **A step that was waiting for another attempt counts as failed** when its scope fails, as the note says. So if it comes first in the definition, the run names it and not the step that caused the failure.
+- **A step that was waiting for another attempt counts as failed** when its scope fails, as the note says. So if it comes first in the definition, the run names it and not the step that caused the failure. **Changed on 28 December 2026:** the run names the step that caused it, see [m3-run-fixes.md](m3-run-fixes.md).
 - **`step.canceled` has no `attempt`** when the engine closes a step that was not running, because `CancelOpenSteps` does not return it. The worker's own `step.canceled` has it.
 - **`scope.opened` lists the ids of its steps** in `steps`.
 - **A definition that a later build cannot read** fails the next step with `unknown_node`, or the output with `bad_expression`.

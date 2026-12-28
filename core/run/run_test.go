@@ -465,10 +465,19 @@ func TestAFailureBesideOtherSteps(t *testing.T) {
 	v.wantEvents(run, "run.created", "scope.opened", "step.queued again", "step.queued slow", "step.queued breaks", "step.queued never", "step.queued tries",
 		"step.claimed again", "step.claimed slow", "step.claimed breaks", "step.requeued again", "step.failed breaks", "step.skipped after", "step.failed again", "step.skipped never", "step.skipped tries",
 		"step.succeeded slow", "scope.failed", "scope.opened", "step.queued @on_failure/tell")
-	// Of two failed steps the run names the one that comes first in the definition.
-	wantJSON(t, "tell", v.stepInput(run, "@on_failure/tell"), `{"with": {"slow": 1, "step": "again"}}`)
+	// The run names the step that caused the failure, and not the one that it stopped.
+	wantJSON(t, "tell", v.stepInput(run, "@on_failure/tell"), `{"with": {"slow": 1, "step": "breaks"}}`)
 	v.complete(v.claim("@on_failure/tell"), `{}`)
-	v.wantRun(run, "failed", "null", `{"code": "later", "message": "later happened", "step": "again"}`)
+	v.wantRun(run, "failed", "null", `{"code": "bad", "message": "bad happened", "step": "breaks"}`)
+
+	// Of two that failed by themselves it is the one that failed first. One that may fail does not count.
+	run = v.run(steps(node("second", `"needs": []`), node("may", `"needs": [], "on_error": "continue"`), node("first", `"needs": []`), node("third", `"needs": []`)))
+	second, may, first, third := v.claim("second"), v.claim("may"), v.claim("first"), v.claim("third")
+	v.fail(may, "allowed")
+	v.fail(first, "one")
+	v.fail(second, "two")
+	v.fail(third, "three")
+	v.wantRun(run, "failed", "null", `{"code": "one", "message": "one happened", "step": "first"}`)
 
 	// A step that would be tried again fails for good when its scope has failed in the meantime.
 	run = v.run(steps(node("breaks", `"needs": []`), node("tries", `"needs": [], "retry": {"max_attempts": 5}`)))
