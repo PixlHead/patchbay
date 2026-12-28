@@ -88,7 +88,6 @@ func (r *reach) env() types.Map {
 type stepNames struct {
 	ids   []string
 	named map[*ast.IdentifierNode]bool // each "steps" that is followed by a name
-	bare  bool                         // "steps" or "$env" used in any other way
 }
 
 func (s *stepNames) Visit(n *ast.Node) {

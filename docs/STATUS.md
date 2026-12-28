@@ -1,6 +1,6 @@
 # Status
 
-As of 27 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 28 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
 **Where things stand:** M0, M1 and M2 are done. The engine has the nodes `ssh.exec` and `discord.send_message`. It can check and save workflows and store credentials. It can start a run (`engine run`) and cancel one (`engine cancel`), but nothing carries out the steps yet, so a run waits. That is the rest of M3, of which sessions 1 and 2 of 4 are done.
 
@@ -30,6 +30,8 @@ As of 27 December 2026. Each session writes its own report in `docs/status/` and
 
 **Next:** session 3 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: `core/worker` and `engine worker`. It brings the pool of pgx and its dependencies.
 
-**Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7 and 18 to 21 are fixed. The rest are open, and none of them blocks M3.
+**Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 4 to 7, 17 (in part) and 18 to 22 are fixed. The rest are open, and none of them blocks M3.
 
 **Review of session 2 of M3:** [2026-12-27-m3-session-2.md](reviews/2026-12-27-m3-session-2.md). Four findings, all fixed. The owner has also decided that a failed run names the step that caused the failure, and that is built.
+
+**Review and stress test of everything so far:** [2026-12-28.md](reviews/2026-12-28.md). Three new errors, and all need unusual input. Number 1 (one run can stop the reaper) is fixed. Number 2 (no limit on error messages) belongs in session 3. Number 3 (the limit on work does not cover the input schema) is open and matters more from M5 on.

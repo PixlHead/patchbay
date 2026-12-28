@@ -9,10 +9,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PixlHead/patchbay/sdk"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
-
-	"github.com/PixlHead/patchbay/sdk"
 )
 
 // readKey reads the private key. Its errors quote nothing from the credential.
