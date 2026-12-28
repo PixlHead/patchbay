@@ -30,7 +30,8 @@ func (c *checker) add(path, field, rule, format string, args ...any) {
 // checkRules is the second stage: the seven rules in milestone M1 of the plan. It
 // also checks what the schema's own descriptions leave to the engine: that tool
 // names are unique within an agent, that only admin may approve, that a schedule
-// has a next slot, that no two webhooks share a route, that a wait ends at a time, and that a JSON Schema is a sound one.
+// has a next slot, that no two webhooks share a route, that a wait ends at a time, and
+// that a JSON Schema is a sound one.
 func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 	c := &checker{nodes: nodes, inside: map[string]string{}}
 	c.findNested(w.Steps, "")

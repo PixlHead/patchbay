@@ -18,11 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
-
 	node "github.com/PixlHead/patchbay/nodes/ssh"
 	"github.com/PixlHead/patchbay/sdk/sdktest"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 const limit = 256 << 10 // of each stream

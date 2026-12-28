@@ -11,9 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"github.com/PixlHead/patchbay/sdk"
+	"golang.org/x/crypto/ssh"
 )
 
 //go:embed manifest.json
