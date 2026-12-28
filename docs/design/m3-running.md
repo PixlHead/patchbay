@@ -223,13 +223,17 @@ One process has one loop, some slots (10 unless set) and one id, new at each sta
 2. **Wait** when there is nothing to claim, until `step_queued` arrives or 2 seconds pass. The worker starts listening before its first claim, so nothing slips in between. A retry sends no notification when its delay ends, so it can start up to 2 seconds late.
 3. **Run** the node as [the M2 note](node-interface.md) describes: read the credentials, count the time limit from the claim on the worker's own clock, and store log lines in batches.
 4. **Heartbeat** every 5 seconds for each step, on its own timer. If a cancel was requested, or there is no row, stop the node.
-5. **Report** as above, after the last log lines are stored. If the database cannot be reached, keep trying, with the heartbeat still going. An output that cannot be stored is no such case: `Complete` fails the step with `bad_output` itself and returns no error.
+5. **Report** as above, after the last log lines are stored. If the database cannot be reached, keep trying, with the heartbeat still going. An output that cannot be stored is no such case: `Complete` fails the step with `bad_output` itself and returns no error. If the database is there and refuses a report five times, the worker gives up and the step counts as lost.
 
 **Connections.** One to listen, and a pool of 10 for everything else, however many slots there are. No connection is held while a node runs. My throwaway engine used three per slot and soon hit the server's limit of 100.
 
-**Retries.** The worker computes the delay from the definition: `initial_delay` times `factor` for each earlier failure, at most `max_delay`. With `jitter` it is cut to a random share between 50 and 100 percent. Attempts lost to a dead worker do not count.
+**Retries.** `Fail` in `core/run` computes the delay from the definition, because the worker does not have it: `initial_delay` times `factor` for each earlier failure, at most `max_delay`. With `jitter` it is cut to a random share between 50 and 100 percent. Attempts lost to a dead worker do not count.
 
-**A worker that cannot reach the database** stops its nodes 20 seconds after the last heartbeat that got through. Nodes get 10 seconds to stop, so they are gone when the step counts as lost, after 30. A node that ignores this can still run on. Only its result is sure to be dropped.
+**A worker that cannot reach the database** stops its nodes 20 seconds after the last heartbeat that got through. Nodes get 10 seconds to stop, so they are gone when the step counts as lost, after 30. A node that ignores this can still run on. Only its result is sure to be dropped. If the node returned an output all the same, the worker goes on trying to report it. Otherwise it reports nothing and lets the step count as lost, so that D13 decides what happens next.
+
+**Upkeep.** Every worker calls `EnsureEventPartitions` when it starts and once a day. Otherwise one that runs for more than three months could store nothing any more. The plan has this in M10.
+
+**An error's message** is cut after 16 KiB, in `core/run` and after the filter for secrets. Without a limit, Postgres could refuse it and the step would never end.
 
 ### Lost workers and time limits
 
@@ -338,7 +342,7 @@ Four, in this order, each on its own branch and merged before the next. The firs
 | 1 | The patch, `make generate`, and the tests in its plan. Resolving expressions: `now()`, the table of values, manifest defaults, the check against `params`, the two error codes | Every statement passes its plan. `now()` equals the database's time with the machine in another time zone |
 | 2 | First a proposal for a time limit on expressions, which the owner decides on (asked for on 25 December 2026, see [the report of session 1](../status/m3-expressions.md#decided-by-the-owner)). Then `core/run`: starting, advancing, failing, `on_failure`, the output, cancelling, the first policy. `engine run` and `engine cancel` | The sequences above come out exactly, with a test that plays the worker. A storm of cancels leaves nothing open |
 | 3 | `core/worker`: the loop, heartbeat, time limits, retries, credentials, the filter on results, log batches. `engine worker` | The minimal example, two parallel steps, 300 steps, and cancelling |
-| 4 | The reaper, `ExpireOverdueSteps`, the pings and their check on `attempts`, `engine serve`, stopping | Killed worker processes, late results, stopping and starting again. Then the whole "Done when" list of M3 |
+| 4 | The reaper, `ExpireOverdueSteps`, the pings and their check on `attempts`, `engine serve`. Stopping came with session 3, but for the tests that kill processes | Killed worker processes, late results, stopping and starting again. Then the whole "Done when" list of M3 |
 
 - **The end-to-end tests live in `cmd/engine`,** with the tag `testkit`, because `core` may import no node module. They start real processes and kill them.
 - **The minimal example uses `discord.send_message`.** The test runs it with that node replaced by `testkit.echo`, which is how I read "with testkit nodes".
