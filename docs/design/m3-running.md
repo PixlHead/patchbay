@@ -64,7 +64,7 @@ Before it starts a run, the engine calls `InsertPolicyVersion` with version 1 an
 
 `{}` has no rule, so **no node needs approval before M6, not even `ssh.exec`.** M6 must keep reading `{}` this way, or add a version 2, because versions never change and old runs point to this one.
 
-**Decide again before M5 starts.** In M3 and M4 a person starts every run. From M5 on, schedules and webhooks start them, and M5 comes before M6. A workflow with `ssh.exec` would then run with nobody watching. One way out is to refuse nodes that declare a capability in triggered runs until M6.
+**Runs that a trigger starts follow the same rule.** From M5 on, schedules and webhooks start runs too, and M5 comes before M6. The owner decided on 29 December 2026 that these runs may use every node, also those with capabilities such as `ssh.exec`: whoever puts one behind a trigger is responsible for it. So M5 refuses nothing because of a capability. `require_approval` is still refused until M6, in every run, because its author asked for a person.
 
 ## Starting a run
 
@@ -263,7 +263,7 @@ The outbox row is written with the change it announces, so neither exists withou
 - A ping names the workflow, the run, the step and the error code. It also has the first 300 characters of the message, with mentions such as `@everyone` switched off.
 - A failed send is tried again after 10 seconds, then twice as long each time, at most 1 hour, 10 times in all. The other pings then wait for the next look, 5 seconds later, because Discord limits how many it takes.
 - A run's ping is sent when the run ends, so after `on_failure`, and after steps that were still running when it failed. With a slow step that can be long after the failure.
-- **A late report is ignored.** `MarkNotificationSent` and `MarkNotificationFailed` also check `attempts`, as a step's statements do, and return no row when another process has taken the ping since. Then no event is written. The owner approved this on 25 December 2026. It is not in the patch: session 4 changed both statements and their tests.
+- **A late report is ignored.** `MarkNotificationSent` and `MarkNotificationFailed` also check `attempts`, as a step's statements do, and return no row when another process has taken the ping since. Then no event is written. They check `status` too, so that a report that is stored twice, because the answer to the first got lost, writes one event. The owner approved the first on 25 December 2026 and the second on 29 December. It is not in the patch: session 4 changed both statements and their tests.
 - Without `PATCHBAY_PING_CREDENTIAL`, `serve` says so at the start and sends nothing. The rows wait, and go out once it is set. The same goes for a credential that cannot be read, and no attempt is used up meanwhile.
 
 ## The commands
@@ -365,7 +365,6 @@ Four, in this order, each on its own branch and merged before the next. The firs
 
 - **M4:** `ListStepsInScope` reads every output of the scope each time a step ends. 300 small steps took about 1 second in all with 12 slots. Large outputs would be slower.
 - **M4:** `StopQueuedSteps` leaves waiting steps alone. When containers and approvals exist, a failed scope must close those as well.
-- **M5:** whether triggered runs may use nodes with capabilities before there are approvals. See [the first policy](#the-first-policy).
 - **M5:** a queued run needs an event `run.started`. The end of a run must call `NextQueuedRun`, also when it was cancelled.
 - **M5:** cancelling a run that is still queued. The owner decided on 25 December 2026 that `FinishRun` then also accepts a queued run, but only with the status `canceled`. `RequestCancel` and `FinishRun` must share one transaction, or the run could start in between. Such a run has no `started_at`. Until this is built, a cancelled queued run cannot be ended and can still start.
 - **M6:** `CancelPendingApprovals` returns nothing, so its events cannot be written.

@@ -30,7 +30,9 @@ As of 29 December 2026. Each session writes its own report in `docs/status/` and
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** M4, containers. [The design of M3](design/m3-running.md#left-for-later) lists two things for it. Before M5 the owner has to decide whether triggered runs may use nodes with capabilities while there are no approvals.
+**Next:** M4, containers. [The design of M3](design/m3-running.md#left-for-later) lists two things for it.
+
+**Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 3 to 7, 17 (in part) and 18 to 22 are fixed. The rest are open, and none of them blocks M3.
 

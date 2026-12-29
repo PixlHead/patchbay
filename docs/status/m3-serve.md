@@ -1,6 +1,6 @@
 # M3 session 4: lost workers, pings and `engine serve`
 
-As of 29 December 2026, on branch `claude/lucid-wozniak-wqfpy5`, from `master` at `7ea4dae`. This is the last of the four sessions in [the design of M3](../design/m3-running.md#the-sessions). **Every item on M3's "Done when" list passes.** One small question about `spec/` is [below](#open-questions).
+As of 29 December 2026, on branch `claude/lucid-wozniak-wqfpy5`, from `master` at `7ea4dae`. This is the last of the four sessions in [the design of M3](../design/m3-running.md#the-sessions). **Every item on M3's "Done when" list passes.**
 
 ## What was built
 
@@ -13,6 +13,8 @@ As of 29 December 2026, on branch `claude/lucid-wozniak-wqfpy5`, from `master` a
 ## The change under `spec/`
 
 `MarkNotificationSent` and `MarkNotificationFailed` also check `attempts`, as approved, with their tests in the same commit (`b5f6abb`). They now return a row, so that a late report can be told apart. The row has the run, and for a failed attempt also the status, because the event needs both.
+
+After the report the owner also approved a check of `status`, see [below](#open-questions). It is a commit of its own, again with its tests.
 
 `spec/checks/db_test.py` calls the two statements, so it changed as well. Nothing else under `spec/` did.
 
@@ -54,7 +56,7 @@ On Go 1.27.5 and an installed Postgres 16.16, in the session's own container.
 | The race detector on `core/run`, `core/worker` and `core/upkeep` | Pass |
 | `TestProcesses` twice at once, beside other tests | Pass |
 | `core/upkeep` 18 times with the race detector, three at a time | Pass. An earlier round failed 8 times of 16, see below |
-| `spec/checks/db_test.py`, on a second server | Pass, 205 checks |
+| `spec/checks/db_test.py`, on a second server | Pass, 207 checks |
 | The generated code against the SQL, with sqlc 1.32.0 built from source | Matches |
 | 40 breaks of the new code, one at a time in a scratch copy | All caught |
 | By hand: the normal binary and a fake Discord. A run fails while no credential is set, and the ping goes out after a restart with one | Works |
@@ -74,5 +76,7 @@ There is no new dependency.
 
 ## Open questions
 
-1. **May the two ping statements also check `status = 'pending'`?** If the connection breaks at the very moment a report is stored, the engine cannot know that it was, and stores it again. The log then has `notification.sent` twice for one ping. Nothing else goes wrong, and it is very unlikely. One more condition in each statement would prevent it. It is not part of what was approved, so I left it out.
-2. **For M5, as before:** may runs that a trigger started use nodes with capabilities before there are approvals?
+None. The owner answered both on 29 December 2026:
+
+1. **The two ping statements may also check `status = 'pending'`.** Built. Without it, a connection that broke at the very moment a report was stored could put `notification.sent` into the log twice.
+2. **Runs that a trigger starts may use every node,** also those with capabilities, before there are approvals. That is up to whoever sets up the trigger. It is written down in [the design](../design/m3-running.md#the-first-policy) for M5.
