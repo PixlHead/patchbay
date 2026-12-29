@@ -53,9 +53,9 @@ type ClaimedPing struct {
 	Number int32 // of the attempt
 }
 
-// ErrPingTaken means that another process has taken the ping since, so what became of this
-// attempt does not matter any more.
-var ErrPingTaken = errors.New("another process has taken the ping")
+// ErrPingTaken means that a report on a ping changed nothing: another process has taken the
+// ping since, or the same report was stored already and only the answer was lost.
+var ErrPingTaken = errors.New("another process has taken the ping, or this is stored already")
 
 // ClaimPing takes the oldest ping that is due, or returns nil if there is none. When the
 // lease is over and nobody has said what became of it, the ping is due again.

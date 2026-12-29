@@ -807,12 +807,12 @@ WHERE n.id = due.id
 RETURNING n.id, n.kind, n.channel, n.payload, n.attempts;
 
 -- name: MarkNotificationSent :one
--- No row: another sender has taken the ping since, and what became of this attempt no
--- longer matters.
+-- No row: another sender has taken the ping since, or what became of it is stored already,
+-- because the connection broke just after the first report. Write no event then.
 -- $1 notification id, $2 attempts, as ClaimNotifications returned it
 UPDATE notifications
 SET status = 'sent', sent_at = now(), last_error = NULL
-WHERE id = $1 AND attempts = $2
+WHERE id = $1 AND attempts = $2 AND status = 'pending'
 RETURNING run_id;
 
 -- name: MarkNotificationFailed :one
@@ -823,7 +823,7 @@ UPDATE notifications
 SET last_error      = $2,
     status          = CASE WHEN attempts >= $4::int THEN 'failed' ELSE 'pending' END,
     next_attempt_at = now() + $3::interval
-WHERE id = $1 AND attempts = $5
+WHERE id = $1 AND attempts = $5 AND status = 'pending'
 RETURNING status, run_id;
 
 

@@ -1843,7 +1843,7 @@ UPDATE notifications
 SET last_error      = $2,
     status          = CASE WHEN attempts >= $4::int THEN 'failed' ELSE 'pending' END,
     next_attempt_at = now() + $3::interval
-WHERE id = $1 AND attempts = $5
+WHERE id = $1 AND attempts = $5 AND status = 'pending'
 RETURNING status, run_id
 `
 
@@ -1879,7 +1879,7 @@ func (q *Queries) MarkNotificationFailed(ctx context.Context, arg MarkNotificati
 const markNotificationSent = `-- name: MarkNotificationSent :one
 UPDATE notifications
 SET status = 'sent', sent_at = now(), last_error = NULL
-WHERE id = $1 AND attempts = $2
+WHERE id = $1 AND attempts = $2 AND status = 'pending'
 RETURNING run_id
 `
 
@@ -1888,8 +1888,8 @@ type MarkNotificationSentParams struct {
 	Attempts int32
 }
 
-// No row: another sender has taken the ping since, and what became of this attempt no
-// longer matters.
+// No row: another sender has taken the ping since, or what became of it is stored already,
+// because the connection broke just after the first report. Write no event then.
 // $1 notification id, $2 attempts, as ClaimNotifications returned it
 func (q *Queries) MarkNotificationSent(ctx context.Context, arg MarkNotificationSentParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, markNotificationSent, arg.ID, arg.Attempts)

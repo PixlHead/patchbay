@@ -1011,20 +1011,25 @@ async def t_notifications(e):
     first = sorted(ids_a)[0]
     sent = await q(e, "MarkNotificationSent", first, 1)
     check("a sent ping gives its row", sent is not None)
+
+    async def report_changes_nothing(id, attempt):
+        before = await e.fetchrow("SELECT * FROM notifications WHERE id=$1", id)
+        rows = [await q(e, "MarkNotificationSent", id, attempt),
+                await q(e, "MarkNotificationFailed", id, "late", timedelta(0), 1, attempt)]
+        return rows == [None, None] and await e.fetchrow("SELECT * FROM notifications WHERE id=$1", id) == before
+
+    check("a second report on a sent ping changes nothing", await report_changes_nothing(first, 1))
     second = sorted(ids_a)[1]
     failed = await q(e, "MarkNotificationFailed", second, "discord 503", timedelta(0), 3, 1)
     check("a failed attempt that is not the last leaves it pending", failed["status"] == "pending")
     again = await q(e, "ClaimNotifications", 10, timedelta(minutes=1))
     check("a failed send comes back for another try; a sent one does not",
           [r["id"] for r in again] == [second] and again[0]["attempts"] == 2)
-    before = await e.fetchrow("SELECT * FROM notifications WHERE id=$1", second)
-    late = [await q(e, "MarkNotificationSent", second, 1),
-            await q(e, "MarkNotificationFailed", second, "late", timedelta(0), 1, 1)]
-    check("a late report from the attempt before changes nothing",
-          late == [None, None] and await e.fetchrow("SELECT * FROM notifications WHERE id=$1", second) == before)
+    check("a late report from the attempt before changes nothing", await report_changes_nothing(second, 1))
     await q(e, "MarkNotificationFailed", second, "discord 503", timedelta(0), 3, 2)
     await q(e, "ClaimNotifications", 10, timedelta(minutes=1))
     last = await q(e, "MarkNotificationFailed", second, "discord 503", timedelta(0), 3, 3)
+    check("a second report on a ping that was given up changes nothing", await report_changes_nothing(second, 3))
     check("after the last attempt it is marked failed and left alone",
           last["status"] == "failed" and await e.fetchval("SELECT status FROM notifications WHERE id=$1", second) == "failed"
           and len(await q(e, "ClaimNotifications", 10, timedelta(0))) == 0)

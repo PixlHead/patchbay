@@ -85,6 +85,10 @@ func TestPingIsSent(t *testing.T) {
 		t.Errorf("it was handed out twice: %+v, %v", again, err)
 	}
 	v.ok(PingSent(t.Context(), v.conn, p))
+	// The answer to the first report can get lost, so the sender reports again.
+	if err := PingSent(t.Context(), v.conn, p); !errors.Is(err, ErrPingTaken) {
+		t.Errorf("a second report: %v", err)
+	}
 	v.due()
 	if again, err := ClaimPing(t.Context(), v.conn, time.Minute); again != nil || err != nil {
 		t.Errorf("a sent ping was handed out: %+v, %v", again, err)
@@ -99,11 +103,11 @@ func TestPingIsSent(t *testing.T) {
 func TestPingIsGivenUp(t *testing.T) {
 	v := newEnv(t)
 	run := v.outbox()
-	var id int64
+	var last *ClaimedPing
 	for i, delay := range []int{10, 20, 40, 80, 160, 320, 640, 1280, 2560, 0} {
 		v.wantPingEvents("")
 		p := v.claimPing(int32(i + 1))
-		id = p.ID
+		last = p
 		givenUp, err := PingFailed(t.Context(), v.conn, p, "Discord answered\x00 503 "+strings.Repeat("x", 2000))
 		if err != nil || givenUp != (i == 9) {
 			t.Fatalf("attempt %d: given up %v, %v", i+1, givenUp, err)
@@ -116,10 +120,13 @@ func TestPingIsGivenUp(t *testing.T) {
 		}
 		v.due()
 	}
+	if _, err := PingFailed(t.Context(), v.conn, last, "again"); !errors.Is(err, ErrPingTaken) {
+		t.Errorf("a second report: %v", err)
+	}
 	if p, err := ClaimPing(t.Context(), v.conn, time.Minute); p != nil || err != nil {
 		t.Errorf("a ping that was given up was handed out: %+v, %v", p, err)
 	}
-	v.wantPingEvents(fmt.Sprintf(`notification.failed engine - {"kind": "run_failed", "run_id": %q, "notification_id": %d}`, run, id))
+	v.wantPingEvents(fmt.Sprintf(`notification.failed engine - {"kind": "run_failed", "run_id": %q, "notification_id": %d}`, run, last.ID))
 	if got := v.one(`SELECT status || ' ' || length(last_error) || ' ' || starts_with(last_error, E'Discord answered\uFFFD 503 xxx') FROM notifications`); got != "failed 1030 true" {
 		t.Errorf("the ping is %s", got)
 	}

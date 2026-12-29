@@ -616,6 +616,18 @@ func TestNotifications(t *testing.T) {
 		e.check("claimed rows are not handed out again while leased", len(leased) == 0, leased)
 		_, err := e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: idsA[0], Attempts: 1})
 		e.check("a sent ping gives its row", err == nil, err)
+		row := func(id int64) string {
+			return val[string](e, e.conn, `SELECT n::text FROM notifications n WHERE id = $1`, id)
+		}
+		report := func(id int64, attempt int32) (sent, failed error) {
+			_, sent = e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: id, Attempts: attempt})
+			_, failed = e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: id, LastError: text("late"), Column3: span(0), Column4: 1, Attempts: attempt})
+			return sent, failed
+		}
+		before := row(idsA[0])
+		sent, failed := report(idsA[0], 1)
+		e.check("a second report on a sent ping changes nothing",
+			errors.Is(sent, pgx.ErrNoRows) && errors.Is(failed, pgx.ErrNoRows) && row(idsA[0]) == before, sent, failed, row(idsA[0]))
 		second := idsA[1]
 		fail := func(attempt int32) string {
 			return must(e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("discord 503"), Column3: span(0), Column4: 3, Attempts: attempt})).Status
@@ -625,17 +637,17 @@ func TestNotifications(t *testing.T) {
 		again, tries := claim(e.q, 10, time.Minute)
 		e.check("a failed send comes back for another try; a sent one does not",
 			slices.Equal(again, []int64{second}) && tries[0] == 2, again, tries)
-		row := func() string {
-			return val[string](e, e.conn, `SELECT n::text FROM notifications n WHERE id = $1`, second)
-		}
-		before := row()
-		_, lateSent := e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: second, Attempts: 1})
-		_, lateFailed := e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("late"), Column3: span(0), Column4: 1, Attempts: 1})
+		before = row(second)
+		sent, failed = report(second, 1)
 		e.check("a late report from the attempt before changes nothing",
-			errors.Is(lateSent, pgx.ErrNoRows) && errors.Is(lateFailed, pgx.ErrNoRows) && row() == before, lateSent, lateFailed, row())
+			errors.Is(sent, pgx.ErrNoRows) && errors.Is(failed, pgx.ErrNoRows) && row(second) == before, sent, failed, row(second))
 		fail(2)
 		claim(e.q, 10, time.Minute)
 		last := fail(3)
+		before = row(second)
+		sent, failed = report(second, 3)
+		e.check("a second report on a ping that was given up changes nothing",
+			errors.Is(sent, pgx.ErrNoRows) && errors.Is(failed, pgx.ErrNoRows) && row(second) == before, sent, failed, row(second))
 		left, _ := claim(e.q, 10, 0)
 		e.check("after the last attempt it is marked failed and left alone", last == "failed" &&
 			val[string](e, e.conn, `SELECT status FROM notifications WHERE id = $1`, second) == "failed" && len(left) == 0, left)
