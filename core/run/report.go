@@ -2,15 +2,12 @@ package run
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +28,9 @@ type Attempt struct {
 	Number    int32
 	Restarts  int32 // how many of the attempts before were lost with their worker
 }
+
+// Key is the idempotency key, the same for every attempt at the step.
+func (a Attempt) Key() string { return a.Run.String() + "/" + a.Path }
 
 // ErrNotYours means that the step was taken from the worker, which must drop the result.
 var ErrNotYours = errors.New("the step no longer belongs to this worker")
@@ -207,67 +207,6 @@ func (e *Engine) report(ctx context.Context, conn Database, a Attempt, alone boo
 	}
 	return err
 }
-
-// Lost moves the runs along whose steps ReapLostSteps has taken from their workers. It
-// needs all the rows that the statement returned, in the same transaction: what follows
-// from one step depends on the others.
-func (e *Engine) Lost(ctx context.Context, tx pgx.Tx, steps []db.ReapLostStepsRow) error {
-	q := db.New(tx)
-	runs := map[pgtype.UUID][]db.ReapLostStepsRow{}
-	for _, s := range steps {
-		runs[s.RunID] = append(runs[s.RunID], s)
-	}
-	// In a fixed order, so that two reapers do not wait for each other.
-	for _, run := range slices.SortedFunc(maps.Keys(runs), byID) {
-		if err := e.lost(ctx, q, run, runs[run]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// lost is Lost for the steps of one run.
-func (e *Engine) lost(ctx context.Context, q *db.Queries, run pgtype.UUID, steps []db.ReapLostStepsRow) error {
-	m, err := e.open(ctx, q, run, q.ReadRun)
-	if err != nil {
-		return err
-	}
-	if m.row.CancelRequested {
-		// Beginning again would lose the rows. If two transactions want this lock at once,
-		// Postgres ends one of them, and the caller runs it again.
-		if m, err = e.open(ctx, q, run, lockRun(q)); err != nil {
-			return err
-		}
-	}
-	slices.SortFunc(steps, func(a, b db.ReapLostStepsRow) int { return cmp.Compare(a.Path, b.Path) })
-	scopes := map[pgtype.UUID]bool{}
-	for _, s := range steps {
-		scopes[s.ScopeID] = true
-		about := subject{s.ScopeID, s.ID}
-		if err := m.event(ctx, "worker.lost", about, theEngine, data{"path": s.Path, "attempt": s.Attempt, "worker": s.LostWorker.String}); err != nil {
-			return err
-		}
-		kind, d := "step.failed", data{"path": s.Path, "attempt": s.Attempt, "code": "worker_lost"}
-		if s.Status == "queued" {
-			kind, d["delay_ms"] = "step.requeued", 0
-		}
-		if err := m.event(ctx, kind, about, theEngine, d); err != nil {
-			return err
-		}
-	}
-	if m.row.CancelRequested {
-		_, err := m.stop(ctx)
-		return err
-	}
-	for _, scope := range slices.SortedFunc(maps.Keys(scopes), byID) {
-		if err := m.advance(ctx, scope); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func byID(a, b pgtype.UUID) int { return bytes.Compare(a.Bytes[:], b.Bytes[:]) }
 
 // lockRun is LockRun in the form of ReadRun. The two return the same.
 func lockRun(q *db.Queries) func(context.Context, pgtype.UUID) (db.ReadRunRow, error) {

@@ -137,32 +137,10 @@ func (v *env) reap(a Attempt) {
 	v.t.Helper()
 	_, err := v.conn.Exec(v.t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE id = $1`, a.Step)
 	v.ok(err)
-	n, err := reap(v.t.Context(), v.conn, v.e, time.Minute)
+	steps, err := v.e.Reap(v.t.Context(), v.conn, time.Minute)
 	v.ok(err)
-	if n != 1 {
-		v.t.Fatalf("reaped %d steps", n)
-	}
-}
-
-func reap(ctx context.Context, conn Database, e *Engine, silence time.Duration) (n int, err error) {
-	err = reaping(ctx, conn, func(tx pgx.Tx) error {
-		lost, err := db.New(tx).ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: interval(silence), Column2: 3})
-		if err != nil {
-			return err
-		}
-		n = len(lost)
-		return e.Lost(ctx, tx, lost)
-	})
-	return n, err
-}
-
-// reaping runs a transaction of the reaper, and again after a deadlock.
-func reaping(ctx context.Context, conn Database, f func(pgx.Tx) error) error {
-	for retries := 0; ; retries++ {
-		err := pgx.BeginFunc(ctx, conn.(*pgx.Conn), f)
-		if err == nil || !strings.Contains(err.Error(), "40P01") || retries == mostRetries {
-			return err
-		}
+	if len(steps) != 1 {
+		v.t.Fatalf("reaped %d steps", len(steps))
 	}
 }
 
@@ -636,9 +614,9 @@ func TestListsNestedTooDeeply(t *testing.T) {
 	v.claim("c")
 	_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE status = 'running'`)
 	v.ok(err)
-	n, err := reap(t.Context(), v.conn, v.e, time.Minute)
-	if n != 2 || err != nil {
-		t.Errorf("reaped %d steps, error %v", n, err)
+	taken, err := v.e.Reap(t.Context(), v.conn, time.Minute)
+	if len(taken) != 2 || err != nil {
+		t.Errorf("reaped %d steps, error %v", len(taken), err)
 	}
 	v.wantRun(run, "failed", "null", input)
 	v.wantSteps(other, "c queued")
@@ -841,7 +819,7 @@ func TestOrderOfEvents(t *testing.T) {
 		}
 	}
 	backwards(`last_ping = now() - interval '1 hour'`)
-	_, err := reap(t.Context(), v.conn, v.e, time.Minute)
+	_, err := v.e.Reap(t.Context(), v.conn, time.Minute)
 	v.ok(err)
 	backwards(`priority = priority`)
 	// An index on the path would hide a missing sort.
@@ -899,7 +877,7 @@ func TestSeveralLostSteps(t *testing.T) {
 		t.Helper()
 		_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE status = 'running'`)
 		v.ok(err)
-		_, err = reap(t.Context(), v.conn, v.e, time.Minute)
+		_, err = v.e.Reap(t.Context(), v.conn, time.Minute)
 		v.ok(err)
 	}
 	body := steps(node("a", `"needs": [], "node": "t.unsafe"`), node("b", `"needs": []`), node("c", `"needs": [], "node": "t.unsafe"`))
@@ -1089,6 +1067,16 @@ func TestErrorsThatAreNotAboutTheOutput(t *testing.T) {
 	}
 }
 
+// reaping runs a transaction as Reap does, but gives the test all of it.
+func reaping(ctx context.Context, conn *pgx.Conn, f func(pgx.Tx) error) error {
+	for retries := 0; ; retries++ {
+		err := pgx.BeginFunc(ctx, conn, f)
+		if err == nil || !strings.Contains(err.Error(), "40P01") || retries == mostRetries {
+			return err
+		}
+	}
+}
+
 // Two reapers each take one of the last two steps of a cancelled run at the same moment.
 // Whoever is second must see that nothing is running any more, or nobody ends the run.
 func TestTwoReapersInACancelledRun(t *testing.T) {
@@ -1116,7 +1104,7 @@ func TestTwoReapersInACancelledRun(t *testing.T) {
 				if _, err := tx.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE run_id = $1 AND path = $2`, run, path); err != nil {
 					return err
 				}
-				lost, err := db.New(tx).ReapLostSteps(t.Context(), db.ReapLostStepsParams{Column1: interval(time.Minute), Column2: 3})
+				lost, err := lostSteps(t.Context(), db.New(tx), time.Minute)
 				if err != nil {
 					return err
 				}
@@ -1125,7 +1113,7 @@ func TestTwoReapersInACancelledRun(t *testing.T) {
 				}
 				once.Do(taken.Done)
 				taken.Wait()
-				if err := e.Lost(t.Context(), tx, lost); err != nil {
+				if err := e.follow(t.Context(), db.New(tx), lost); err != nil {
 					return err
 				}
 				followed.Add(1)

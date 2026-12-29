@@ -25,9 +25,6 @@ type Claimed struct {
 	input   []byte
 }
 
-// Key is the idempotency key, the same for every attempt.
-func (c *Claimed) Key() string { return c.Run.String() + "/" + c.Path }
-
 // Call returns what the node is called with: its parameters, and the names of its
 // credentials by slot.
 func (c *Claimed) Call() (params []byte, credentials map[string]string, err error) {
