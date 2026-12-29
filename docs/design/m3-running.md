@@ -248,7 +248,7 @@ One process has one loop, some slots (10 unless set) and one id, new at each sta
 
 The 60 seconds are longer than the 30 on purpose, so that a dead worker is recorded as one.
 
-**After the database was away,** every heartbeat is old, though the workers are fine. So the reaper starts only when it has been connected for 30 seconds without a break.
+**After the database was away,** every heartbeat is old, though the workers are fine. So the reaper starts only when it has been connected for 30 seconds without a break. Any error counts as a break. So do more than 20 seconds between two looks on the database's own clock, which is what a machine that was asleep looks like. The time limits wait in the same way, and come after the lost workers in each look.
 
 ### Cancelling
 
@@ -261,10 +261,10 @@ If the node still returns an output, the output counts and the step has succeede
 The outbox row is written with the change it announces, so neither exists without the other. `engine serve` sends the rows itself, because `core` may not import `nodes/discord` (D5).
 
 - A ping names the workflow, the run, the step and the error code. It also has the first 300 characters of the message, with mentions such as `@everyone` switched off.
-- A failed send is tried again after 10 seconds, then twice as long each time, at most 1 hour, 10 times in all.
+- A failed send is tried again after 10 seconds, then twice as long each time, at most 1 hour, 10 times in all. The other pings then wait for the next look, 5 seconds later, because Discord limits how many it takes.
 - A run's ping is sent when the run ends, so after `on_failure`, and after steps that were still running when it failed. With a slow step that can be long after the failure.
-- **A late report is ignored.** `MarkNotificationSent` and `MarkNotificationFailed` also check `attempts`, as a step's statements do, and return no row when another process has taken the ping since. Then no event is written. The owner approved this on 25 December 2026. It is not in the patch: session 4 changes both statements and their tests.
-- Without `PATCHBAY_PING_CREDENTIAL`, `serve` says so at the start and sends nothing. The rows wait, and go out once it is set.
+- **A late report is ignored.** `MarkNotificationSent` and `MarkNotificationFailed` also check `attempts`, as a step's statements do, and return no row when another process has taken the ping since. Then no event is written. The owner approved this on 25 December 2026. It is not in the patch: session 4 changed both statements and their tests.
+- Without `PATCHBAY_PING_CREDENTIAL`, `serve` says so at the start and sends nothing. The rows wait, and go out once it is set. The same goes for a credential that cannot be read, and no attempt is used up meanwhile.
 
 ## The commands
 
