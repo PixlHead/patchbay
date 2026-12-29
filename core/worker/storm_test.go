@@ -7,11 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/PixlHead/patchbay/core/internal/db"
 	"github.com/PixlHead/patchbay/core/testdb"
 	"github.com/PixlHead/patchbay/sdk"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // The database goes away for each worker again and again, at any moment: in a claim, in a
@@ -65,17 +62,10 @@ func TestStormOfOutages(t *testing.T) {
 		})
 	}
 	reaper := testdb.Engine(t, e.cfg)
-	others.Go(func() { // as session 4 of M3 will do it
+	others.Go(func() {
 		for sleep(ctx, 20*time.Millisecond) {
-			err := pgx.BeginFunc(t.Context(), reaper, func(tx pgx.Tx) error {
-				lost, err := db.New(tx).ReapLostSteps(t.Context(), db.ReapLostStepsParams{Column1: pgtype.Interval{Microseconds: 500_000, Valid: true}, Column2: 3})
-				if err != nil {
-					return err
-				}
-				return e.engine.Lost(t.Context(), tx, lost)
-			})
-			if err != nil {
-				t.Logf("the reaper: %v", err) // a deadlock. It tries again
+			if _, err := e.engine.Reap(t.Context(), reaper, 500*time.Millisecond); err != nil {
+				t.Errorf("the reaper: %v", err)
 			}
 		}
 	})

@@ -1,6 +1,7 @@
 package db_test
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -613,20 +614,42 @@ func TestNotifications(t *testing.T) {
 		e.check("two senders take different rows", len(idsA) == 4 && len(idsB) == 2 && !overlap, idsA, idsB)
 		leased, _ := claim(e.q, 10, time.Minute)
 		e.check("claimed rows are not handed out again while leased", len(leased) == 0, leased)
-		done(e.q.MarkNotificationSent(e.ctx, idsA[0]))
-		second := idsA[1]
-		fail := func() {
-			done(e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("discord 503"), Column3: span(0), Column4: 3}))
+		_, err := e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: idsA[0], Attempts: 1})
+		e.check("a sent ping gives its row", err == nil, err)
+		row := func(id int64) string {
+			return val[string](e, e.conn, `SELECT n::text FROM notifications n WHERE id = $1`, id)
 		}
-		fail()
+		report := func(id int64, attempt int32) (sent, failed error) {
+			_, sent = e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: id, Attempts: attempt})
+			_, failed = e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: id, LastError: text("late"), Column3: span(0), Column4: 1, Attempts: attempt})
+			return sent, failed
+		}
+		before := row(idsA[0])
+		sent, failed := report(idsA[0], 1)
+		e.check("a second report on a sent ping changes nothing",
+			errors.Is(sent, pgx.ErrNoRows) && errors.Is(failed, pgx.ErrNoRows) && row(idsA[0]) == before, sent, failed, row(idsA[0]))
+		second := idsA[1]
+		fail := func(attempt int32) string {
+			return must(e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("discord 503"), Column3: span(0), Column4: 3, Attempts: attempt})).Status
+		}
+		status := fail(1)
+		e.check("a failed attempt that is not the last leaves it pending", status == "pending", status)
 		again, tries := claim(e.q, 10, time.Minute)
 		e.check("a failed send comes back for another try; a sent one does not",
 			slices.Equal(again, []int64{second}) && tries[0] == 2, again, tries)
-		fail()
+		before = row(second)
+		sent, failed = report(second, 1)
+		e.check("a late report from the attempt before changes nothing",
+			errors.Is(sent, pgx.ErrNoRows) && errors.Is(failed, pgx.ErrNoRows) && row(second) == before, sent, failed, row(second))
+		fail(2)
 		claim(e.q, 10, time.Minute)
-		fail()
+		last := fail(3)
+		before = row(second)
+		sent, failed = report(second, 3)
+		e.check("a second report on a ping that was given up changes nothing",
+			errors.Is(sent, pgx.ErrNoRows) && errors.Is(failed, pgx.ErrNoRows) && row(second) == before, sent, failed, row(second))
 		left, _ := claim(e.q, 10, 0)
-		e.check("after the last attempt it is marked failed and left alone",
+		e.check("after the last attempt it is marked failed and left alone", last == "failed" &&
 			val[string](e, e.conn, `SELECT status FROM notifications WHERE id = $1`, second) == "failed" && len(left) == 0, left)
 		e.exec(e.conn, `UPDATE notifications SET next_attempt_at = now() - interval '1 second' WHERE status = 'pending'`)
 		due, _ := claim(e.q, 10, time.Minute)

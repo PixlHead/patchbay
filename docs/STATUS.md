@@ -1,8 +1,8 @@
 # Status
 
-As of 28 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 29 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0, M1 and M2 are done. Workflows of node steps now run: `engine run` starts a run, `engine worker` carries out its steps and `engine cancel` stops it. What is missing in M3 is the rest of its last session: nobody yet picks up the steps of a worker that died, no pings are sent, and there is no `engine serve`. Sessions 1 to 3 of 4 are done.
+**Where things stand:** M0 to M3 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list).
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -26,10 +26,13 @@ As of 28 December 2026. Each session writes its own report in `docs/status/` and
 | M3 | [m3-run.md](status/m3-run.md) | Session 2: the limit on expressions, `core/run`, `engine run` and `engine cancel` |
 | M3 | [m3-run-fixes.md](status/m3-run-fixes.md) | Fixes for the four findings of the review of session 2 |
 | M3 | [m3-worker.md](status/m3-worker.md) | Session 3: `core/worker` and `engine worker` |
+| M3 | [m3-serve.md](status/m3-serve.md) | Session 4: lost steps, time limits, the pings, `engine serve`, and M3's whole "Done when" list |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** session 4 of M3, as [the design note](design/m3-running.md#the-sessions) lists it: the reaper, `ExpireOverdueSteps`, the pings and `engine serve`. Then the whole "Done when" list of M3.
+**Next:** M4, containers. [The design of M3](design/m3-running.md#left-for-later) lists two things for it.
+
+**Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 
 **Review:** [2026-12-25.md](reviews/2026-12-25.md) covers `master` at `55707a5`. Findings 1, 3 to 7, 17 (in part) and 18 to 22 are fixed. The rest are open, and none of them blocks M3.
 

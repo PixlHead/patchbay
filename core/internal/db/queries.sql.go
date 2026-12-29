@@ -1838,12 +1838,13 @@ func (q *Queries) LockWorkflow(ctx context.Context, dollar_1 string) error {
 	return err
 }
 
-const markNotificationFailed = `-- name: MarkNotificationFailed :exec
+const markNotificationFailed = `-- name: MarkNotificationFailed :one
 UPDATE notifications
 SET last_error      = $2,
     status          = CASE WHEN attempts >= $4::int THEN 'failed' ELSE 'pending' END,
     next_attempt_at = now() + $3::interval
-WHERE id = $1
+WHERE id = $1 AND attempts = $5 AND status = 'pending'
+RETURNING status, run_id
 `
 
 type MarkNotificationFailedParams struct {
@@ -1851,27 +1852,50 @@ type MarkNotificationFailedParams struct {
 	LastError pgtype.Text
 	Column3   pgtype.Interval
 	Column4   int32
+	Attempts  int32
 }
 
-// $1 notification id, $2 error text, $3 delay before the next attempt, $4 most attempts
-func (q *Queries) MarkNotificationFailed(ctx context.Context, arg MarkNotificationFailedParams) error {
-	_, err := q.db.Exec(ctx, markNotificationFailed,
+type MarkNotificationFailedRow struct {
+	Status string
+	RunID  pgtype.UUID
+}
+
+// No row: as for MarkNotificationSent. The status is failed after the last attempt.
+// $1 notification id, $2 error text, $3 delay before the next attempt, $4 most attempts,
+// $5 attempts, as ClaimNotifications returned it
+func (q *Queries) MarkNotificationFailed(ctx context.Context, arg MarkNotificationFailedParams) (MarkNotificationFailedRow, error) {
+	row := q.db.QueryRow(ctx, markNotificationFailed,
 		arg.ID,
 		arg.LastError,
 		arg.Column3,
 		arg.Column4,
+		arg.Attempts,
 	)
-	return err
+	var i MarkNotificationFailedRow
+	err := row.Scan(&i.Status, &i.RunID)
+	return i, err
 }
 
-const markNotificationSent = `-- name: MarkNotificationSent :exec
-UPDATE notifications SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = $1
+const markNotificationSent = `-- name: MarkNotificationSent :one
+UPDATE notifications
+SET status = 'sent', sent_at = now(), last_error = NULL
+WHERE id = $1 AND attempts = $2 AND status = 'pending'
+RETURNING run_id
 `
 
-// $1 notification id
-func (q *Queries) MarkNotificationSent(ctx context.Context, id int64) error {
-	_, err := q.db.Exec(ctx, markNotificationSent, id)
-	return err
+type MarkNotificationSentParams struct {
+	ID       int64
+	Attempts int32
+}
+
+// No row: another sender has taken the ping since, or what became of it is stored already,
+// because the connection broke just after the first report. Write no event then.
+// $1 notification id, $2 attempts, as ClaimNotifications returned it
+func (q *Queries) MarkNotificationSent(ctx context.Context, arg MarkNotificationSentParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, markNotificationSent, arg.ID, arg.Attempts)
+	var run_id pgtype.UUID
+	err := row.Scan(&run_id)
+	return run_id, err
 }
 
 const nextQueuedRun = `-- name: NextQueuedRun :one

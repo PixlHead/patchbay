@@ -78,7 +78,7 @@ func TestStormOfCancels(t *testing.T) {
 	reaper := testdb.Engine(t, v.cfg)
 	others.Go(func() {
 		for ctx.Err() == nil && active.Load() != 0 {
-			_, err := reap(ctx, reaper, v.e, 2500*time.Microsecond)
+			_, err := v.e.Reap(ctx, reaper, 2500*time.Microsecond)
 			check("reap", err)
 			time.Sleep(3 * time.Millisecond)
 		}
@@ -149,7 +149,10 @@ func TestStormOfCancels(t *testing.T) {
 		"scopes whose events disagree with their state": `SELECT count(*) FROM scopes s
 			WHERE (SELECT string_agg(type, ',' ORDER BY id) FROM events e WHERE e.scope_id = s.id AND e.type LIKE 'scope.%')
 			   <> 'scope.opened,' || CASE status WHEN 'success' THEN 'scope.succeeded' ELSE 'scope.' || status END`,
-		"unsafe steps that ran twice": `SELECT count(*) FROM steps WHERE node = 't.unsafe' AND attempt > 1`,
+		"losses without exactly one ping": `SELECT count(*) FROM events e WHERE type = 'worker.lost' AND 1 <> (SELECT count(*) FROM notifications n
+			WHERE n.kind = 'worker_lost' AND n.run_id = e.run_id AND n.payload->>'step' = e.data->>'path' AND n.payload->'attempt' = e.data->'attempt')`,
+		"runs without the ping they should have": `SELECT count(*) FROM runs r WHERE (status = 'failed')::int <> (SELECT count(*) FROM notifications n WHERE n.kind = 'run_failed' AND n.run_id = r.id)`,
+		"unsafe steps that ran twice":            `SELECT count(*) FROM steps WHERE node = 't.unsafe' AND attempt > 1`,
 	} {
 		if n := v.one(`SELECT (` + sql + `)::text`); n != "0" {
 			t.Errorf("%s: %s", what, n)

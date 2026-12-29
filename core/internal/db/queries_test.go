@@ -328,8 +328,12 @@ func TestEveryStatement(t *testing.T) {
 		t.Fatalf("pings: %+v", pings)
 	}
 	sameJSON("ping", pings[0].Payload, `{"n": 1}`)
-	ok(q.MarkNotificationSent(ctx, pings[0].ID))
-	ok(q.MarkNotificationFailed(ctx, db.MarkNotificationFailedParams{ID: pings[1].ID, LastError: text("503"), Column3: span(0), Column4: 1}))
+	sentFor, err := q.MarkNotificationSent(ctx, db.MarkNotificationSentParams{ID: pings[0].ID, Attempts: 1})
+	ok(err)
+	equal("run of the sent ping", sentFor, run)
+	givenUp, err := q.MarkNotificationFailed(ctx, db.MarkNotificationFailedParams{ID: pings[1].ID, LastError: text("503"), Column3: span(0), Column4: 1, Attempts: 1})
+	ok(err)
+	equal("ping that was given up", givenUp, db.MarkNotificationFailedRow{Status: "failed", RunID: run})
 
 	// Triggers
 	dbNow, err := q.DatabaseNow(ctx)

@@ -25,9 +25,13 @@ commands:
   run <workflow> [--input <json>]
                    start a run of a saved workflow and print its id
   cancel <run id>  cancel a run
+  serve [--lanes <list>] [--slots <n>]
+                   run everything until it is stopped: a worker, the search for steps whose
+                   worker died or whose time is up, and the engine's own pings. The lanes
+                   are default and timed, and it takes both unless told otherwise
   worker --lanes <list> [--slots <n>]
-                   carry out the steps of runs until it is stopped. The lanes are default
-                   and timed, and it runs 10 steps at once unless told otherwise
+                   a worker only: carry out the steps of runs until it is stopped. Like
+                   serve it runs 10 steps at once unless told otherwise
 
   credentials add <name> --type <type>
                    store a new credential, such as one of the type ssh.key
@@ -74,6 +78,8 @@ func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(s
 		return runRun(ctx, modules, args, getenv, out)
 	case "cancel":
 		return runCancel(ctx, modules, args, getenv, out)
+	case "serve":
+		return runServe(ctx, modules, args, getenv, out)
 	case "worker":
 		return runWorker(ctx, modules, args, getenv, out)
 	case "credentials":

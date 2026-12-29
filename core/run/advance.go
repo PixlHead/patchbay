@@ -461,6 +461,13 @@ func (m *move) finishRun(ctx context.Context, status string, output []byte, why 
 			return err
 		}
 		d["failed_step"], d["code"] = why.Step, why.Code
+		p := Ping{Kind: "run_failed", Code: why.Code, Message: why.Message}
+		if why.Step != nil {
+			p.Step = *why.Step
+		}
+		if err := m.ping(ctx, p); err != nil {
+			return err
+		}
 	}
 	if _, err := m.q.FinishRun(ctx, db.FinishRunParams{ID: m.run, Status: status, Output: output, Error: stored}); err != nil {
 		return err

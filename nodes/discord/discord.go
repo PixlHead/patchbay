@@ -1,4 +1,4 @@
-// Package discord provides the discord.send_message node.
+// Package discord provides the discord.send_message node, and sends the engine's own pings.
 package discord
 
 import (
@@ -28,6 +28,16 @@ type message struct {
 	Username string `json:"username,omitempty"`
 }
 
+// ping is a message in which @everyone and other mentions reach nobody.
+type ping struct {
+	Content         string   `json:"content"`
+	AllowedMentions mentions `json:"allowed_mentions"`
+}
+
+type mentions struct {
+	Parse []string `json:"parse"` // the kinds of mention that work. Empty, but not null
+}
+
 type credentials struct {
 	Webhook struct {
 		URL sdk.Secret `json:"url"`
@@ -41,11 +51,22 @@ type sent struct {
 var errBadWebhook = sdk.Fail("bad_webhook", "the stored webhook URL is not valid")
 
 func sendMessage(ctx context.Context, call sdk.Call[message, credentials]) (sent, error) {
-	body, err := json.Marshal(call.Params)
+	return post(ctx, call.Credentials.Webhook.URL, call.Params)
+}
+
+// Ping posts a text of the engine itself, which is no step of a workflow (D8). The text can
+// quote anything, so nobody is mentioned. The error does not have the URL in it.
+func Ping(ctx context.Context, webhook sdk.Secret, text string) error {
+	_, err := post(ctx, webhook, ping{Content: text, AllowedMentions: mentions{Parse: []string{}}})
+	return err
+}
+
+func post(ctx context.Context, webhook sdk.Secret, what any) (sent, error) {
+	body, err := json.Marshal(what)
 	if err != nil {
 		return sent{}, err
 	}
-	to, ok := address(call.Credentials.Webhook.URL)
+	to, ok := address(webhook)
 	if !ok {
 		return sent{}, errBadWebhook
 	}

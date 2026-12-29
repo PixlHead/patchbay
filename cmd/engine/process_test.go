@@ -6,11 +6,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -41,6 +45,11 @@ func TestProcesses(t *testing.T) {
 		"two steps at once":   testTwoStepsAtOnce,
 		"300 steps":           test300Steps,
 		"cancel":              testCancel,
+		"a killed worker":     testKilledWorker,
+		"a late result":       testLateResult,
+		"stop and start":      testStopAndStart,
+		"kill and start":      testKillAndStart,
+		"a second signal":     testSecondSignal,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -62,8 +71,14 @@ func TestProcesses(t *testing.T) {
 // engine runs a command to its end and returns what it printed.
 func (s *system) engine(args ...string) string {
 	s.Helper()
+	return s.engineWith("", args...)
+}
+
+// engineWith also gives it something to read.
+func (s *system) engineWith(input string, args ...string) string {
+	s.Helper()
 	cmd := exec.CommandContext(s.Context(), s.binary, args...)
-	cmd.Env = s.env
+	cmd.Env, cmd.Stdin = s.env, strings.NewReader(input)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		s.Fatalf("engine %v: %v\n%s", args, err, out)
@@ -82,15 +97,26 @@ func (s *system) start(definition any) string {
 	return s.engine("run", id)
 }
 
-// process is a worker that runs until the test ends.
-type process struct {
+// started is a process of the engine that runs until the test ends.
+type started struct {
 	cmd *exec.Cmd
 	out bytes.Buffer // to be read after the end only
 }
 
-func (s *system) worker(args ...string) *process {
+func (s *system) worker(args ...string) *started {
 	s.Helper()
-	p := &process{cmd: exec.Command(s.binary, append([]string{"worker", "--lanes", "default"}, args...)...)}
+	return s.launch(append([]string{"worker", "--lanes", "default"}, args...)...)
+}
+
+// reaper is an engine that finds lost steps, but takes none itself.
+func (s *system) reaper() *started {
+	s.Helper()
+	return s.launch("serve", "--lanes", "timed")
+}
+
+func (s *system) launch(args ...string) *started {
+	s.Helper()
+	p := &started{cmd: exec.Command(s.binary, args...)}
 	p.cmd.Env, p.cmd.Stdout, p.cmd.Stderr = s.env, &p.out, &p.out
 	if err := p.cmd.Start(); err != nil {
 		s.Fatal(err)
@@ -101,18 +127,32 @@ func (s *system) worker(args ...string) *process {
 			p.cmd.Wait()
 		}
 		if s.Failed() {
-			s.Logf("worker %d:\n%s", p.cmd.Process.Pid, &p.out)
+			s.Logf("engine %v, process %d:\n%s", args, p.cmd.Process.Pid, &p.out)
 		}
 	})
 	return p
 }
 
-// stop asks the worker to stop, as a service manager does.
-func (s *system) stop(p *process) {
+func (s *system) signal(p *started, sig syscall.Signal) {
+	s.Helper()
+	if err := p.cmd.Process.Signal(sig); err != nil {
+		s.Fatal(err)
+	}
+}
+
+// kill ends the process as a crash of the machine would: it can do nothing more.
+func (s *system) kill(p *started) {
+	s.Helper()
+	s.signal(p, syscall.SIGKILL)
+	p.cmd.Wait()
+}
+
+// stop asks the process to stop, as a service manager does.
+func (s *system) stop(p *started) {
 	s.Helper()
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if err := p.cmd.Wait(); err != nil {
-		s.Errorf("the worker ended with %v", err)
+		s.Errorf("process %d ended with %v", p.cmd.Process.Pid, err)
 	}
 }
 
@@ -131,7 +171,7 @@ func (s *system) one(sql string, args ...any) string {
 func (s *system) until(want, sql string, args ...any) {
 	s.Helper()
 	got := ""
-	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if got = s.one(sql, args...); got == want {
 			return
 		}
@@ -201,7 +241,7 @@ func testTwoStepsAtOnce(s *system) {
 }
 
 func test300Steps(s *system) {
-	workers := []*process{s.worker(), s.worker("--slots", "20"), s.worker()}
+	workers := []*started{s.worker(), s.worker("--slots", "20"), s.worker()}
 	s.until("3", `SELECT count(*)::text FROM events WHERE type = 'worker.started'`)
 	var list []object
 	for i := range 300 {
@@ -242,4 +282,192 @@ func testCancel(s *system) {
 		s.Errorf("it took %v", took)
 	}
 	s.wantEvents(run, "run.created, scope.opened, step.queued, step.claimed, run.cancel_requested, step.canceled, scope.canceled, step.canceled, run.canceled")
+}
+
+// The sequences of docs/design/m3-running.md for a worker that dies.
+const (
+	lostOnce   = "run.created, scope.opened, step.queued, step.claimed, worker.lost, step.requeued, step.claimed, step.succeeded, scope.succeeded, run.succeeded"
+	lostForAll = "run.created, scope.opened, step.queued, step.claimed, worker.lost, step.failed, scope.failed, run.failed"
+)
+
+func nap(d string) object {
+	return object{"id": "a", "type": "node", "node": "testkit.sleep", "with": object{"for": d}}
+}
+
+// A worker is killed while it runs two steps. One has a safe node, and runs again. The other
+// has an unsafe one: it is sending a message to a server that does not answer.
+func testKilledWorker(s *system) {
+	const token = "made-up-token"
+	var mu sync.Mutex
+	var pings []string
+	refused := false
+	release := make(chan struct{})
+	discord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/silent/") {
+			<-release
+			return
+		}
+		var body struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			s.Error(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !refused { // the first ping needs a second attempt, 10 seconds later
+			refused = true
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		pings = append(pings, body.Content)
+		fmt.Fprint(w, `{"id": "1"}`)
+	}))
+	s.Cleanup(func() {
+		close(release)
+		discord.Close()
+	})
+	for name, path := range map[string]string{"silent": "/silent/", "ops": "/ops/"} {
+		s.engineWith(`{"url": "`+discord.URL+path+token+`"}`, "credentials", "add", name, "--type", "discord.webhook")
+	}
+	s.env = append(s.env, "PATCHBAY_PING_CREDENTIAL=ops")
+
+	reaper, victim := s.reaper(), s.worker()
+	safe := s.start(workflow(nap("2s")))
+	unsafe := s.start(workflow(object{"id": "a", "type": "node", "node": "discord.send_message", "timeout": "1h",
+		"with": object{"content": "hello"}, "credentials": object{"webhook": "silent"}}))
+	s.until("2", `SELECT count(*)::text FROM steps WHERE status = 'running'`)
+	lost := s.one(`SELECT DISTINCT worker_id FROM steps`)
+	s.kill(victim)
+	s.worker()
+
+	s.ends(safe, "success")
+	s.wantEvents(safe, lostOnce)
+	s.ends(unsafe, "failed")
+	s.wantEvents(unsafe, lostForAll)
+	if got := s.one(`SELECT error->>'code' || ', attempt ' || attempt FROM steps WHERE run_id = $1`, unsafe); got != "worker_lost, attempt 1" {
+		s.Errorf("the unsafe step: %s", got)
+	}
+	if got := s.one(`SELECT (worker_id <> $2)::text || ', attempt ' || attempt FROM steps WHERE run_id = $1`, safe, lost); got != "true, attempt 2" {
+		s.Errorf("the safe step, done by another worker: %s", got)
+	}
+	for run, want := range map[string]string{safe: "worker_lost", unsafe: "run_failed, worker_lost"} {
+		if got := s.one(`SELECT string_agg(kind, ', ' ORDER BY kind) FROM notifications WHERE run_id = $1`, run); got != want {
+			s.Errorf("pings in the outbox: %s, want %s", got, want)
+		}
+	}
+
+	s.until("sent, sent, sent", `SELECT string_agg(status, ', ') FROM notifications`)
+	if got := s.one(`SELECT max(attempts) || ' ' || (SELECT count(*) FROM events WHERE type = 'notification.sent') FROM notifications`); got != "2 3" {
+		s.Errorf("most attempts, and events: %s", got)
+	}
+	message := "\n```\nworker " + lost + " stopped responding\n```"
+	want := []string{
+		"**A run of `flow` failed**\nRun: `" + unsafe + "`\nStep: `a`\nError: `worker_lost`" + message,
+		"**A step of `flow` lost its worker** and has failed\nRun: `" + unsafe + "`\nStep: `a`, attempt 1\nError: `worker_lost`" + message,
+		"**A step of `flow` lost its worker** and is in the queue again\nRun: `" + safe + "`\nStep: `a`, attempt 1\nError: `worker_lost`" + message,
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.Sort(pings); !slices.Equal(pings, want) {
+		s.Errorf("Discord got\n%s\nwant\n%s", strings.Join(pings, "\n"), strings.Join(want, "\n"))
+	}
+	s.stop(reaper)
+	for _, table := range []string{"steps", "step_logs", "events", "runs", "notifications"} {
+		if n := s.one(`SELECT count(*)::text FROM `+table+` x WHERE strpos(x::text, $1) > 0`, token); n != "0" {
+			s.Errorf("%s rows of %s have the token of a webhook", n, table)
+		}
+	}
+	if strings.Contains(reaper.out.String(), token) {
+		s.Error("the engine printed the token of a webhook")
+	}
+}
+
+// A worker that is only paused looks dead for as long. When it goes on, its step is done and
+// belongs to someone else.
+func testLateResult(s *system) {
+	s.reaper()
+	paused := s.worker()
+	run := s.start(workflow(nap("2s")))
+	s.until("running", `SELECT status FROM steps`)
+	late := s.one(`SELECT worker_id FROM steps`)
+	s.signal(paused, syscall.SIGSTOP)
+	other := s.worker()
+	s.ends(run, "success")
+	const state = `SELECT to_jsonb(s)::text || (SELECT count(*) FROM events WHERE run_id = s.run_id) || (SELECT count(*) FROM step_logs) FROM steps s WHERE run_id = $1`
+	before := s.one(state, run)
+	s.stop(other)
+
+	// It works on, as if nothing had happened.
+	s.signal(paused, syscall.SIGCONT)
+	second := s.start(workflow(nap("1s")))
+	s.ends(second, "success")
+	if got := s.one(`SELECT worker_id FROM steps WHERE run_id = $1`, second); got != late {
+		s.Errorf("the second run was done by %s, want %s", got, late)
+	}
+	s.stop(paused)
+	if out := paused.out.String(); !strings.Contains(out, "step "+run+"/a, attempt 1: the result came too late and was dropped") &&
+		!strings.Contains(out, "step "+run+"/a, attempt 1: dropped: ") {
+		s.Errorf("the worker dropped nothing:\n%s", out)
+	}
+	if after := s.one(state, run); after != before {
+		s.Errorf("the late result changed the step from\n%s to\n%s", before, after)
+	}
+	s.wantEvents(run, lostOnce)
+}
+
+// A stop lets the running step finish. The next process does the rest.
+func testStopAndStart(s *system) {
+	first := s.launch("serve")
+	run := s.start(workflow(nap("2s"), object{"id": "b", "type": "node", "node": "testkit.echo"}))
+	s.until("running", `SELECT status FROM steps WHERE path = 'a'`)
+	s.stop(first)
+	if got := s.one(`SELECT string_agg(path || ' ' || status, ', ' ORDER BY seq) FROM steps`); got != "a success, b queued" {
+		s.Errorf("after the stop: %s", got)
+	}
+	if out := first.out.String(); !strings.Contains(out, ": lanes default, timed, 10 slots\nPATCHBAY_PING_CREDENTIAL is not set, so no pings are sent. They wait until it is\n") {
+		s.Errorf("printed %s", out)
+	}
+	second := s.launch("serve")
+	s.ends(run, "success")
+	s.stop(second)
+	s.wantEvents(run, "run.created, scope.opened, step.queued, step.claimed, step.succeeded, step.queued, step.claimed, step.succeeded, scope.succeeded, run.succeeded")
+	if got := s.one(`SELECT string_agg(type, ', ' ORDER BY id) FROM events WHERE type LIKE 'worker.%'`); got != "worker.started, worker.stopped, worker.started, worker.stopped" {
+		s.Errorf("events of the two: %s", got)
+	}
+}
+
+// Nothing is left to tell the next process what happened, but the database.
+func testKillAndStart(s *system) {
+	first := s.launch("serve")
+	run := s.start(workflow(nap("2s"), object{"id": "b", "type": "node", "node": "testkit.echo"}))
+	s.until("running", `SELECT status FROM steps WHERE path = 'a'`)
+	s.kill(first)
+	s.launch("serve")
+	s.ends(run, "success")
+	s.wantEvents(run, "run.created, scope.opened, step.queued, step.claimed, worker.lost, step.requeued, step.claimed, step.succeeded, step.queued, step.claimed, step.succeeded, scope.succeeded, run.succeeded")
+	if got := s.one(`SELECT string_agg(path || ' ' || status || ' ' || attempt, ', ' ORDER BY seq) FROM steps`); got != "a success 2, b success 1" {
+		s.Errorf("steps: %s", got)
+	}
+}
+
+// The first signal waits for the step, and the second one does not.
+func testSecondSignal(s *system) {
+	p := s.launch("serve")
+	s.start(workflow(object{"id": "a", "type": "node", "node": "testkit.sleep", "with": object{"for": "1h"}, "timeout": "2h"}))
+	s.until("running", `SELECT status FROM steps`)
+	s.signal(p, syscall.SIGTERM)
+	time.Sleep(time.Second)
+	if err := p.cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		s.Fatalf("it did not wait for its step: %v", err)
+	}
+	began := time.Now()
+	s.signal(p, syscall.SIGTERM)
+	p.cmd.Wait()
+	if status := p.cmd.ProcessState.Sys().(syscall.WaitStatus); status.Signal() != syscall.SIGTERM || time.Since(began) > 5*time.Second {
+		s.Errorf("it ended with %v after %v", p.cmd.ProcessState, time.Since(began))
+	}
+	if got := s.one(`SELECT status || ' ' || (SELECT count(*) FROM events WHERE type = 'worker.stopped') FROM steps`); got != "running 0" {
+		s.Errorf("the step, and clean stops: %s", got)
+	}
 }

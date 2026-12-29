@@ -55,11 +55,23 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | --- | --- |
 | `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
 | `engine cancel <run id>` | Cancels the run. A step that is running stops at its worker's next heartbeat, within 5 seconds |
-| `engine worker --lanes default,timed` | Carries out the steps of all runs until it is stopped. `--slots <n>` says how many at once, 10 unless given |
+| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
+| `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
-They need the settings that `apply` needs, and the worker also needs `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many workers as you like, on any machine that reaches the database, but **all from the same build**.
+They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died.
 
-On the first Ctrl-C or SIGTERM a worker takes no more steps and waits up to 30 seconds for those that are running. A second one ends it at once. **Nothing picks up the steps of a worker that died yet:** they stay `running` until `engine serve` comes with the next part of M3.
+On the first Ctrl-C or SIGTERM, `serve` and `worker` take no more steps and wait up to 30 seconds for those that are running. A second one ends them at once. `docker stop` waits only 10 seconds unless told otherwise, so raise its limit above 30.
+
+A step whose worker died is found after about 30 seconds. It runs again if its node is marked as safe to repeat, at most 3 times. Otherwise it fails with `worker_lost`.
+
+The engine sends a ping to Discord when a step lost its worker and when a run failed. Store the webhook as a credential and name it in `PATCHBAY_PING_CREDENTIAL`:
+
+```bash
+engine credentials add ops_pings --type discord.webhook < webhook.json   # {"url": "https://discord.com/api/webhooks/..."}
+PATCHBAY_PING_CREDENTIAL=ops_pings engine serve
+```
+
+Without it the pings wait in the database, and all go out once it is set.
 
 A workflow that uses `concurrency`, `require_approval` or a step type other than `node` can be saved but not started.
 
@@ -90,11 +102,11 @@ jq -n --rawfile private_key ~/.ssh/ops --rawfile known_hosts hosts '{$private_ke
 
 The credential types come with the nodes: `ssh.key` and `discord.webhook`. A value with a field that its type does not list, or with anything but strings, is refused.
 
-To change the key, put a new line above the old one, restart the workers, run `rotate --key`, and then delete the old line. A worker reads the file only when it starts, and fails the steps whose credentials need a key it does not have.
+To change the key, put a new line above the old one, restart every `serve` and `worker`, run `rotate --key`, and then delete the old line. They read the file only when they start, and fail the steps whose credentials need a key they do not have.
 
 ### Settings
 
-The Makefile gives each of these but the last a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last two a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -106,6 +118,7 @@ The Makefile gives each of these but the last a default for development. The eng
 | `PATCHBAY_DB_OWNER_PASSWORD` | | The password of `wf_owner` |
 | `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created and by every command that signs in as that role |
 | `PATCHBAY_CREDENTIAL_KEY_FILE` | | The file with the keys that encrypt the credentials |
+| `PATCHBAY_PING_CREDENTIAL` | | The credential of the type `discord.webhook` that `engine serve` sends its pings to. It can be left out |
 
 ### Several sessions side by side
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/credentials"
 	"github.com/PixlHead/patchbay/core/migrate"
 	"github.com/PixlHead/patchbay/core/worker"
@@ -28,11 +29,12 @@ const (
 // lanes are all that a step can be in. A misspelt one would leave a worker idle for good.
 var lanes = []string{"default", "timed"}
 
-// parseWorker reads the arguments of "engine worker".
-func parseWorker(args []string) (chosen []string, slots int, err error) {
+// parseWorker reads the arguments of "engine worker" and "engine serve". ifNone are the
+// lanes to take when the arguments name none, or empty if they must.
+func parseWorker(args []string, ifNone string) (chosen []string, slots int, err error) {
 	flags := flag.NewFlagSet("worker", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	list := flags.String("lanes", "", "")
+	list := flags.String("lanes", ifNone, "")
 	flags.IntVar(&slots, "slots", defaultSlots, "")
 	if err := flags.Parse(args); err != nil || flags.NArg() > 0 || *list == "" {
 		return nil, 0, errors.New(usage)
@@ -52,30 +54,48 @@ func parseWorker(args []string) (chosen []string, slots int, err error) {
 	return chosen, slots, nil
 }
 
-// runWorker carries out steps until ctx ends. Everything that can be checked without the
-// database is checked first.
+// runWorker carries out steps until ctx ends.
 func runWorker(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
-	chosen, slots, err := parseWorker(args)
+	p, err := newProcess(ctx, modules, args, "", getenv, out)
 	if err != nil {
 		return err
+	}
+	defer p.pool.Close()
+	return p.worker.Run(ctx)
+}
+
+// process is what "engine worker" and "engine serve" have in common.
+type process struct {
+	nodes  *catalog.Catalog
+	keys   *credentials.Keys
+	pool   *pgxpool.Pool
+	worker *worker.Worker
+	say    func(format string, args ...any)
+}
+
+// newProcess makes a worker that has not begun. Everything that can be checked without the
+// database is checked first. The caller closes the pool.
+func newProcess(ctx context.Context, modules []sdk.Module, args []string, ifNone string, getenv func(string) string, out io.Writer) (*process, error) {
+	chosen, slots, err := parseWorker(args, ifNone)
+	if err != nil {
+		return nil, err
 	}
 	nodes, err := loadNodes(modules)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	keys, err := readKeys(getenv)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg, err := migrate.EngineConfigFromEnv(getenv)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	pool, err := openPool(ctx, cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer pool.Close()
 	var printing sync.Mutex
 	say := func(format string, args ...any) {
 		printing.Lock()
@@ -84,10 +104,11 @@ func runWorker(ctx context.Context, modules []sdk.Module, args []string, getenv 
 	}
 	w, err := worker.New(worker.Config{Pool: pool, Nodes: nodes, Keys: keys, Version: version(), Lanes: chosen, Slots: slots, Say: say})
 	if err != nil {
-		return err
+		pool.Close()
+		return nil, err
 	}
 	say("worker %s: lanes %s, %d slots", w.ID(), strings.Join(chosen, ", "), slots)
-	return w.Run(ctx)
+	return &process{nodes, keys, pool, w, say}, nil
 }
 
 // openPool signs in as wf_engine only (D11).
