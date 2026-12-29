@@ -255,11 +255,7 @@ func (m *move) newStep(scope pgtype.UUID, scopePath string, s definition.Step) d
 		p.RerunSafe = n.Idempotency == manifest.Safe || n.Idempotency == manifest.Keyed
 		limits = append(limits, time.Duration(n.DefaultTimeout))
 	}
-	retry := s.Retry
-	if retry == nil {
-		retry = w.Defaults.Retry
-	}
-	if retry != nil && p.RerunSafe { // D14
+	if retry := retryOf(w, s); retry != nil && p.RerunSafe { // D14
 		p.MaxAttempts = int32(retry.MaxAttempts)
 	}
 	limits = append(limits, lastResort)

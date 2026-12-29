@@ -58,7 +58,11 @@ var codeForm = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 func fromNode(err error) *Error {
 	e, ok := errors.AsType[*Error](err)
 	switch {
-	case !ok || e == nil:
+	case ok && e == nil:
+		// Go sees an error here, though the node meant none. What it did is not known, so
+		// this is no success.
+		return &Error{Code: codeNodeError, Message: "the node returned a nil *sdk.Error as its error: it must return a plain nil"}
+	case !ok:
 		return &Error{Code: codeNodeError, Message: err.Error(), cause: err}
 	case engineCodes[e.Code]:
 		return &Error{Code: codeNodeError, Message: fmt.Sprintf("%v (the node used the code %q, which is the engine's)", err, e.Code), cause: err}

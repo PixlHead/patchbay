@@ -155,6 +155,10 @@ func TestErrorsOfANode(t *testing.T) {
 			t.Errorf("%s: the cause is lost", tc.name)
 		}
 	}
+	// A common mistake: Go sees an error, because the nil has a type.
+	if got := fails(t, (*sdk.Error)(nil), nil); got.Code != "node_error" || !strings.Contains(got.Message, "a nil *sdk.Error") {
+		t.Errorf("a nil *sdk.Error: %+v", got)
+	}
 	// Every code of the design's tables belongs to the engine.
 	for _, code := range []string{"timeout", "node_error", "panic", "bad_params", "bad_output", "bad_credential", "worker_lost", "denied", "timed_out", "bad_expression", "unknown_node"} {
 		if got := fails(t, sdk.Fail(code, "x"), nil); got.Code != "node_error" {

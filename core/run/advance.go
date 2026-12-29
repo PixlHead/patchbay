@@ -290,8 +290,7 @@ func asStored(cause error) (*sdk.Error, []byte, error) {
 	if !ok {
 		return nil, nil, cause
 	}
-	stored, err := storedError(failure)
-	return failure, stored, err
+	return storedError(failure)
 }
 
 func (m *move) stepEvent(ctx context.Context, s *scope, step *step, kind string, d data) error {

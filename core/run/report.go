@@ -16,17 +16,20 @@ import (
 	"time"
 
 	"github.com/PixlHead/patchbay/core/internal/db"
+	texts "github.com/PixlHead/patchbay/core/internal/text"
 	"github.com/PixlHead/patchbay/sdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// Attempt is one attempt at a step, as ClaimStep handed it to a worker.
+// Attempt is one attempt at a step, as Claim handed it to a worker.
 type Attempt struct {
 	Run, Step pgtype.UUID
+	Path      string // of the step
 	Worker    string
 	Number    int32
+	Restarts  int32 // how many of the attempts before were lost with their worker
 }
 
 // ErrNotYours means that the step was taken from the worker, which must drop the result.
@@ -54,7 +57,7 @@ func (e *Engine) Complete(ctx context.Context, conn Database, a Attempt, output 
 			return err
 		}
 	}
-	return e.Fail(ctx, conn, a, &sdk.Error{Code: "bad_output", Message: refused.Error()}, 0)
+	return e.Fail(ctx, conn, a, &sdk.Error{Code: "bad_output", Message: refused.Error()})
 }
 
 // refusedByPostgres says why Postgres cannot hold an output, or gives nil if err is about
@@ -121,13 +124,19 @@ func digits(n string) int {
 }
 
 // Fail stores the error of a step and moves the run along. The step goes back to the queue
-// if the error is retryable and it has attempts left, and can be claimed again after delay.
-func (e *Engine) Fail(ctx context.Context, conn Database, a Attempt, failure *sdk.Error, delay time.Duration) error {
+// if the error is retryable and it has attempts left, and can be claimed again after the
+// delay that its retry policy gives.
+func (e *Engine) Fail(ctx context.Context, conn Database, a Attempt, failure *sdk.Error) error {
+	return e.fail(ctx, conn, a, failure, func(m *move) time.Duration { return m.backoff(a) })
+}
+
+func (e *Engine) fail(ctx context.Context, conn Database, a Attempt, failure *sdk.Error, backoff func(*move) time.Duration) error {
 	return e.report(ctx, conn, a, false, func(m *move) (pgtype.UUID, error) {
-		stored, err := storedError(failure)
+		_, stored, err := storedError(failure)
 		if err != nil {
 			return pgtype.UUID{}, err
 		}
+		delay := backoff(m)
 		s, err := m.q.FailStep(ctx, db.FailStepParams{
 			ID: a.Step, WorkerID: text(a.Worker), Attempt: a.Number, Error: stored,
 			Column5: failure.Retryable && !m.row.CancelRequested, Column6: interval(delay),
@@ -268,10 +277,16 @@ func lockRun(q *db.Queries) func(context.Context, pgtype.UUID) (db.ReadRunRow, e
 	}
 }
 
-// storedError is an error as steps.error holds it, without what Postgres refuses.
-func storedError(e *sdk.Error) ([]byte, error) {
-	b, err := json.Marshal(sdk.Error{Code: e.Code, Message: strings.ToValidUTF8(e.Message, "\uFFFD"), Retryable: e.Retryable})
-	return storableJSON(b), err
+// longestMessage is how many bytes of an error's message are kept. on_failure reads it, and
+// a page shows it, so it is for a few lines and not for a log.
+const longestMessage = 16 << 10
+
+// storedError is an error as steps.error holds it, without what Postgres refuses, and the
+// JSON of it.
+func storedError(e *sdk.Error) (*sdk.Error, []byte, error) {
+	kept := &sdk.Error{Code: e.Code, Message: texts.Storable(texts.Cut(e.Message, longestMessage)), Retryable: e.Retryable}
+	b, err := json.Marshal(kept)
+	return kept, b, err
 }
 
 // storableJSON writes each \u0000 as \ufffd, because Postgres has no text with a NUL in it,

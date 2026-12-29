@@ -54,9 +54,14 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | Command | What it does |
 | --- | --- |
 | `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
-| `engine cancel <run id>` | Cancels the run. A step that is running stops at its worker's next heartbeat |
+| `engine cancel <run id>` | Cancels the run. A step that is running stops at its worker's next heartbeat, within 5 seconds |
+| `engine worker --lanes default,timed` | Carries out the steps of all runs until it is stopped. `--slots <n>` says how many at once, 10 unless given |
 
-They need the settings that `apply` needs. **Nothing carries out the steps yet:** the worker comes with the next part of M3. A workflow that uses `concurrency`, `require_approval` or a step type other than `node` can be saved but not started.
+They need the settings that `apply` needs, and the worker also needs `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many workers as you like, on any machine that reaches the database, but **all from the same build**.
+
+On the first Ctrl-C or SIGTERM a worker takes no more steps and waits up to 30 seconds for those that are running. A second one ends it at once. **Nothing picks up the steps of a worker that died yet:** they stay `running` until `engine serve` comes with the next part of M3.
+
+A workflow that uses `concurrency`, `require_approval` or a step type other than `node` can be saved but not started.
 
 The expressions of one step may do a limited amount of work together. A step that needs more fails with `bad_expression`. [The design note](docs/design/m3-running.md#a-limit-on-expressions) shows how much that is.
 
@@ -85,11 +90,11 @@ jq -n --rawfile private_key ~/.ssh/ops --rawfile known_hosts hosts '{$private_ke
 
 The credential types come with the nodes: `ssh.key` and `discord.webhook`. A value with a field that its type does not list, or with anything but strings, is refused.
 
-To change the key, put a new line above the old one, run `rotate --key`, and then delete the old line.
+To change the key, put a new line above the old one, restart the workers, run `rotate --key`, and then delete the old line. A worker reads the file only when it starts, and fails the steps whose credentials need a key it does not have.
 
 ### Settings
 
-The Makefile gives each of these but the last a default for development. The engine itself has no defaults. `apply`, `run`, `cancel` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
