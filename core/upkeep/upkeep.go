@@ -70,8 +70,14 @@ func New(c Config) *Upkeep {
 func (u *Upkeep) Run(ctx context.Context) {
 	var both sync.WaitGroup
 	both.Go(func() {
-		var calm calm
-		u.repeat(ctx, "could not look for lost steps", func() error { return u.takeSteps(ctx, &calm) })
+		calm := unknown
+		u.repeat(ctx, "could not look for lost steps", func() error {
+			err := u.takeSteps(ctx, &calm)
+			if err != nil {
+				calm = unknown
+			}
+			return err
+		})
 	})
 	// Apart, because Discord can be slow.
 	if u.Sender != nil {
@@ -106,6 +112,9 @@ func (u *Upkeep) repeat(ctx context.Context, failed string, f func() error) {
 // the database, which also shows when the whole machine was asleep.
 type calm struct{ since, last time.Time }
 
+// unknown is what is known at the start, and after an error.
+var unknown calm
+
 // at notes that the database was there now, and returns for how long.
 func (c *calm) at(now time.Time, pause time.Duration) time.Duration {
 	if away := now.Sub(c.last); c.last.IsZero() || away > pause || away < 0 {
@@ -123,7 +132,6 @@ func (u *Upkeep) takeSteps(ctx context.Context, c *calm) error {
 	defer cancel()
 	now, err := db.New(u.Pool).DatabaseNow(asking)
 	if err != nil {
-		*c = calm{}
 		return err
 	}
 	if c.at(now.Time, u.times.pause) < u.times.calm {

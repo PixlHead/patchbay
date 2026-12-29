@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,6 +78,16 @@ func TestPingSender(t *testing.T) {
 
 	var got []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/made-up-3" { // it answers with the webhook's URL as its status
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fmt.Fprintf(conn, "HTTP/1.1 503 http://%s/made-up-3\r\nContent-Length: 0\r\n\r\n", r.Host)
+			conn.Close()
+			return
+		}
 		got = append(got, r.URL.Path)
 		w.Write([]byte(`{"id": "1"}`))
 	}))
@@ -98,6 +109,10 @@ func TestPingSender(t *testing.T) {
 	}
 	if strings.Join(got, " ") != "/made-up-1 /made-up-2" {
 		t.Errorf("the server got %v", got)
+	}
+	add("discord.webhook", `{"url": "`+server.URL+`/made-up-3"}`)
+	if err := send(); err == nil || err.Error() != "Discord answered 503 [secret]" {
+		t.Errorf("error %v", err)
 	}
 	server.Close()
 	if err := send(); err == nil || !strings.HasPrefix(err.Error(), "could not reach Discord: ") || strings.Contains(err.Error(), "made-up") {

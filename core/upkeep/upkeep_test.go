@@ -128,6 +128,16 @@ func (s *started) says() string {
 	return strings.Join(s.said, "\n")
 }
 
+// hear waits until it has said something that ends like this.
+func (e *env) hear(s *started, end string) {
+	e.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !strings.HasSuffix(s.says(), end); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			e.Fatalf("said %q, want the end %q", s.says(), end)
+		}
+	}
+}
+
 // line cuts the way to the database, or mends it.
 func (s *started) line(down bool) {
 	s.mu.Lock()
@@ -222,10 +232,15 @@ func TestIntervals(t *testing.T) {
 
 func TestLostAndOverdueSteps(t *testing.T) {
 	e := newEnv(t)
+	// A dead worker is recorded as one, also when the time limit has passed.
+	id, _ := e.start("t.unsafe")
+	e.exec(silent)
+	e.exec(overdue)
 	s := e.upkeep(nil, nil)
-	want := []string{}
+	e.until("failed worker_lost", statusOf, id)
+	want := []string{"step " + id + "/a, attempt 1: worker w1 stopped responding, and the step failed"}
 
-	id, _ := e.start("t.safe")
+	id, _ = e.start("t.safe")
 	e.exec(silent)
 	e.until("queued worker_lost", statusOf, id)
 	want = append(want, "step "+id+"/a, attempt 1: worker w1 stopped responding, and the step is in the queue again")
@@ -242,14 +257,7 @@ func TestLostAndOverdueSteps(t *testing.T) {
 	e.until("failed timeout", statusOf, id)
 	want = append(want, "step "+id+"/a, attempt 1: no worker reported on it in time, and the step failed")
 
-	// A dead worker is recorded as one, also when the time limit has passed.
-	id, _ = e.start("t.unsafe")
-	e.exec(`UPDATE steps SET timeout_at = now() - interval '61 seconds', last_ping = now() - interval '31 seconds' WHERE status = 'running'`)
-	e.until("failed worker_lost", statusOf, id)
-	want = append(want, "step "+id+"/a, attempt 1: worker w1 stopped responding, and the step failed")
-
-	s.stop()
-	<-s.over
+	e.hear(s, want[3])
 	if got := s.says(); got != strings.Join(want, "\n") {
 		t.Errorf("said:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
 	}
@@ -272,9 +280,10 @@ func TestNothingIsTakenAtTheStart(t *testing.T) {
 // faster than the workers.
 func TestOutage(t *testing.T) {
 	e := newEnv(t)
-	s := e.upkeep(nil, func(t *timing) { t.calm = 700 * time.Millisecond })
+	const calm = 2 * time.Second
+	s := e.upkeep(nil, func(t *timing) { t.calm = calm })
 	id, _ := e.start("t.unsafe")
-	time.Sleep(800 * time.Millisecond) // calm enough by now
+	time.Sleep(calm + 100*time.Millisecond) // calm enough by now
 	s.line(true)
 	for i := 0; !strings.Contains(s.says(), "could not look for lost steps: "); i++ {
 		if time.Sleep(5 * time.Millisecond); i > 4000 {
@@ -285,12 +294,8 @@ func TestOutage(t *testing.T) {
 	s.line(false)
 	time.Sleep(200 * time.Millisecond) // many looks
 	e.exec(`UPDATE steps SET last_ping = now()`)
-	for i := 0; !strings.HasSuffix(s.says(), "could not look for lost steps: this is over"); i++ {
-		if time.Sleep(5 * time.Millisecond); i > 4000 {
-			t.Fatalf("said %q", s.says())
-		}
-	}
-	time.Sleep(800 * time.Millisecond)
+	e.hear(s, "could not look for lost steps: this is over")
+	time.Sleep(calm + 100*time.Millisecond)
 	if got := e.one(statusOf, id); got != "running -" {
 		t.Fatalf("a worker that was fine lost its step: %s", got)
 	}
@@ -314,6 +319,12 @@ func (b *inbox) send(_ context.Context, p run.Ping) error {
 	}
 	b.runs = append(b.runs, p.Run)
 	return nil
+}
+
+func (b *inbox) fail(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.fails = err
 }
 
 func (b *inbox) sender(context.Context) (Send, error) { return b.send, nil }
@@ -348,6 +359,8 @@ func TestPingsOfSeveralSenders(t *testing.T) {
 		e.upkeep(b.sender, nil)
 	}
 	e.until("20", events, "notification.sent")
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	slices.Sort(b.runs)
 	slices.Sort(runs)
 	if !slices.Equal(b.runs, runs) {
@@ -361,13 +374,11 @@ func TestPingThatDoesNotGoOut(t *testing.T) {
 	runs := e.outbox(2)
 	b := inbox{fails: errors.New("Discord answered 503")}
 	s := e.upkeep(b.sender, nil)
-	e.until("pending 1, pending 1", outbox)
-	if got := e.one(`SELECT string_agg(last_error, ', ') FROM notifications`); got != "Discord answered 503, Discord answered 503" {
-		t.Errorf("stored: %s", got)
+	e.until("Discord answered 503, Discord answered 503", `SELECT string_agg(last_error, ', ') FROM notifications`)
+	if got := e.one(outbox); got != "pending 1, pending 1" {
+		t.Errorf("the outbox: %s", got)
 	}
-	b.mu.Lock()
-	b.fails = nil
-	b.mu.Unlock()
+	b.fail(nil)
 	e.exec(`UPDATE notifications SET next_attempt_at = now()`) // as after 10 seconds
 	e.until("sent 2, sent 2", outbox)
 	var want []string
@@ -378,10 +389,8 @@ func TestPingThatDoesNotGoOut(t *testing.T) {
 		t.Errorf("said:\n%s", got)
 	}
 
+	b.fail(errors.New("Discord answered 404"))
 	e.outbox(1)
-	b.mu.Lock()
-	b.fails = errors.New("Discord answered 404")
-	b.mu.Unlock()
 	e.exec(`UPDATE notifications SET attempts = 9, next_attempt_at = now() WHERE status = 'pending'`)
 	e.until("failed 10", `SELECT status || ' ' || attempts FROM notifications ORDER BY id DESC LIMIT 1`)
 	e.until("1", events, "notification.failed")
@@ -416,8 +425,7 @@ func TestNoWayToSend(t *testing.T) {
 		return b.send, nil
 	}, nil)
 	e.until("sent 1", outbox) // the first attempt
-	s.stop()
-	<-s.over
+	e.hear(s, "this is over")
 	if got := s.says(); got != "no pings are sent: the credential is gone\nno pings are sent: this is over" {
 		t.Errorf("said %q", got)
 	}
