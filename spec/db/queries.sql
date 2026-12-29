@@ -806,17 +806,25 @@ FROM due
 WHERE n.id = due.id
 RETURNING n.id, n.kind, n.channel, n.payload, n.attempts;
 
--- name: MarkNotificationSent :exec
--- $1 notification id
-UPDATE notifications SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = $1;
+-- name: MarkNotificationSent :one
+-- No row: another sender has taken the ping since, and what became of this attempt no
+-- longer matters.
+-- $1 notification id, $2 attempts, as ClaimNotifications returned it
+UPDATE notifications
+SET status = 'sent', sent_at = now(), last_error = NULL
+WHERE id = $1 AND attempts = $2
+RETURNING run_id;
 
--- name: MarkNotificationFailed :exec
--- $1 notification id, $2 error text, $3 delay before the next attempt, $4 most attempts
+-- name: MarkNotificationFailed :one
+-- No row: as for MarkNotificationSent. The status is failed after the last attempt.
+-- $1 notification id, $2 error text, $3 delay before the next attempt, $4 most attempts,
+-- $5 attempts, as ClaimNotifications returned it
 UPDATE notifications
 SET last_error      = $2,
     status          = CASE WHEN attempts >= $4::int THEN 'failed' ELSE 'pending' END,
     next_attempt_at = now() + $3::interval
-WHERE id = $1;
+WHERE id = $1 AND attempts = $5
+RETURNING status, run_id;
 
 
 -- =====================================================================

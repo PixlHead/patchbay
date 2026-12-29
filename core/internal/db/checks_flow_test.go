@@ -1,6 +1,7 @@
 package db_test
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -613,20 +614,30 @@ func TestNotifications(t *testing.T) {
 		e.check("two senders take different rows", len(idsA) == 4 && len(idsB) == 2 && !overlap, idsA, idsB)
 		leased, _ := claim(e.q, 10, time.Minute)
 		e.check("claimed rows are not handed out again while leased", len(leased) == 0, leased)
-		done(e.q.MarkNotificationSent(e.ctx, idsA[0]))
+		_, err := e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: idsA[0], Attempts: 1})
+		e.check("a sent ping gives its row", err == nil, err)
 		second := idsA[1]
-		fail := func() {
-			done(e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("discord 503"), Column3: span(0), Column4: 3}))
+		fail := func(attempt int32) string {
+			return must(e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("discord 503"), Column3: span(0), Column4: 3, Attempts: attempt})).Status
 		}
-		fail()
+		status := fail(1)
+		e.check("a failed attempt that is not the last leaves it pending", status == "pending", status)
 		again, tries := claim(e.q, 10, time.Minute)
 		e.check("a failed send comes back for another try; a sent one does not",
 			slices.Equal(again, []int64{second}) && tries[0] == 2, again, tries)
-		fail()
+		row := func() string {
+			return val[string](e, e.conn, `SELECT n::text FROM notifications n WHERE id = $1`, second)
+		}
+		before := row()
+		_, lateSent := e.q.MarkNotificationSent(e.ctx, db.MarkNotificationSentParams{ID: second, Attempts: 1})
+		_, lateFailed := e.q.MarkNotificationFailed(e.ctx, db.MarkNotificationFailedParams{ID: second, LastError: text("late"), Column3: span(0), Column4: 1, Attempts: 1})
+		e.check("a late report from the attempt before changes nothing",
+			errors.Is(lateSent, pgx.ErrNoRows) && errors.Is(lateFailed, pgx.ErrNoRows) && row() == before, lateSent, lateFailed, row())
+		fail(2)
 		claim(e.q, 10, time.Minute)
-		fail()
+		last := fail(3)
 		left, _ := claim(e.q, 10, 0)
-		e.check("after the last attempt it is marked failed and left alone",
+		e.check("after the last attempt it is marked failed and left alone", last == "failed" &&
 			val[string](e, e.conn, `SELECT status FROM notifications WHERE id = $1`, second) == "failed" && len(left) == 0, left)
 		e.exec(e.conn, `UPDATE notifications SET next_attempt_at = now() - interval '1 second' WHERE status = 'pending'`)
 		due, _ := claim(e.q, 10, time.Minute)
