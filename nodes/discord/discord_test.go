@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PixlHead/patchbay/nodes/discord"
+	"github.com/PixlHead/patchbay/sdk"
 	"github.com/PixlHead/patchbay/sdk/sdktest"
 )
 
@@ -85,6 +86,37 @@ func TestSuccess(t *testing.T) {
 				t.Errorf("the server got %q, want one request %q", requests, want)
 			}
 		})
+	}
+}
+
+// A ping can quote a message that somebody else wrote, so its mentions are switched off.
+func TestPing(t *testing.T) {
+	answer, body := http.StatusOK, ""
+	webhook := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		body = r.Method + " " + r.URL.String() + " " + string(b)
+		w.WriteHeader(answer)
+		io.WriteString(w, `{"id":"1"}`)
+	})
+	var secret sdk.Secret
+	if err := secret.UnmarshalText([]byte(webhook)); err != nil {
+		t.Fatal(err)
+	}
+	if err := discord.Ping(t.Context(), secret, "hello @everyone"); err != nil {
+		t.Error(err)
+	}
+	if want := "POST " + path + `?wait=true {"content":"hello @everyone","allowed_mentions":{"parse":[]}}`; body != want {
+		t.Errorf("the server got %s, want %s", body, want)
+	}
+	answer = http.StatusNotFound
+	if err := discord.Ping(t.Context(), secret, "hello"); err == nil || err.Error() != "Discord answered 404 Not Found" {
+		t.Errorf("error %v", err)
+	}
+	if err := discord.Ping(t.Context(), sdk.Secret{}, "hello"); err == nil || err.Error() != "the stored webhook URL is not valid" {
+		t.Errorf("error %v", err)
 	}
 }
 
