@@ -100,7 +100,7 @@ func TestSecondSignalStopsTheEngine(t *testing.T) {
 }
 
 func TestUnknownCommand(t *testing.T) {
-	for _, args := range [][]string{nil, {"serve"}, {"migrate", "extra"}, {"nodes", "extra"}} {
+	for _, args := range [][]string{nil, {"server"}, {"migrate", "extra"}, {"nodes", "extra"}} {
 		if err := run(t.Context(), nil, args, func(string) string { return "" }, nil, &strings.Builder{}); err == nil {
 			t.Errorf("%v: want the usage text", args)
 		}
