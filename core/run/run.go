@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -76,7 +77,12 @@ func (e *Engine) version(ctx context.Context, q *db.Queries, id int64) (*version
 // mostRetries is how often a transaction is run again after a deadlock.
 const mostRetries = 10
 
-// transact runs f in a transaction, and again if Postgres stopped it to end a deadlock.
+// longestPause is how long a pause can be before the first of those times. It grows with each.
+const longestPause = 50 * time.Millisecond
+
+// transact runs f in a transaction, and again if Postgres stopped it to end a deadlock. The
+// pause before that is random. If two that hold a run together begin again at once, one of
+// them always holds it, and a third that wants it alone never gets it.
 func transact(ctx context.Context, conn Database, f func(*db.Queries) error) error {
 	for retries := 0; ; retries++ {
 		err := pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -85,6 +91,11 @@ func transact(ctx context.Context, conn Database, f func(*db.Queries) error) err
 		pg, ok := errors.AsType[*pgconn.PgError](err)
 		if !ok || pg.Code != "40P01" || retries == mostRetries {
 			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(rand.N(longestPause * time.Duration(retries+1))):
 		}
 	}
 }

@@ -8,8 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/PixlHead/patchbay/core/testdb"
 	"github.com/PixlHead/patchbay/sdk"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // overdue moves the time limit of every running step into the past.
@@ -143,4 +146,54 @@ func TestExpireInACancelledRun(t *testing.T) {
 	v.wantEvents(run, "run.created", "scope.opened", "step.queued a", "step.queued b", "step.claimed a", "step.claimed b",
 		"run.cancel_requested", "scope.canceled", "step.failed a", "step.failed b", "run.canceled")
 	v.wantPings() // nobody needs to hear of a run that a person cancelled
+}
+
+// The reaper has taken two steps and wants the run to itself, while their workers report. Both
+// workers hold the run, so Postgres ends their transactions. If each began again at once, one
+// of them would always hold the run, and the reaper would wait until they give up.
+func TestAReaperBetweenTwoReports(t *testing.T) {
+	v := newEnv(t)
+	run := v.run(steps(foreach("f", `"items": [1, 2], "concurrency": 2, "on_error": "continue"`, node("x", ""))))
+	a, b := v.claim("f[0]/x"), v.claim("f[1]/x")
+	var id pgtype.UUID
+	v.ok(id.Scan(run))
+	// Postgres looks for a deadlock once, this long after someone began to wait. So it ends the
+	// workers here and not the reaper. Only an administrator can set it.
+	connect := func(timeout string) *pgx.Conn {
+		conn := testdb.Connect(t, v.cfg, v.cfg.AdminUser, v.cfg.AdminPassword)
+		_, err := conn.Exec(t.Context(), `SET deadlock_timeout = '`+timeout+`'`)
+		v.ok(err)
+		return conn
+	}
+	reaper, one, two := connect("1min"), connect("2s"), connect("2s")
+	waits := func(conn *pgx.Conn) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); v.one(`SELECT count(*)::text FROM pg_locks WHERE pid = $1 AND NOT granted`, conn.PgConn().PID()) == "0"; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("nobody waits")
+			}
+		}
+	}
+	tx, err := reaper.Begin(t.Context())
+	v.ok(err)
+	_, err = tx.Exec(t.Context(), `UPDATE steps SET status = 'queued', worker_id = NULL, restarts = 1 WHERE id = ANY($1)`, []pgtype.UUID{a.Step, b.Step})
+	v.ok(err)
+	reported := make(chan error, 2)
+	go func() { reported <- v.e.Complete(t.Context(), one, a, []byte(`{}`)) }()
+	waits(one)
+	time.Sleep(20 * time.Millisecond) // so that the two are not ended at the same moment
+	go func() { reported <- v.e.Complete(t.Context(), two, b, []byte(`{}`)) }()
+	waits(two)
+	began := time.Now()
+	_, err = db.New(tx).LockRun(t.Context(), id)
+	v.ok(err)
+	v.ok(tx.Commit(t.Context()))
+	if took := time.Since(began); took > 15*time.Second { // the workers would give up after 22
+		t.Errorf("the reaper had to wait for %v", took)
+	}
+	for range 2 {
+		if err := <-reported; !errors.Is(err, ErrNotYours) {
+			t.Errorf("a report about a step that the reaper has taken: %v", err)
+		}
+	}
 }
