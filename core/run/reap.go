@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -66,18 +65,12 @@ const codeWorkerLost = "worker_lost"
 // take runs one transaction: a statement takes steps from their workers, and the rest
 // follows from that.
 func (e *Engine) take(ctx context.Context, conn Database, statement func(*db.Queries) ([]Taken, error)) (steps []Taken, err error) {
-	alone := false
-	try := func(q *db.Queries) error {
-		if steps, err = statement(q); err != nil {
+	err = transactOn(ctx, conn, terms{}, func(q *db.Queries, on terms) error {
+		if steps, err = statement(q); err != nil { // the second time it may find others
 			return err
 		}
-		return e.follow(ctx, q, steps, alone)
-	}
-	err = transact(ctx, conn, try)
-	if errors.Is(err, errAlone) { // it may find others now, so all of them
-		alone = true
-		err = transact(ctx, conn, try)
-	}
+		return e.follow(ctx, q, steps, on)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -86,33 +79,35 @@ func (e *Engine) take(ctx context.Context, conn Database, statement func(*db.Que
 
 // follow moves the runs along whose steps were taken from their workers. It needs all the
 // rows that the statement returned, in the same transaction: what follows from one step
-// depends on the others. It returns errAlone if it has to begin again with alone.
-func (e *Engine) follow(ctx context.Context, q *db.Queries, steps []Taken, alone bool) error {
+// depends on the others. It returns errAlone or errFew if it has to begin again.
+func (e *Engine) follow(ctx context.Context, q *db.Queries, steps []Taken, on terms) error {
 	runs := map[pgtype.UUID][]Taken{}
 	for _, s := range steps {
 		runs[s.Run] = append(runs[s.Run], s)
 	}
+	together := &budget{few: on.few} // it is one transaction for all of them
 	// In a fixed order, so that two reapers do not wait for each other.
 	for _, run := range slices.SortedFunc(maps.Keys(runs), byID) {
-		if err := e.followRun(ctx, q, run, runs[run], alone); err != nil {
+		if err := e.followRun(ctx, q, run, runs[run], on, together); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *Engine) followRun(ctx context.Context, q *db.Queries, run pgtype.UUID, steps []Taken, alone bool) error {
-	m, err := e.open(ctx, q, run, alone)
+func (e *Engine) followRun(ctx context.Context, q *db.Queries, run pgtype.UUID, steps []Taken, on terms, together *budget) error {
+	m, err := e.open(ctx, q, run, on)
 	if err != nil {
 		return err
 	}
-	if m.row.CancelRequested && !alone {
+	if m.row.CancelRequested && !on.alone {
 		// If two transactions want this lock at once, Postgres ends one of them, and transact
 		// runs it again.
-		if m, err = e.open(ctx, q, run, true); err != nil {
+		if m, err = e.open(ctx, q, run, terms{alone: true}); err != nil {
 			return err
 		}
 	}
+	m.budget = together
 	slices.SortFunc(steps, func(a, b Taken) int { return cmp.Compare(a.Path, b.Path) })
 	scopes := map[pgtype.UUID]string{} // with their paths
 	for _, s := range steps {

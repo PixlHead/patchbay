@@ -93,11 +93,11 @@ func TestOutputsAreReadOnlyWhenNamed(t *testing.T) {
 // expression that could read a step too early, so this calls the parts by themselves.
 func TestAStepThatEndsAfterItWasRead(t *testing.T) {
 	v := newEnv(t)
-	v.run(steps(node("a", ""), node("b", ""), node("c", "")))
+	v.run(steps(node("a", ""), node("b", ""), node("c", ""), foreach("d", `"items": []`, node("x", ""))))
 	var run, scope pgtype.UUID
 	v.ok(v.conn.QueryRow(t.Context(), `SELECT run_id, id FROM scopes`).Scan(&run, &scope))
 	v.ok(transact(t.Context(), v.conn, func(q *db.Queries) error {
-		m, err := v.e.open(t.Context(), q, run, false)
+		m, err := v.e.open(t.Context(), q, run, terms{})
 		v.ok(err)
 		locked, err := q.LockScope(t.Context(), scope)
 		v.ok(err)
@@ -105,7 +105,7 @@ func TestAStepThatEndsAfterItWasRead(t *testing.T) {
 		v.ok(err)
 		r, err := m.resolver(t.Context(), s)
 		v.ok(err)
-		const read = "${steps.b.status} ${steps.c.error.code}"
+		const read = "${steps.b.status} ${steps.c.error.code} ${steps.d.status}"
 		see := func() (any, error) {
 			v.ok(m.readSteps(t.Context(), s, read))
 			return r.Value("with", read)
@@ -115,113 +115,59 @@ func TestAStepThatEndsAfterItWasRead(t *testing.T) {
 		}
 		v.ok(m.skip(t.Context(), s, s.steps[1], "condition"))
 		v.ok(m.failPending(t.Context(), s, s.steps[2], sdk.Fail("bad_params", "no")))
-		if got, err := see(); err != nil || got != "skipped bad_params" {
+		v.ok(m.begin(t.Context(), s, s.steps[3]))
+		if got, err := see(); err != nil || got != "skipped bad_params success" {
 			t.Errorf("after they have ended: %v, %v", got, err)
 		}
 		return nil
 	}))
 }
 
-// byHand creates a run as Start does, but of any definition, and starts none of its steps:
-// this version of the engine cannot open a container by itself yet.
-func (v *env) byHand(body string) string {
-	v.t.Helper()
-	v.save("flow", body)
-	id := newID()
-	v.ok(transact(v.t.Context(), v.conn, func(q *db.Queries) error {
-		w, err := q.GetWorkflow(v.t.Context(), "flow")
-		v.ok(err)
-		policy, err := currentPolicy(v.t.Context(), q)
-		v.ok(err)
-		_, err = q.CreateRun(v.t.Context(), db.CreateRunParams{ID: id, WorkflowID: "flow", VersionID: w.CurrentVersionID.Int64, PolicyVersionID: policy,
-			Status: "running", Lane: "default", Priority: 50, Input: []byte(`{}`)})
-		v.ok(err)
-		m, err := v.e.open(v.t.Context(), q, id, false)
-		v.ok(err)
-		v.ok(m.openScope(v.t.Context(), pgtype.UUID{}, "", m.version.workflow.Steps))
-		return m.work(v.t.Context())
-	}))
-	return id.String()
-}
-
-// openInside opens a scope of a container, though the container's turn has not come.
-func (v *env) openInside(run, container, path, vars string) {
-	v.t.Helper()
-	var id, opener pgtype.UUID
-	v.ok(id.Scan(run))
-	v.ok(v.conn.QueryRow(v.t.Context(), `SELECT id FROM steps WHERE run_id = $1 AND path = $2`, id, container).Scan(&opener))
-	v.ok(transact(v.t.Context(), v.conn, func(q *db.Queries) error {
-		m, err := v.e.open(v.t.Context(), q, id, false)
-		v.ok(err)
-		_, err = q.StartContainer(v.t.Context(), db.StartContainerParams{ID: opener})
-		v.ok(err)
-		scope := db.CreateScopeParams{ID: newID(), RunID: id, ParentStepID: opener, Path: path}
-		if vars != "" {
-			scope.Vars = []byte(vars)
-		}
-		v.ok(q.CreateScope(v.t.Context(), scope))
-		for _, s := range m.version.workflow.StepsOf(path) {
-			v.ok(q.InsertStep(v.t.Context(), m.newStep(scope.ID, path, s)))
-		}
-		return m.work(v.t.Context(), scope.ID)
-	}))
-}
-
 // What the expressions inside containers read: a step of the nearest scope that has one of
-// that name, and the variables of all the scopes around. The steps called hold keep each
-// scope open and each container pending until the test opens it.
+// that name, and the variables of all the scopes around.
 func TestExpressionsInsideContainers(t *testing.T) {
 	v := newEnv(t)
-	hold := node("hold", `"needs": []`)
-	loop := `{"id": "l", "type": "loop", "needs": ["d", "hold"], "max_iterations": 5, "steps": [
-		` + node("e", `"retry": {"max_attempts": 3, "initial_delay": "1h", "max_delay": "1h", "backoff": "constant", "jitter": false}, "with": {
-			"iteration": "${loop.iteration}", "index": "${index}", "disk": "${disk.name}", "a": "${steps.a.output.n}", "b": "${steps.b.output.n}", "d": "${steps.d.output.n}"}`) + `]}`
-	choice := `{"id": "s", "type": "switch", "needs": ["b", "hold"], "cases": [{"id": "yes", "when": "${true}", "steps": [
-		` + node("d", `"needs": [], "if": "${index == 2 && steps.x.status == 'success'}", "with": {"b": "${steps.b.output.n}"}`) + `, ` + hold + `, ` + loop + `]}]}`
-	// The names b and hold are in several scopes.
-	each := `{"id": "f", "type": "foreach", "needs": ["b", "hold"], "items": [1], "as": "disk", "steps": [
-		` + node("x", `"needs": [], "with": {"a": "${steps.a.output.n}", "disk": "${disk}", "index": "${index}"}`) + `,
-		` + node("b", `"needs": ["x"], "with": {"x": "${steps.x.output.n}"}`) + `, ` + hold + `, ` + choice + `]}`
-	run := v.byHand(steps(node("a", `"needs": []`), node("b", `"needs": ["a"]`), hold, each))
+	inner := loop("l", `"max_iterations": 5, "until": "${steps.e.output.stop && loop.iteration == 1 && index == 2 && steps.b.output.n == 'b inside'}"`,
+		node("e", `"retry": {"max_attempts": 3, "initial_delay": "1h", "max_delay": "1h", "backoff": "constant", "jitter": false}, "with": {
+			"iteration": "${loop.iteration}", "index": "${index}", "disk": "${disk.name}", "a": "${steps.a.output.n}", "b": "${steps.b.output.n}", "d": "${steps.d.output.n}"}`))
+	// The name b is in several scopes.
+	run := v.run(steps(node("a", ""), node("b", ""), foreach("f", `"items": "${[{'name': 'x'}, {'name': 'y'}, {'name': 'sda'}]}", "as": "disk"`,
+		node("x", `"if": "${index == 2}", "with": {"a": "${steps.a.output.n}", "outside": "${disk}", "index": "${index}"}`),
+		node("b", `"if": "${index == 2}", "with": {"x": "${steps.x.output.n}"}`),
+		choice("s", "", when("yes", "index == 2 && steps.x.status == 'success'", node("d", `"with": {"b": "${steps.b.output.n}"}`), inner)))))
 	v.complete(v.claim("a"), `{"n": "a"}`)
-	v.claim("hold")
 	v.complete(v.claim("b"), `{"n": "b outside"}`)
 
-	v.openInside(run, "f", "f[2]", `{"disk": {"name": "sda"}, "index": 2}`)
-	wantJSON(t, "x", v.stepInput(run, "f[2]/x"), `{"with": {"a": "a", "disk": {"name": "sda"}, "index": 2}}`)
+	wantJSON(t, "x", v.stepInput(run, "f[2]/x"), `{"with": {"a": "a", "outside": {"name": "sda"}, "index": 2}}`)
 	v.complete(v.claim("f[2]/x"), `{"n": "x"}`)
-	v.claim("f[2]/hold")
 	wantJSON(t, "b", v.stepInput(run, "f[2]/b"), `{"with": {"x": "x"}}`)
 	v.complete(v.claim("f[2]/b"), `{"n": "b inside"}`)
-
-	v.openInside(run, "f[2]/s", "f[2]/s/yes", "")
 	wantJSON(t, "d", v.stepInput(run, "f[2]/s/yes/d"), `{"with": {"b": "b inside"}}`)
 	v.complete(v.claim("f[2]/s/yes/d"), `{"n": "d"}`)
-	v.claim("f[2]/s/yes/hold")
-
-	v.openInside(run, "f[2]/s/yes/l", "f[2]/s/yes/l[3]", `{"loop": {"iteration": 3}}`)
-	wantJSON(t, "e", v.stepInput(run, "f[2]/s/yes/l[3]/e"), `{"with": {"iteration": 3, "index": 2, "disk": "sda", "a": "a", "b": "b inside", "d": "d"}}`)
+	v.complete(v.claim("f[2]/s/yes/l[0]/e"), `{"stop": true}`)
+	wantJSON(t, "e", v.stepInput(run, "f[2]/s/yes/l[1]/e"), `{"with": {"iteration": 1, "index": 2, "disk": "sda", "a": "a", "b": "b inside", "d": "d"}}`)
 
 	// The retry policy of a step is found by its path, at any depth.
-	v.ok(v.e.Fail(t.Context(), v.conn, v.claim("f[2]/s/yes/l[3]/e"), &sdk.Error{Code: "busy", Retryable: true}))
+	v.ok(v.e.Fail(t.Context(), v.conn, v.claim("f[2]/s/yes/l[1]/e"), &sdk.Error{Code: "busy", Retryable: true}))
 	h := v.history(run)
 	if last := h[len(h)-1]; last.Type != "step.requeued" || last.data["delay_ms"] != 3600000.0 {
 		t.Errorf("%s %v", last.Type, last.data)
 	}
+	_, err := v.conn.Exec(t.Context(), `UPDATE steps SET run_at = now() WHERE status = 'queued'`)
+	v.ok(err)
+	v.complete(v.claim("f[2]/s/yes/l[1]/e"), `{"stop": true, "n": 1}`)
+	v.wantRun(run, "success", "null", "null")
+	wantJSON(t, "f", v.stepOutput(run, "f"), `[null, null, {"stop": true, "n": 1}]`)
 }
 
 // Inside a container of on_failure, the steps of the top scope come last.
 func TestExpressionsInsideContainersOfOnFailure(t *testing.T) {
 	v := newEnv(t)
-	run := v.byHand(steps(node("a", ""), node("b", ""), node("breaks", "")) + onFailure(
-		node("b", `"needs": []`), node("hold", `"needs": []`),
-		`{"id": "f", "type": "foreach", "needs": ["b", "hold"], "items": [1], "as": "who", "steps": [`+
-			node("tell", `"with": {"a": "${steps.a.output.n}", "b": "${steps.b.output.n}", "who": "${who}", "step": "${run.failed_step}", "code": "${run.error.code}"}`)+`]}`))
+	run := v.run(steps(node("a", ""), node("b", ""), node("breaks", "")) + onFailure(node("b", ""), foreach("f", `"items": ["ops"], "as": "who"`,
+		node("tell", `"with": {"a": "${steps.a.output.n}", "b": "${steps.b.output.n}", "who": "${who}", "step": "${run.failed_step}", "code": "${run.error.code}"}`))))
 	v.complete(v.claim("a"), `{"n": "a"}`)
 	v.complete(v.claim("b"), `{"n": "b of the top scope"}`)
 	v.fail(v.claim("breaks"), "bad")
 	v.complete(v.claim("@on_failure/b"), `{"n": "b of on_failure"}`)
-	v.claim("@on_failure/hold")
-	v.openInside(run, "@on_failure/f", "@on_failure/f[0]", `{"who": "ops", "index": 0}`)
 	wantJSON(t, "tell", v.stepInput(run, "@on_failure/f[0]/tell"), `{"with": {"a": "a", "b": "b of on_failure", "who": "ops", "step": "breaks", "code": "bad"}}`)
 }

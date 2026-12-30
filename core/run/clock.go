@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -16,6 +17,7 @@ type Due struct {
 	Late bool   // a container past its time limit
 
 	step, scope pgtype.UUID
+	kind        string // not set if it is late
 	waitingFor  string
 }
 
@@ -34,15 +36,16 @@ func ListDue(ctx context.Context, conn Database, most int32) (list []Due, err er
 		}
 		timers, err := q.DueTimers(ctx, most)
 		for _, s := range timers {
-			list = append(list, Due{Run: s.RunID, Path: s.Path, step: s.ID, scope: s.ScopeID, waitingFor: forTimer})
+			list = append(list, Due{Run: s.RunID, Path: s.Path, step: s.ID, scope: s.ScopeID, kind: s.Kind, waitingFor: forTimer})
 		}
 		return err
 	})
 	return list, err
 }
 
-// Wake lets a wait go on, or fails a container that is late, and moves the run along. It
-// returns false if the step has ended already, as after a cancel.
+// Wake ends a wait whose time has come, lets a container open its next scopes, or fails one
+// that is late, and moves the run along. It returns false if the step does not wait for this
+// any more, as after a cancel.
 func (e *Engine) Wake(ctx context.Context, conn Database, d Due) (woken bool, err error) {
 	// Failing a container closes what is inside, so that needs the run alone from the start.
 	err = e.moving(ctx, conn, d.Run, d.Late, func(m *move) error {
@@ -52,10 +55,17 @@ func (e *Engine) Wake(ctx context.Context, conn Database, d Due) (woken bool, er
 		if err != nil {
 			return err
 		}
-		if !d.Late {
-			woken, err = m.endWaiting(ctx, d.step, forTimer, nil, nil)
-		} else {
+		switch {
+		case d.Late:
 			woken, err = m.expire(ctx, locked, d)
+		case opensScopes(d.kind):
+			woken, err = m.resume(ctx, d)
+			if err != nil || !woken {
+				return err
+			}
+			return m.work(ctx) // its own scope only goes on when it has ended
+		default:
+			woken, err = m.endWaiting(ctx, d.step, forTimer, nil, nil)
 		}
 		if err != nil || !woken {
 			return err
@@ -79,5 +89,30 @@ func (m *move) expire(ctx context.Context, locked db.LockScopeRow, d Due) (bool,
 		return false, err
 	}
 	i := slices.IndexFunc(s.steps, func(s *step) bool { return s.ID == d.step })
-	return true, m.closeInside(ctx, s.steps[i])
+	return true, m.closeInside(ctx, insideOf(s.steps[i]))
+}
+
+// resume lets a loop go on after its delay, or a container that had left the rest of its work
+// to another transaction.
+func (m *move) resume(ctx context.Context, d Due) (bool, error) {
+	row, err := m.q.StartContainer(ctx, db.StartContainerParams{ID: d.step})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	c := &container{id: d.step, scope: d.scope, path: d.Path, done: int(row.DoneChildren), total: int(row.ExpectedChildren.Int32)}
+	if err := m.waitingEvent(ctx, c, forChildren, data{}); err != nil {
+		return true, err
+	}
+	if !m.define(c) {
+		if _, err := m.endWaiting(ctx, c.id, forChildren, nil, m.unreadable()); err != nil {
+			return true, err
+		}
+		m.todo = append(m.todo, c.scope)
+		return true, nil
+	}
+	_, err = m.goOn(ctx, c)
+	return true, err
 }

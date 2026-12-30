@@ -1,6 +1,6 @@
 # Containers
 
-Design note for M4, as of 29 December 2026: `switch`, `foreach`, `loop` and `wait`. The owner approved it on 30 December 2026, together with the SQL in [m4-containers.patch](m4-containers.patch). The patch is now applied. The build takes three sessions; [the status page](../STATUS.md) says what is done.
+Design note for M4, as of 29 December 2026: `switch`, `foreach`, `loop` and `wait`. The owner approved it on 30 December 2026, together with the SQL in [m4-containers.patch](m4-containers.patch). The patch is applied and all three sessions are built. What came out differently, or was tried only then, is in the reports of [session 2](../status/m4-switch-wait.md) and [session 3](../status/m4-foreach-loop.md).
 
 ## In short
 

@@ -39,6 +39,15 @@ func when(id, condition string, list ...string) string {
 
 func otherwise(list ...string) string { return `"default": [` + strings.Join(list, ", ") + `]` }
 
+// foreach has its items in more, and loop its max_iterations.
+func foreach(id, more string, list ...string) string {
+	return `{"id": "` + id + `", "type": "foreach", ` + more + `, ` + steps(list...) + `}`
+}
+
+func loop(id, more string, list ...string) string {
+	return `{"id": "` + id + `", "type": "loop", ` + more + `, ` + steps(list...) + `}`
+}
+
 func wait(id, more string) string { return `{"id": "` + id + `", "type": "wait", ` + more + `}` }
 
 // trace writes the history of a run as docs/design/m4-containers.md does: after the path, in
@@ -123,8 +132,7 @@ func (v *env) stepOutput(run, path string) string {
 	return v.one(`SELECT output::text FROM steps WHERE run_id = $1 AND path = $2`, run, path)
 }
 
-// The sequences in the section "Events" of docs/design/m4-containers.md, for the two types
-// that this version of the engine has.
+// The sequences in the section "Events" of docs/design/m4-containers.md, for switch and wait.
 
 func TestEventsOfAWait(t *testing.T) {
 	v := newEnv(t)
@@ -528,15 +536,17 @@ func TestALostStepInACancelledContainer(t *testing.T) {
 func TestClosingWaitsForOthers(t *testing.T) {
 	v := newEnv(t)
 	for _, tc := range []struct {
-		name, beside string
-		waits        bool
+		name, body, path string
+		waits            bool
 	}{
-		{"nothing", node("a", `"needs": []`), false},
-		{"a wait", wait("a", `"needs": [], "for": "1h"`), false},
-		{"a container", choice("a", `"needs": []`, when("one", "true", wait("w", `"for": "1h"`))), true},
+		{"nothing", node("n", `"needs": []`) + ", " + node("a", `"needs": []`), "n", false},
+		{"a wait", node("n", `"needs": []`) + ", " + wait("a", `"needs": [], "for": "1h"`), "n", false},
+		{"a container", node("n", `"needs": []`) + ", " + choice("a", `"needs": []`, when("one", "true", wait("w", `"for": "1h"`))), "n", true},
+		{"no other item", foreach("f", `"items": [1, 2]`, node("n", "")), "f[0]/n", false},
+		{"another item", foreach("f", `"items": [1, 2], "concurrency": 2`, node("n", "")), "f[0]/n", true},
 	} {
-		run := v.run(steps(node("n", `"needs": []`), tc.beside))
-		n := v.claim("n")
+		run := v.run(steps(tc.body))
+		n := v.claim(tc.path)
 		tx, err := testdb.Engine(t, v.cfg).Begin(t.Context())
 		v.ok(err)
 		var id pgtype.UUID
@@ -562,7 +572,7 @@ func TestClosingWaitsForOthers(t *testing.T) {
 		if blocked {
 			v.ok(<-failed)
 		}
-		v.wantRun(run, "failed", "null", `{"code": "bad", "message": "no", "step": "n"}`)
+		v.wantRun(run, "failed", "null", `{"code": "bad", "message": "no", "step": "`+tc.path+`"}`)
 	}
 }
 

@@ -166,18 +166,41 @@ func (e *Engine) Canceled(ctx context.Context, conn Database, a Attempt) error {
 	})
 }
 
+// terms are how a transaction that moves runs along begins.
+type terms struct {
+	alone bool // it has the run to itself
+	few   bool // it opens only a few scopes
+}
+
+// A transaction ends with one of these when it has to begin again on other terms.
 var (
-	// errAlone ends a transaction that has to begin again with the run to itself: the run is
-	// being cancelled, or something inside a container has to be closed.
+	// The run is being cancelled, or something inside a container has to be closed.
 	errAlone = errors.New("the transaction needs the run to itself")
-	errNoRun = errors.New("the run was pruned")
+	// The scopes that it has opened are too much work.
+	errFew = errors.New("the transaction has to open fewer scopes")
 )
 
-// moving runs one transaction that moves a run along, and a second time with the run to
-// itself if it turns out to need that.
+// transactOn runs f in a transaction, and again if it turns out to need other terms.
+func transactOn(ctx context.Context, conn Database, on terms, f func(*db.Queries, terms) error) error {
+	for {
+		err := transact(ctx, conn, func(q *db.Queries) error { return f(q, on) })
+		switch {
+		case errors.Is(err, errAlone) && !on.alone:
+			on.alone = true
+		case errors.Is(err, errFew) && !on.few:
+			on.few = true
+		default:
+			return err
+		}
+	}
+}
+
+var errNoRun = errors.New("the run was pruned")
+
+// moving runs one transaction that moves a run along.
 func (e *Engine) moving(ctx context.Context, conn Database, run pgtype.UUID, alone bool, f func(*move) error) error {
-	try := func(q *db.Queries) error {
-		m, err := e.open(ctx, q, run, alone)
+	return transactOn(ctx, conn, terms{alone: alone}, func(q *db.Queries, on terms) error {
+		m, err := e.open(ctx, q, run, on)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNoRun
 		}
@@ -185,13 +208,7 @@ func (e *Engine) moving(ctx context.Context, conn Database, run pgtype.UUID, alo
 			return err
 		}
 		return f(m)
-	}
-	err := transact(ctx, conn, try)
-	if errors.Is(err, errAlone) {
-		alone = true
-		err = transact(ctx, conn, try)
-	}
-	return err
+	})
 }
 
 // report runs one transaction: the run is locked, store stores what happened to the step,

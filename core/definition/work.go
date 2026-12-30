@@ -26,26 +26,35 @@ import (
 // A unit is about the work of 5 nanoseconds. It is counted and never timed, so that a
 // retry and another machine give the same answer.
 
-// workLimit is what the expressions of one step may use together: half a second or so.
-const workLimit = 50_000_000
+// WorkLimit is what the expressions of one step may use together: half a second or so.
+const WorkLimit = 50_000_000
 
 var errTooMuchWork = errors.New("takes too much work")
 
-type meter struct{ used int }
+type meter struct {
+	used  int
+	total *int // counts for several meters together, without a limit of its own. It can be nil
+}
 
 func (m *meter) spend(n int) error {
-	if n < 0 || n > workLimit-m.used {
-		m.used = workLimit
-		return errTooMuchWork
+	tooMuch := n < 0 || n > WorkLimit-m.used
+	if tooMuch {
+		n = WorkLimit - m.used
 	}
 	m.used += n
+	if m.total != nil {
+		*m.total += n
+	}
+	if tooMuch {
+		return errTooMuchWork
+	}
 	return nil
 }
 
 // spendOn charges for every element of a value, at any depth. Counting them is work too,
 // so it stops as soon as they are too many.
 func (m *meter) spendOn(v any, each int) error {
-	return m.spend(each * deepSize(v, (workLimit-m.used)/each+1))
+	return m.spend(each * deepSize(v, (WorkLimit-m.used)/each+1))
 }
 
 // What the price of a function or an operator is multiplied with.
@@ -182,7 +191,7 @@ func (m *meter) functions() map[string]func(...any) (any, error) {
 	charge := func(by measure) func(...any) (any, error) {
 		return func(args ...any) (any, error) {
 			each, v := args[0].(int), args[1]
-			return v, m.spend(each * by.size(v, (workLimit-m.used)/each+1))
+			return v, m.spend(each * by.size(v, (WorkLimit-m.used)/each+1))
 		}
 	}
 	return map[string]func(...any) (any, error){
@@ -226,7 +235,7 @@ func (m *meter) uniq(list any) (any, error) {
 				floats[f] = true
 			}
 		} else {
-			size := 10 * deepSize(v, workLimit)
+			size := 10 * deepSize(v, WorkLimit)
 			for _, o := range others {
 				if err := m.spend(size); err != nil {
 					return nil, err

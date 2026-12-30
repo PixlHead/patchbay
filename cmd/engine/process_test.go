@@ -50,6 +50,9 @@ func TestProcesses(t *testing.T) {
 		"stop and start":      testStopAndStart,
 		"kill and start":      testKillAndStart,
 		"a second signal":     testSecondSignal,
+		"20 items":            test20Items,
+		"three deep":          testThreeDeep,
+		"waits":               testWaits,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -469,5 +472,109 @@ func testSecondSignal(s *system) {
 	}
 	if got := s.one(`SELECT status || ' ' || (SELECT count(*) FROM events WHERE type = 'worker.stopped') FROM steps`); got != "running 0" {
 		s.Errorf("the step, and clean stops: %s", got)
+	}
+}
+
+// Two workers have slots for all the items, and still only two are open at a time.
+func test20Items(s *system) {
+	s.worker()
+	s.worker()
+	s.until("2", `SELECT count(*)::text FROM events WHERE type = 'worker.started'`)
+	run := s.start(workflow(object{"id": "f", "type": "foreach", "items": "${1..20}", "concurrency": 2, "steps": []object{
+		{"id": "nap", "type": "node", "node": "testkit.sleep", "with": object{"for": "50ms"}},
+		{"id": "say", "type": "node", "node": "testkit.echo", "with": object{"n": "${item}", "at": "${index}"}},
+	}}))
+	s.ends(run, "success")
+	if got := s.one(`SELECT max(open)::text || ' ' || count(*) FROM (SELECT sum(CASE type WHEN 'scope.opened' THEN 1 ELSE -1 END) OVER (ORDER BY id) AS open
+		FROM events WHERE run_id = $1 AND type LIKE 'scope.%' AND data->>'path' <> '') t`, run); got != "2 40" {
+		s.Errorf("the most scopes open at once, and their events: %s, want 2 40", got)
+	}
+	// The same by the times of the steps: how many others ran when one began.
+	if got := s.one(`SELECT max(n)::text FROM (SELECT (SELECT count(*) FROM steps o WHERE o.kind = 'node' AND o.started_at <= s.started_at AND o.finished_at > s.started_at) AS n
+		FROM steps s WHERE kind = 'node') t`); got != "2" {
+		s.Errorf("the most steps at once: %s, want 2", got)
+	}
+	if got := s.one(`SELECT bool_and(o->>'n' = i::text AND o->>'at' = (i - 1)::text)::text || ' ' || count(*) FROM steps, jsonb_array_elements(output) WITH ORDINALITY AS t(o, i)
+		WHERE path = 'f'`); got != "true 20" {
+		s.Errorf("the output has every item in its place: %s", got)
+	}
+}
+
+// A switch in a loop in a foreach. All the processes are killed while a step at the bottom
+// runs, and others take it from there. Then a step at the bottom fails.
+func testThreeDeep(s *system) {
+	deep := func(bottom object) object {
+		return workflow(
+			object{"id": "a", "type": "foreach", "items": []string{"x", "y"}, "concurrency": 2, "steps": []object{
+				{"id": "b", "type": "loop", "max_iterations": 3, "until": "${steps.c.output.n == 1}", "steps": []object{
+					{"id": "c", "type": "switch", "cases": []object{{"id": "yes", "when": "${item != ''}", "steps": []object{
+						bottom, {"id": "e", "type": "node", "node": "testkit.echo", "with": object{"n": "${loop.iteration}", "item": "${item}"}},
+					}}}},
+				}},
+			}},
+			object{"id": "z", "type": "node", "node": "testkit.echo", "with": object{"a": "${steps.a.output}"}})
+	}
+	first := []*started{s.launch("serve"), s.launch("serve")}
+	run := s.start(deep(object{"id": "d", "type": "node", "node": "testkit.sleep", "with": object{"for": "${loop.iteration == 1 ? '3s' : '10ms'}"}}))
+	s.until("2", `SELECT count(*)::text FROM steps WHERE status = 'running' AND path LIKE 'a[_]/b[1]/c/yes/d'`)
+	for _, p := range first {
+		s.kill(p)
+	}
+	s.launch("serve")
+	s.launch("serve")
+	s.ends(run, "success")
+	if got, want := s.one(`SELECT output->>'a' FROM steps WHERE run_id = $1 AND path = 'z'`, run), `[{"n": 1, "item": "x"}, {"n": 1, "item": "y"}]`; got != want {
+		s.Errorf("the output is %s, want %s", got, want)
+	}
+	if got, want := s.one(`SELECT string_agg(path || ' ' || attempt, ', ' ORDER BY path) FROM steps WHERE run_id = $1 AND kind = 'node'`, run),
+		"a[0]/b[0]/c/yes/d 1, a[0]/b[0]/c/yes/e 1, a[0]/b[1]/c/yes/d 2, a[0]/b[1]/c/yes/e 1, "+
+			"a[1]/b[0]/c/yes/d 1, a[1]/b[0]/c/yes/e 1, a[1]/b[1]/c/yes/d 2, a[1]/b[1]/c/yes/e 1, z 1"; got != want {
+		s.Errorf("the steps and their attempts:\n got %s\nwant %s", got, want)
+	}
+
+	run = s.start(deep(object{"id": "d", "type": "node", "node": "testkit.fail", "if": "${item == 'y' && loop.iteration == 0}", "with": object{"code": "broken", "message": "no luck"}}))
+	s.ends(run, "failed")
+	if got, want := s.one(`SELECT concat_ws(' ', error->>'code', error->>'message', error->>'step') FROM runs WHERE id = $1`, run), "broken no luck a[1]/b[0]/c/yes/d"; got != want {
+		s.Errorf("the run failed with %q, want %q", got, want)
+	}
+	if got := s.one(`SELECT (SELECT count(*) FROM steps WHERE finished_at IS NULL) || ' ' || (SELECT count(*) FROM scopes WHERE finished_at IS NULL)`); got != "0 0" {
+		s.Errorf("steps and scopes that are open: %s", got)
+	}
+}
+
+// A wait and the delay of a loop hold no worker. They end while no process is there, and go on
+// as soon as there is one again.
+func testWaits(s *system) {
+	first := []*started{s.launch("serve"), s.launch("serve")}
+	run := s.start(workflow(
+		object{"id": "w", "type": "wait", "for": "5s"},
+		object{"id": "l", "type": "loop", "needs": []string{}, "max_iterations": 2, "delay": "5s", "steps": []object{{"id": "x", "type": "node", "node": "testkit.echo"}}},
+		object{"id": "past", "type": "wait", "needs": []string{"w", "l"}, "until": "${run.started_at}"},
+		object{"id": "last", "type": "node", "node": "testkit.echo"},
+	))
+	s.until("2", `SELECT count(*)::text FROM steps WHERE waiting_for = 'timer'`)
+	if got := s.one(`SELECT count(*)::text FROM steps WHERE status = 'running'`); got != "0" {
+		s.Errorf("%s steps are held by a worker during the wait", got)
+	}
+	for _, p := range first {
+		s.kill(p)
+	}
+	s.until("2", `SELECT count(*)::text FROM steps WHERE waiting_for = 'timer' AND run_at <= now()`)
+	began := time.Now()
+	s.launch("serve")
+	s.launch("serve")
+	s.ends(run, "success")
+	if took := time.Since(began); took > 10*time.Second {
+		s.Errorf("it took %v to go on", took)
+	}
+	if got := s.one(`SELECT string_agg(path || ' ' || status, ', ' ORDER BY path) FROM steps`); got != "l success, l[0]/x success, l[1]/x success, last success, past success, w success" {
+		s.Errorf("steps: %s", got)
+	}
+	if got := s.one(`SELECT (w.finished_at >= w.started_at + interval '5 seconds' AND b.started_at >= a.finished_at + interval '5 seconds')::text
+		FROM steps w, steps a, steps b WHERE w.path = 'w' AND a.path = 'l[0]/x' AND b.path = 'l[1]/x'`); got != "true" {
+		s.Error("the wait or the delay was too short")
+	}
+	if got := s.one(`SELECT string_agg(type || ' ' || (data->>'for'), ', ' ORDER BY id) FROM events WHERE type = 'step.waiting' AND data->>'path' = 'l'`); got != "step.waiting children, step.waiting timer, step.waiting children" {
+		s.Errorf("events of the loop: %s", got)
 	}
 }

@@ -58,7 +58,7 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
-They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and no `wait` ends without it.
+They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no `wait` ends and no `loop` goes on after its `delay`.
 
 On the first Ctrl-C or SIGTERM, `serve` and `worker` take no more steps and wait up to 30 seconds for those that are running. A second one ends them at once. `docker stop` waits only 10 seconds unless told otherwise, so raise its limit above 30.
 
@@ -73,7 +73,15 @@ PATCHBAY_PING_CREDENTIAL=ops_pings engine serve
 
 Without it the pings wait in the database, and all go out once it is set.
 
-A workflow that uses `concurrency`, `require_approval` or a step type other than `node`, `switch` and `wait` can be saved but not started.
+A workflow that uses `concurrency` for the whole workflow, `require_approval`, or a step of the type `agent` or `approval` can be saved but not started.
+
+`switch`, `foreach`, `loop` and `wait` can be inside each other at any depth. [The design note](docs/design/m4-containers.md#the-four-types) says how each one works. What is easy to miss:
+
+- `index` and `loop.iteration` start at 0, as do the numbers in paths such as `check_hosts[2]/df`.
+- A `foreach` takes one item at a time unless `concurrency` says otherwise. It fails with `too_many_items` if the list is longer than `max_items`, which is 1,000 unless given.
+- The outputs of all items of a `foreach` may have 4 MiB together. Over that it fails with `bad_output`.
+- A `loop` whose `until` is still false after `max_iterations` fails with `exhausted` and keeps its output. With `on_exhausted: continue` the run goes on all the same.
+- A container has no time limit unless it has a `timeout`. When it is reached, steps that are running inside finish first.
 
 The expressions of one step may do a limited amount of work together. A step that needs more fails with `bad_expression`. [The design note](docs/design/m3-running.md#a-limit-on-expressions) shows how much that is.
 
