@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -242,6 +243,105 @@ func TestParams(t *testing.T) {
 	// The catalog serves every run, so filling in a default must not change it.
 	if n, _ := c.Node("params.typed"); !reflect.DeepEqual(n.Params, decoded(t, paramNodes).(map[string]any)["nodes"].([]any)[0].(map[string]any)["params"]) {
 		t.Error("the manifest was changed")
+	}
+}
+
+// What a container adds: its item under the name it gives it, index and loop. The inner
+// scopes come first.
+func TestVars(t *testing.T) {
+	f := facts()
+	f.Vars = [][]byte{
+		[]byte(`{"loop": {"iteration": 0}}`), nil,
+		[]byte(`{"disk": {"size": 1.50, "id": 9007199254740993}, "index": 2}`),
+		[]byte(`{"loop": {"iteration": 7}}`),
+		[]byte(`{"host": null, "disk": "hidden", "index": 9}`),
+	}
+	r := resolver(t, f)
+	for in, want := range map[string]string{
+		"${disk}": `{"size": 1.5, "id": 9007199254740993}`, "${disk.size * 2}": `3`, "${host}": `null`, "${index}": `2`, "${loop.iteration}": `0`,
+		"${input.ports[index - 1]}": `"80"`, "disk ${index} of ${input.host}": `"disk 2 of a.example"`, "${loop.iteration + index == 2}": `true`,
+		"${filter(input.list, # == 1)[loop.iteration]}": `1`, "${steps.done.output.code + index}": `5`,
+	} {
+		if got, err := r.Value("with.x", in); err != nil || !reflect.DeepEqual(got, decoded(t, want)) {
+			t.Errorf("%s: got %#v, %v; want %s", in, got, err, want)
+		}
+	}
+	// A run refuses what the checks on saving refuse, with the same words.
+	for expression, want := range map[string]string{
+		"${loop.nope}":        "unknown field nope",
+		"${index + 'x'}":      `invalid operation: + (mismatched types int and string)`,
+		"${loop.iteration.x}": "type int has no field x",
+		"${other}":            "unknown name other",
+	} {
+		_, err := r.Value("with.x", expression)
+		failsWith(t, err, "bad_expression", "with.x: "+want+", in "+expression)
+		doc := flow(`{"id": "f", "type": "foreach", "items": [1], "as": "disk", "steps": [
+			{"id": "l", "type": "loop", "max_iterations": 1, "steps": [{"id": "n", "type": "node", "node": "test.get", "with": {"url": "` + expression + `"}}]}]}`)
+		if got := problemsOf(t, nodes(t), doc); len(got) != 1 || !strings.Contains(got[0], want+", in "+expression) {
+			t.Errorf("on saving, %s: %q", expression, got)
+		}
+	}
+	// Without a container around it, none of them is there.
+	for _, name := range []string{"disk", "index", "loop"} {
+		_, err := resolver(t, facts()).Value("with.x", "${"+name+"}")
+		failsWith(t, err, "bad_expression", "with.x: unknown name "+name+", in ${"+name+"}")
+	}
+
+	f.Vars = [][]byte{[]byte(`{"index": `)}
+	if _, err := NewResolver(f); err == nil || !strings.Contains(err.Error(), "the variables of a scope: ") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// Steps can be added after the resolver was made, and a copy for one step sees them too.
+func TestSetStep(t *testing.T) {
+	f := facts()
+	f.Steps = nil
+	r := resolver(t, f)
+	one := r.ForStep()
+	const read = "${steps.late.output.x}"
+	_, err := one.Value("with.x", read)
+	failsWith(t, err, "bad_expression", `with.x: there is no step "late", in `+read)
+	for _, tc := range []struct {
+		step StepFacts
+		want string // empty: it has not ended
+	}{
+		{StepFacts{Status: "running"}, ""},
+		{StepFacts{Status: "success", Output: []byte(`{"x": 5}`)}, "5"},
+		{StepFacts{Status: "pending"}, ""},
+		{StepFacts{Status: "success", Output: []byte(`{"x": 6}`)}, "6"},
+	} {
+		if err := r.SetStep("late", tc.step); err != nil {
+			t.Fatal(err)
+		}
+		got, err := one.Value("with.x", read)
+		if tc.want == "" {
+			failsWith(t, err, "bad_expression", `with.x: step "late" is not sure to have finished at this point; add it to needs, in `+read)
+		} else if err != nil || got != json.Number(tc.want) {
+			t.Errorf("got %v, %v; want %s", got, err, tc.want)
+		}
+	}
+}
+
+func TestStepsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []any
+		want   []string
+	}{
+		{"nothing", nil, nil},
+		{"no expression", []any{"steps.a", "$${steps.a.output}", 5, nil, true, map[string]any(nil)}, nil},
+		{"one", []any{"${steps.a.output.x}"}, []string{"a"}},
+		{"each once and in order", []any{"${steps.b.output + steps.a.output} ${steps.b.status}", "${steps.a.error.code}"}, []string{"a", "b"}},
+		{"in brackets", []any{"${steps['a'].output}", `${steps["b"]?.output}`}, []string{"a", "b"}},
+		{"at any depth", []any{decoded(t, `{"x": [1, {"y": "at ${steps.a.output}"}], "${steps.no.output}": "${steps.b.output}"}`)}, []string{"a", "b"}},
+		{"inside a function", []any{"${filter(steps.a.output.list, # == steps.b.output.x)[0]}", "${let s = steps.c.output; s.x}"}, []string{"a", "b", "c"}},
+		{"in a text and in a field", []any{"${'steps.no.output' + input.steps.no}"}, nil},
+		{"one that is wrong adds none", []any{"${steps.a.}", "${steps.b.output", "${steps}", "${steps[input.x]}", "${steps.c.output}"}, []string{"c"}},
+	} {
+		if got := StepsRead(tc.values...); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -13,7 +13,6 @@ import (
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/internal/schemas"
 	"github.com/PixlHead/patchbay/sdk/manifest"
-	"github.com/expr-lang/expr/types"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -214,7 +213,7 @@ func (c *checker) checkStep(s *Step, path string, r *reach) {
 			c.checkWhole(path, fmt.Sprintf("cases[%d].when", i), b.When, reflect.Bool, r)
 			c.checkSteps(b.Steps, path+"/"+b.ID, r)
 		}
-		c.checkSteps(s.Default, path+"/default", r)
+		c.checkSteps(s.Default, path+"/"+defaultBranch, r)
 	case ForeachStep:
 		if text, ok := s.Items.(string); ok {
 			c.checkWhole(path, "items", text, reflect.Slice, r)
@@ -225,9 +224,9 @@ func (c *checker) checkStep(s *Step, path string, r *reach) {
 		if slices.Contains(reserved, s.As) {
 			c.add(path, "as", RuleExpression, "%q already has a meaning in expressions; choose another name", s.As)
 		}
-		c.checkSteps(s.Steps, path, r.with(types.Map{s.As: types.Any, "index": types.Int}))
+		c.checkSteps(s.Steps, path, r.with(varsOf(s.As, "index")))
 	case LoopStep:
-		inner := r.with(types.Map{"loop": types.Map{"iteration": types.Int}})
+		inner := r.with(varsOf("loop"))
 		done := c.checkSteps(s.Steps, path, inner)
 		if s.Until != "" {
 			c.checkWhole(path, "until", s.Until, reflect.Bool, done)
