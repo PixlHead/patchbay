@@ -160,7 +160,7 @@ func TestErrorsOfANode(t *testing.T) {
 		t.Errorf("a nil *sdk.Error: %+v", got)
 	}
 	// Every code of the design's tables belongs to the engine.
-	for _, code := range []string{"timeout", "node_error", "panic", "bad_params", "bad_output", "bad_credential", "worker_lost", "denied", "timed_out", "bad_expression", "unknown_node"} {
+	for _, code := range []string{"timeout", "node_error", "panic", "bad_params", "bad_output", "bad_credential", "worker_lost", "denied", "timed_out", "bad_expression", "unknown_node", "too_many_items", "exhausted"} {
 		if got := fails(t, sdk.Fail(code, "x"), nil); got.Code != "node_error" {
 			t.Errorf("a node used the code %s", code)
 		}

@@ -174,6 +174,34 @@ func (r *Resolver) Condition(field, text string) (bool, error) {
 	return is, nil
 }
 
+// Timestamp gives the time in a field that is a timestamp, or one expression that gives one.
+func (r *Resolver) Timestamp(field, text string) (time.Time, error) {
+	v, err := r.Value(field, text)
+	if err != nil {
+		return time.Time{}, err
+	}
+	got := ""
+	switch v := v.(type) {
+	case string:
+		t, err := parseTimestamp(v)
+		if err == nil {
+			return t, nil
+		}
+		got = strconv.Quote(shortened(v))
+	case nil:
+		got = "null"
+	case bool:
+		got = "true or false"
+	case json.Number:
+		got = "a number"
+	case []any:
+		got = "a list"
+	default:
+		got = "an object"
+	}
+	return time.Time{}, badExpression(field, "must give a timestamp, such as 2027-01-31T09:00:00Z, not %s, in %s", got, text)
+}
+
 // Value evaluates the expressions at any depth of a JSON value. The result is a JSON
 // value again, with its numbers as json.Number. field names the value in errors.
 func (r *Resolver) Value(field string, v any) (any, error) {

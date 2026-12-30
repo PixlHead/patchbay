@@ -213,7 +213,7 @@ func (c *checker) checkStep(s *Step, path string, r *reach) {
 			c.checkWhole(path, fmt.Sprintf("cases[%d].when", i), b.When, reflect.Bool, r)
 			c.checkSteps(b.Steps, path+"/"+b.ID, r)
 		}
-		c.checkSteps(s.Default, path+"/"+defaultBranch, r)
+		c.checkSteps(s.Default, path+"/"+DefaultBranch, r)
 	case ForeachStep:
 		if text, ok := s.Items.(string); ok {
 			c.checkWhole(path, "items", text, reflect.Slice, r)
@@ -256,13 +256,20 @@ func (c *checker) checkStep(s *Step, path string, r *reach) {
 // such as an hour of one digit.
 var timestamp = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 
+func parseTimestamp(s string) (time.Time, error) {
+	if !timestamp.MatchString(s) {
+		return time.Time{}, errors.New("not in the form of RFC 3339")
+	}
+	return time.Parse(time.RFC3339, s)
+}
+
 // checkUntil checks when a wait ends: a timestamp, or one expression that gives it.
 func (c *checker) checkUntil(path, until string, r *reach) {
 	if hasExpr(until) {
 		c.checkWhole(path, "until", until, reflect.Invalid, r)
 		return
 	}
-	if _, err := time.Parse(time.RFC3339, until); err != nil || !timestamp.MatchString(until) {
+	if _, err := parseTimestamp(until); err != nil {
 		c.add(path, "until", RuleWait, "%q is neither a timestamp, such as 2027-01-31T09:00:00Z, nor an expression", until)
 	}
 }
