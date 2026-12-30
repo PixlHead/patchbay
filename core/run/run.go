@@ -146,7 +146,10 @@ func (e *Engine) Start(ctx context.Context, conn Database, workflow string, inpu
 		if err := m.event(ctx, "run.created", subject{}, by("operator", operator), data{"workflow_id": workflow, "version": current.Version.Int32}); err != nil {
 			return err
 		}
-		return m.openScope(ctx, "", v.workflow.Steps)
+		if err := m.openScope(ctx, "", v.workflow.Steps); err != nil {
+			return err
+		}
+		return m.work(ctx)
 	})
 	if err != nil {
 		return "", err

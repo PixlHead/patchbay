@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/PixlHead/patchbay/core/definition"
@@ -101,16 +99,11 @@ func workerEvent(ctx context.Context, q *db.Queries, kind string, w Worker) erro
 
 // backoff is how long a step waits before its next attempt, as its definition says.
 func (m *move) backoff(a Attempt) time.Duration {
-	w := m.version.workflow
-	steps, id := w.Steps, a.Path
-	if rest, ok := strings.CutPrefix(a.Path, onFailurePath+"/"); ok {
-		steps, id = w.OnFailure, rest
-	}
-	i := slices.IndexFunc(steps, func(s definition.Step) bool { return s.ID == id })
-	if i < 0 {
+	s, found := m.version.workflow.StepAt(a.Path)
+	if !found {
 		return 0 // this build cannot read the definition
 	}
-	r := retryOf(w, steps[i])
+	r := retryOf(m.version.workflow, s)
 	if r == nil {
 		return 0
 	}

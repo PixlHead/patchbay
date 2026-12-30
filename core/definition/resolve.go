@@ -17,6 +17,7 @@ import (
 	"github.com/PixlHead/patchbay/core/internal/schemas"
 	"github.com/PixlHead/patchbay/sdk"
 	"github.com/expr-lang/expr"
+	"github.com/expr-lang/expr/types"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -39,8 +40,11 @@ type Facts struct {
 	TriggerID    string // empty for a run that a person started
 	TriggerType  string // empty for a run that a person started: it reads as manual
 	ScheduledFor time.Time
-	// Steps holds every step in reach by its id, also those that have not ended. In
-	// on_failure the steps of the top scope are in reach too, unless one of its own has the id.
+	// Vars holds the variables of the scopes around, as they are stored, the innermost
+	// first. One of them hides those of the same name further out.
+	Vars [][]byte
+	// Steps holds the steps that are read, by their id, also those that have not ended. SetStep
+	// adds others later. StepsRead says which ones an expression needs.
 	Steps map[string]StepFacts
 }
 
@@ -93,13 +97,23 @@ func NewResolver(f Facts) (*Resolver, error) {
 		"trigger": map[string]any{"id": text(f.TriggerID), "type": triggerType, "scheduled_for": moment(f.ScheduledFor)},
 		"steps":   map[string]any{},
 	}}
+	names := types.Map{}
+	for _, stored := range slices.Backward(f.Vars) {
+		vars, _ := value("the variables of a scope", stored).(map[string]any)
+		for name, v := range vars {
+			names[name] = typeOfVar(name)
+			r.env[name] = v
+		}
+	}
+	r.reach = r.reach.with(names)
 	for id, s := range f.Steps {
 		faults = append(faults, r.SetStep(id, s))
 	}
 	return r, errors.Join(faults...)
 }
 
-// SetStep changes what expressions can read of one step, after it was skipped or failed.
+// SetStep sets what expressions can read of one step, also in the resolvers that ForStep
+// has returned.
 func (r *Resolver) SetStep(id string, s StepFacts) error {
 	steps := r.env["steps"].(map[string]any)
 	switch s.Status {

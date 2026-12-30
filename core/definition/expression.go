@@ -31,6 +31,26 @@ var (
 	stepType = types.Map{"output": types.Any, "status": types.String, "error": types.Any}
 )
 
+// typeOfVar is the type of a variable that a container adds. The checks on saving and the
+// run itself both use it. Any other name is that of an item, which can be anything.
+func typeOfVar(name string) types.Type {
+	switch name {
+	case "index":
+		return types.Int
+	case "loop":
+		return types.Map{"iteration": types.Int}
+	}
+	return types.Any
+}
+
+func varsOf(names ...string) types.Map {
+	vars := types.Map{}
+	for _, name := range names {
+		vars[name] = typeOfVar(name)
+	}
+	return vars
+}
+
 // reach is what an expression at one place may read.
 type reach struct {
 	outer *reach // the steps around the container this place is in
@@ -107,6 +127,40 @@ func (s *stepNames) Visit(n *ast.Node) {
 	}
 }
 
+// parse reads one expression and collects the steps it names.
+func parse(source string) (stepNames, error) {
+	names := stepNames{named: map[*ast.IdentifierNode]bool{}}
+	tree, err := parser.Parse(source)
+	if err == nil {
+		ast.Walk(&tree.Node, &names)
+	}
+	return names, err
+}
+
+// StepsRead returns the ids of the steps that the expressions in some values read, at any
+// depth. An expression that is wrong adds none: evaluating it says what is wrong with it.
+func StepsRead(values ...any) []string {
+	var ids []string
+	for _, v := range values {
+		switch v := v.(type) {
+		case string:
+			parts, _ := Template(v)
+			for _, p := range parts {
+				if p.Expr {
+					names, _ := parse(p.Text)
+					ids = append(ids, names.ids...)
+				}
+			}
+		case []any:
+			ids = append(ids, StepsRead(v...)...)
+		case map[string]any:
+			ids = append(ids, StepsRead(slices.Collect(maps.Values(v))...)...)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 // bareFunctions collects the functions that an expression names without calling them,
 // such as now or len. Expr accepts them, and gives a function or a null for each.
 type bareFunctions struct{ found map[ast.Node]bool }
@@ -149,12 +203,10 @@ func nowIs(now time.Time) expr.Option {
 // give, or reflect.Invalid for any. inside may be nil. now is what now() gives. The program
 // counts its work on m.
 func compile(source string, want reflect.Kind, r *reach, inside map[string]string, now time.Time, m *meter) (*vm.Program, []string) {
-	tree, err := parser.Parse(source)
+	names, err := parse(source)
 	if err != nil {
 		return nil, []string{exprMessage(err)}
 	}
-	names := stepNames{named: map[*ast.IdentifierNode]bool{}}
-	ast.Walk(&tree.Node, &names)
 	for _, named := range names.named {
 		if !named {
 			return nil, []string{`name one step, as in steps.<id>`}

@@ -291,6 +291,11 @@ func TestOverdue(t *testing.T) {
 		for _, x := range must(e.q.ExpireOverdueSteps(e.ctx, grace)) {
 			expired = append(expired, x.ID)
 		}
+		e.check("an overdue container is left to OverdueContainers", slices.Equal(expired, []pgtype.UUID{s}), expired)
+		for _, x := range must(e.q.OverdueContainers(e.ctx, 50)) {
+			expired = append(expired, x.ID)
+			must(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{ID: x.ID, WaitingFor: x.WaitingFor, Status: "failed", Error: []byte(`{"code": "timeout"}`)}))
+		}
 		e.check("overdue attempt and overdue container both fail with code timeout",
 			len(expired) == 2 && slices.Contains(expired, s) && slices.Contains(expired, container) &&
 				val[int](e, e.conn, `SELECT count(*) FROM steps WHERE id = ANY($1::uuid[]) AND status = 'failed'

@@ -20,6 +20,7 @@ type move struct {
 	run     pgtype.UUID
 	row     db.ReadRunRow
 	version *version
+	todo    []pgtype.UUID // the scopes that work has to move along
 }
 
 // open locks and reads the run, with ReadRun or lockRun. It must come first in the transaction.
@@ -29,7 +30,7 @@ func (e *Engine) open(ctx context.Context, q *db.Queries, run pgtype.UUID, read 
 		return nil, err
 	}
 	v, err := e.version(ctx, q, row.VersionID)
-	return &move{e, q, run, row, v}, err
+	return &move{engine: e, q: q, run: run, row: row, version: v}, err
 }
 
 func (m *move) event(ctx context.Context, kind string, about subject, who actor, d data) error {
@@ -67,7 +68,8 @@ func (m *move) stop(ctx context.Context) (running int, err error) {
 	return 0, m.finishRun(ctx, "canceled", nil, nil)
 }
 
-// openScope stores a scope with all its steps, and starts those that wait for nothing.
+// openScope stores a scope with all its steps, and leaves it to work to start those that wait
+// for nothing.
 func (m *move) openScope(ctx context.Context, path string, steps []definition.Step) error {
 	id := newID()
 	if err := m.q.CreateScope(ctx, db.CreateScopeParams{ID: id, RunID: m.run, Path: path}); err != nil {
@@ -83,7 +85,23 @@ func (m *move) openScope(ctx context.Context, path string, steps []definition.St
 	if err := m.event(ctx, "scope.opened", subject{scope: id}, theEngine, data{"path": path, "steps": ids}); err != nil {
 		return err
 	}
-	return m.advance(ctx, id)
+	m.todo = append(m.todo, id)
+	return nil
+}
+
+// work moves these scopes along, and then every scope that has to follow because of that. It
+// is a list, and advance never calls itself: each scope is read when its turn comes, and not
+// before something else in this transaction has changed it.
+func (m *move) work(ctx context.Context, scopes ...pgtype.UUID) error {
+	m.todo = append(m.todo, scopes...)
+	for len(m.todo) > 0 {
+		next := m.todo[0]
+		m.todo = m.todo[1:]
+		if err := m.advance(ctx, next); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // step is one step of the scope that is moved along.
@@ -102,10 +120,14 @@ func (s *step) ended() bool {
 
 // scope is the scope that is moved along.
 type scope struct {
-	id       pgtype.UUID
-	path     string
-	steps    []*step // in the order of the definition
+	id    pgtype.UUID
+	path  string
+	steps []*step // in the order of the definition
+
+	// What its expressions read, which m.resolver and m.readSteps fill in when one is evaluated.
 	resolver *definition.Resolver
+	around   []pgtype.UUID   // the scopes whose steps can be read, the nearest first
+	read     map[string]bool // the names of the steps that the resolver has as they are now
 }
 
 func (s *scope) broken() *step {
@@ -164,55 +186,89 @@ func (m *move) advance(ctx context.Context, id pgtype.UUID) error {
 
 func (m *move) loadScope(ctx context.Context, locked db.LockScopeRow) (*scope, error) {
 	s := &scope{id: locked.ID, path: locked.Path}
-	defined := m.version.workflow.Steps
-	if locked.Path == onFailurePath {
-		defined = m.version.workflow.OnFailure
-	}
 	rows, err := m.q.ListStepsInScope(ctx, locked.ID)
 	if err != nil {
 		return nil, err
 	}
-	facts := definition.Facts{
-		Now: m.row.DbNow.Time, Input: m.row.Input, RunID: m.run.String(), StartedAt: m.row.StartedAt.Time,
-		TriggerID: m.row.TriggerID.String, ScheduledFor: m.row.ScheduledFor.Time, Steps: map[string]definition.StepFacts{},
-	}
-	if locked.Path == onFailurePath {
-		top, failure, err := m.topScope(ctx)
-		if err != nil {
-			return nil, err
-		}
-		facts.Error = top.Error
-		if failure.Step != nil {
-			facts.FailedStep = *failure.Step
-		}
-		steps, err := m.q.ListStepsInScope(ctx, top.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range steps {
-			facts.Steps[r.StepKey] = factsOf(r)
-		}
-	}
+	defined := m.version.workflow.StepsOf(locked.Path)
 	for _, r := range rows {
-		facts.Steps[r.StepKey] = factsOf(r)
 		next := &step{ListStepsInScopeRow: r}
 		if i := slices.IndexFunc(defined, func(d definition.Step) bool { return d.ID == r.StepKey }); i >= 0 {
 			next.def, next.known = defined[i], true
 		}
 		s.steps = append(s.steps, next)
 	}
-	s.resolver, err = definition.NewResolver(facts)
-	return s, err
+	return s, nil
 }
 
-func factsOf(r db.ListStepsInScopeRow) definition.StepFacts {
-	return definition.StepFacts{Status: r.Status, Output: r.Output, Error: r.Error}
+// resolver returns what evaluates the expressions of one step of a scope, or the output of
+// the run. It knows no step until readSteps has read it.
+func (m *move) resolver(ctx context.Context, s *scope) (*definition.Resolver, error) {
+	if s.resolver != nil {
+		return s.resolver.ForStep(), nil
+	}
+	facts := definition.Facts{
+		Now: m.row.DbNow.Time, Input: m.row.Input, RunID: m.run.String(), StartedAt: m.row.StartedAt.Time,
+		TriggerID: m.row.TriggerID.String, ScheduledFor: m.row.ScheduledFor.Time,
+	}
+	scopes, err := m.q.EnclosingScopes(ctx, s.id)
+	if err != nil {
+		return nil, err
+	}
+	var around []pgtype.UUID
+	outermost := ""
+	for _, e := range scopes {
+		around, facts.Vars, outermost = append(around, e.ID), append(facts.Vars, e.Vars), e.Path
+	}
+	if outermost == onFailurePath {
+		top, failure, err := m.topScope(ctx)
+		if err != nil {
+			return nil, err
+		}
+		around, facts.Error = append(around, top.ID), top.Error
+		if failure.Step != nil {
+			facts.FailedStep = *failure.Step
+		}
+	}
+	r, err := definition.NewResolver(facts)
+	if err != nil {
+		return nil, err
+	}
+	s.resolver, s.around, s.read = r, around, map[string]bool{}
+	return r.ForStep(), nil
+}
+
+// readSteps reads the steps that the expressions in a value name, for every resolver of the
+// scope. Outputs can be large, so nothing else reads them.
+func (m *move) readSteps(ctx context.Context, s *scope, value any) error {
+	names := slices.DeleteFunc(definition.StepsRead(value), func(id string) bool { return s.read[id] })
+	if len(names) == 0 {
+		return nil
+	}
+	rows, err := m.q.ReadResults(ctx, db.ReadResultsParams{Column1: s.around, Column2: names})
+	if err != nil {
+		return err
+	}
+	nearest := map[string]db.ReadResultsRow{}
+	for _, r := range rows {
+		other, found := nearest[r.StepKey]
+		if !found || slices.Index(s.around, r.ScopeID) < slices.Index(s.around, other.ScopeID) {
+			nearest[r.StepKey] = r
+		}
+	}
+	for id, r := range nearest {
+		if err := s.resolver.SetStep(id, definition.StepFacts{Status: r.Status, Output: r.Output, Error: r.Error}); err != nil {
+			return err
+		}
+		s.read[id] = true
+	}
+	return nil
 }
 
 // start queues a step whose turn has come, or skips it, or fails it when something in its
 // definition turns out to be wrong.
 func (m *move) start(ctx context.Context, s *scope, step *step) error {
-	input, wanted, err := m.resolve(s.resolver.ForStep(), step)
+	input, wanted, err := m.resolve(ctx, s, step)
 	if err != nil {
 		return m.failPending(ctx, s, step, err)
 	}
@@ -226,15 +282,26 @@ func (m *move) start(ctx context.Context, s *scope, step *step) error {
 	return m.stepEvent(ctx, s, step, "step.queued", data{})
 }
 
-// resolve gives the input of a step, or false when its condition says to skip it.
-func (m *move) resolve(r *definition.Resolver, step *step) (input []byte, wanted bool, err error) {
+// resolve gives the input of a step, or false when its condition says to skip it. An error
+// that is no *sdk.Error comes from the database.
+func (m *move) resolve(ctx context.Context, s *scope, step *step) (input []byte, wanted bool, err error) {
 	if !step.known {
 		return nil, false, sdk.Fail("unknown_node", "this build of the engine cannot read the definition of the step: %v", m.version.err)
 	}
+	r, err := m.resolver(ctx, s)
+	if err != nil {
+		return nil, false, err
+	}
 	if step.def.If != "" {
+		if err := m.readSteps(ctx, s, step.def.If); err != nil {
+			return nil, false, err
+		}
 		if wanted, err := r.Condition("if", step.def.If); err != nil || !wanted {
 			return nil, false, err
 		}
+	}
+	if err := m.readSteps(ctx, s, step.def.With); err != nil {
+		return nil, false, err
 	}
 	with, err := r.Params(m.engine.nodes, step.def.Node, step.def.With)
 	if err != nil {
@@ -263,9 +330,7 @@ func (m *move) skip(ctx context.Context, s *scope, step *step, reason string) er
 		return err
 	}
 	step.Status = "skipped"
-	if err := s.resolver.SetStep(step.StepKey, factsOf(step.ListStepsInScopeRow)); err != nil {
-		return err
-	}
+	delete(s.read, step.StepKey) // it reads differently now
 	return m.stepEvent(ctx, s, step, "step.skipped", data{"reason": reason})
 }
 
@@ -278,9 +343,7 @@ func (m *move) failPending(ctx context.Context, s *scope, step *step, cause erro
 		return err
 	}
 	step.Status, step.Error = "failed", stored
-	if err := s.resolver.SetStep(step.StepKey, factsOf(step.ListStepsInScopeRow)); err != nil {
-		return err
-	}
+	delete(s.read, step.StepKey) // it reads differently now
 	return m.stepEvent(ctx, s, step, "step.failed", data{"attempt": 0, "code": failure.Code})
 }
 
@@ -358,15 +421,12 @@ func (m *move) failScope(ctx context.Context, s *scope) error {
 // does not say so, because a step that was stopped while it waited for another attempt has
 // failed too, at the same time. But that comes later in the log, as it follows from the first.
 func (m *move) cause(ctx context.Context, s *scope) (*step, error) {
-	history, err := m.q.RunHistory(ctx, m.run)
+	failed, err := m.q.FailuresInScope(ctx, db.FailuresInScopeParams{RunID: m.run, ScopeID: s.id})
 	if err != nil {
 		return nil, err
 	}
-	for _, h := range history {
-		if h.Type != "step.failed" {
-			continue
-		}
-		if i := slices.IndexFunc(s.steps, func(s *step) bool { return s.ID == h.StepID && s.broke() }); i >= 0 {
+	for _, id := range failed {
+		if i := slices.IndexFunc(s.steps, func(s *step) bool { return s.ID == id && s.broke() }); i >= 0 {
 			return s.steps[i], nil
 		}
 	}
@@ -379,7 +439,7 @@ func (m *move) completeScope(ctx context.Context, s *scope) error {
 	if s.path == onFailurePath {
 		return m.finishScope(ctx, s, nil)
 	}
-	output, err := m.output(s.resolver.ForStep())
+	output, err := m.output(ctx, s)
 	if err != nil {
 		cause, _, err := asStored(err)
 		if err != nil {
@@ -393,12 +453,20 @@ func (m *move) completeScope(ctx context.Context, s *scope) error {
 	return m.finishRun(ctx, "success", output, nil)
 }
 
-func (m *move) output(r *definition.Resolver) ([]byte, error) {
+// output gives the output of the run. An error that is no *sdk.Error comes from the database.
+func (m *move) output(ctx context.Context, s *scope) ([]byte, error) {
 	if m.version.err != nil {
 		return nil, sdk.Fail("bad_expression", "output: this build of the engine cannot read the definition: %v", m.version.err)
 	}
 	if m.version.workflow.Output == nil {
 		return nil, nil
+	}
+	r, err := m.resolver(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.readSteps(ctx, s, m.version.workflow.Output); err != nil {
+		return nil, err
 	}
 	v, err := r.Value("output", m.version.workflow.Output)
 	if err != nil {
