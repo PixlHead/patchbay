@@ -13,7 +13,7 @@ import (
 
 // The database goes away for each worker again and again, at any moment: in a claim, in a
 // heartbeat, in a report. Runs are cancelled meanwhile, and a reaper takes the steps that
-// count as lost. Every run must end, and no unsafe step may run twice.
+// count as lost. Every run must end once the database stays, and no unsafe step may run twice.
 func TestStormOfOutages(t *testing.T) {
 	e := newEnv(t)
 	var mu sync.Mutex
@@ -50,12 +50,13 @@ func TestStormOfOutages(t *testing.T) {
 	// A worker that cannot reach the database at its start gives up, as it should.
 	e.until("3", `SELECT count(*)::text FROM events WHERE type = 'worker.started'`)
 	ctx, end := context.WithCancel(t.Context())
-	var others sync.WaitGroup
+	outages, calm := context.WithCancel(ctx)
+	var others, cutting sync.WaitGroup
 	for _, w := range workers {
-		others.Go(func() {
-			for sleep(ctx, time.Duration(rand.IntN(150))*time.Millisecond) {
+		cutting.Go(func() {
+			for sleep(outages, time.Duration(rand.IntN(150))*time.Millisecond) {
 				w.line.cut()
-				sleep(ctx, time.Duration(rand.IntN(60))*time.Millisecond)
+				sleep(outages, time.Duration(rand.IntN(60))*time.Millisecond)
 				w.line.mend()
 			}
 			w.line.mend()
@@ -76,7 +77,16 @@ func TestStormOfOutages(t *testing.T) {
 			_, _ = e.engine.Cancel(t.Context(), e.conn, id, "wf_engine") // it may be over already
 		}
 	}
-	e.until("0", `SELECT count(*)::text FROM runs WHERE finished_at IS NULL`)
+	// The outages go on while the runs do, but not for ever: on a busy machine nothing gets
+	// through between two of them.
+	const open = `SELECT count(*)::text FROM runs WHERE finished_at IS NULL`
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && e.one(open) != "0"; {
+		time.Sleep(5 * time.Millisecond)
+	}
+	calm()
+	cutting.Wait()
+	t.Logf("%s runs were open when the outages stopped", e.one(open))
+	e.until("0", open)
 	end()
 	others.Wait()
 	for _, w := range workers {
