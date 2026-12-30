@@ -1,8 +1,8 @@
 Statements for spec/db/queries.sql, for containers and timers (M4), and the checks in
 spec/checks/db_test.py that follow from them.
 
-PROPOSED on 29 December 2026. Not applied: it needs the owner's approval. The reasons are in
-docs/design/m4-containers.md.
+APPROVED by the owner on 30 December 2026, as written. Not applied yet: session 1 of M4 does
+that. The reasons are in docs/design/m4-containers.md.
 
 Nine new statements: EnclosingScopes, ReadResults, FailuresInScope, OverdueContainers,
 ReadItem, ForeachOutput, StopStepsInside, CloseScopesInside, ListRunningInside.

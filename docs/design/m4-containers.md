@@ -1,6 +1,6 @@
 # Containers
 
-Design note for M4, as of 29 December 2026: `switch`, `foreach`, `loop` and `wait`. **It waits for the owner's approval,** together with the SQL in [m4-containers.patch](m4-containers.patch). Nothing is built, and the patch is not applied.
+Design note for M4, as of 29 December 2026: `switch`, `foreach`, `loop` and `wait`. The owner approved it on 30 December 2026, together with the SQL in [m4-containers.patch](m4-containers.patch). Session 1 applies the patch. The build takes three sessions; [the status page](../STATUS.md) says what is done.
 
 ## In short
 
@@ -11,19 +11,21 @@ Design note for M4, as of 29 December 2026: `switch`, `foreach`, `loop` and `wai
 - The SQL needs nine new statements and four changed ones. No table changes, so there is no migration.
 - I tried it with a throwaway engine on Postgres 16.16. Every item on M4's "Done when" list worked, also with `kill -9`.
 
-## Questions for the owner
+## The owner's decisions
 
-| # | Question | Recommended |
+On 30 December 2026 the owner approved all seven as proposed.
+
+| # | Question | Approved |
 | --- | --- | --- |
 | 1 | May `queries.sql` and `spec/checks/db_test.py` change as in the patch? | Yes. See [the SQL](#what-the-sql-cannot-do-yet) |
 | 2 | Do `index` and `loop.iteration` start at 0 or at 1? They are also the number in the path. | Both at 0. `input.hosts[index]` needs it, and the comment on `CountScopesOpened` already says so for both. The third iteration is then `verify[2]` |
 | 3 | A loop with `on_exhausted: continue` runs out. Has its step succeeded or failed? The schema does not say. | Failed, with the code `exhausted`. It keeps its output, and the run goes on. The disk-cleanup example reads it this way: its output `verified` is `steps.verify.status == 'success'`, which would otherwise always be true |
 | 4 | What does a container's error say when a step inside it failed? | The code and message of that step, and its path in a new field `step`. `run.failed_step` then names the step at the bottom, such as `a[1]/b[0]/c/yes/d` |
-| 5 | A container ends early because of its time limit, a failed item or a failed step beside it. What happens to the steps running inside? | They finish, as you decided for M3, and what comes after waits for them. The price: a container with a limit of 5 minutes can hold up the run for as long as the slowest step in it |
+| 5 | A container ends early because of its time limit, a failed item or a failed step beside it. What happens to the steps running inside? | They finish, as decided for M3, and what comes after waits for them. The price: a container with a limit of 5 minutes can hold up the run for as long as the slowest step in it |
 | 6 | What status do containers and timers get that are stopped because something else failed? | `canceled`. `on_failure` can then tell them from the step that failed. The schema allows it |
 | 7 | How large may the output of a `foreach` be? Without a limit, 1,000 items of 4 MiB would be more than Postgres can store, and the run could never go on. | 4 MiB for all items together, as for a node. Over that, the step fails with `bad_output` |
 
-**If you prefer the other answer to 5:** a running step could be stopped at its next heartbeat. That needs a change to `Heartbeat`, and it would stop `unsafe` nodes halfway.
+**Rejected for 5:** stopping a running step at its next heartbeat. It needs a change to `Heartbeat`, and it would stop `unsafe` nodes halfway.
 
 ## What the SQL cannot do yet
 

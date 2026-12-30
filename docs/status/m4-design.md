@@ -1,11 +1,13 @@
 # M4 session 1: the design of containers
 
-As of 29 December 2026, on branch `claude/serene-tesla-6skpcu`, from `master` at `40dc2c5`, which has `core/upkeep` (pull request 26). This is a design only. **It waits for the owner's approval.**
+As of 29 December 2026, on branch `claude/serene-tesla-6skpcu`, from `master` at `40dc2c5`, which has `core/upkeep` (pull request 26). This is a design only.
+
+**Since then:** the owner has approved the note and the patch, with all seven answers as proposed.
 
 ## What was written
 
 - [m4-containers.md](../design/m4-containers.md): `switch`, `foreach`, `loop` and `wait`, what the SQL cannot do yet, what happens on a failure, the locks, the clock, the exact events, and three sessions to build it in.
-- [m4-containers.patch](../design/m4-containers.patch): nine new statements and four changed ones for `spec/db/queries.sql`, the checks in `spec/checks/db_test.py` that follow, and a test plan. **It is not applied.**
+- [m4-containers.patch](../design/m4-containers.patch): nine new statements and four changed ones for `spec/db/queries.sql`, the checks in `spec/checks/db_test.py` that follow, and a test plan. **It is not applied yet.** Session 1 of the build does that.
 
 No engine code was written, and nothing under `spec/` was changed.
 
@@ -19,7 +21,7 @@ The ones named in the task are confirmed and covered. These are new:
 - **The output of a `foreach`** can become larger than Postgres can store. The run could then never go on.
 - **`StartContainer`** lets a loop leave its delay early, and forgets the number of items after a timer.
 - **The search for the step that failed a scope** reads the whole history of the run each time.
-- **The schema is silent** on whether `index` and `loop.iteration` start at 0, and on the status of a loop that ran out with `on_exhausted: continue`. Both are questions in the note.
+- **The schema is silent** on whether `index` and `loop.iteration` start at 0, and on the status of a loop that ran out with `on_exhausted: continue`. The owner has decided both.
 
 ## Checks
 
@@ -65,6 +67,10 @@ The tests and the throwaway engine are not in the repository. The test plan is i
 
 There is no new dependency.
 
+## Decided by the owner
+
+On 30 December 2026, [all seven questions](../design/m4-containers.md#the-owners-decisions) in the note, as proposed. Number 1 is the approval to change `spec/db/queries.sql` and `spec/checks/db_test.py` as in the patch, and nothing else under `spec/`.
+
 ## Open questions
 
-Seven, all in [the note](../design/m4-containers.md#questions-for-the-owner), each with a recommendation. Number 1 is the approval of the patch. The build can start when all are answered.
+None.

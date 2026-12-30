@@ -1,8 +1,8 @@
 # Status
 
-As of 29 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 30 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0 to M3 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). M4 has a design, which waits for the owner's approval.
+**Where things stand:** M0 to M3 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). The design of M4 is approved, and nothing of it is built yet.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -27,11 +27,11 @@ As of 29 December 2026. Each session writes its own report in `docs/status/` and
 | M3 | [m3-run-fixes.md](status/m3-run-fixes.md) | Fixes for the four findings of the review of session 2 |
 | M3 | [m3-worker.md](status/m3-worker.md) | Session 3: `core/worker` and `engine worker` |
 | M3 | [m3-serve.md](status/m3-serve.md) | Session 4: lost steps, time limits, the pings, `engine serve`, and M3's whole "Done when" list |
-| M4 | [m4-design.md](status/m4-design.md) | The design of containers, and a patch for the SQL. Not approved yet |
+| M4 | [m4-design.md](status/m4-design.md) | The design of containers, and a patch for the SQL. Both approved |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** the owner answers the seven questions in [the design of M4](design/m4-containers.md#questions-for-the-owner). Then its session 1, which applies the patch.
+**Next:** session 1 of the three in [the design of M4](design/m4-containers.md#the-sessions). It applies the patch.
 
 **Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 
