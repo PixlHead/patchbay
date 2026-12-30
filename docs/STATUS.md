@@ -2,7 +2,7 @@
 
 As of 30 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0 to M3 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). Sessions 1 and 2 of M4 are done: `switch` and `wait` run, at any depth, and `engine serve` has a clock for them. `foreach` and `loop` do not run yet.
+**Where things stand:** M0 to M4 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -30,10 +30,11 @@ As of 30 December 2026. Each session writes its own report in `docs/status/` and
 | M4 | [m4-design.md](status/m4-design.md) | The design of containers, and a patch for the SQL. Both approved |
 | M4 | [m4-groundwork.md](status/m4-groundwork.md) | Session 1: the SQL for containers, finding a step by its path, and reading outputs only when they are named |
 | M4 | [m4-switch-wait.md](status/m4-switch-wait.md) | Session 2: `switch`, `wait`, closing what is open inside a container, and the clock |
+| M4 | [m4-foreach-loop.md](status/m4-foreach-loop.md) | Session 3: `foreach`, `loop`, the limits on one transaction, and M4's whole "Done when" list |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** session 3 of the three in [the design of M4](design/m4-containers.md#the-sessions): `foreach` and `loop`, and then the whole "Done when" list of M4. It starts when session 2 is merged.
+**Next:** M5, triggers, once this is merged. It is no design gate. M8, the HTTP API, could also start: it begins with a design note.
 
 **Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 
