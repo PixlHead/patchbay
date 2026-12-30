@@ -47,31 +47,102 @@ func TestStormOfContainers(t *testing.T) {
 		node("z", `"needs": ["s", "t", "n", "breaks"]`),
 	)+onFailure(choice("e", `"needs": []`, when("one", "true", node("e1", ""), wait("w", `"for": "2ms"`))), node("e2", `"needs": []`)))
 
-	for what, sql := range map[string]string{
+	nothingAfterTheEnd(v, "^(s|t)/")
+	sawAll(v, map[string]string{
+		"runs that succeeded":               `SELECT count(*) FROM runs WHERE status = 'success'`,
+		"containers past their time limit":  `SELECT count(*) FROM events WHERE type = 'step.failed' AND data->>'path' = 's' AND data->>'code' = 'timeout'`,
+		"containers closed by a failure":    `SELECT count(*) FROM events WHERE type = 'step.canceled' AND data->>'path' IN ('s', 't') AND data->>'reason' = 'scope_failed'`,
+		"results of steps in closed scopes": resultsInClosedScopes,
+	})
+}
+
+// The same with all four types: a foreach with items that fail, loops with and without a delay,
+// and one with so many iterations that the clock has to go on with it, up to four deep.
+func TestStormOfAllTypes(t *testing.T) {
+	v := newEnv(t)
+	storm(v, weather{runs: 100, canceled: 25, broken: 1, busy: 2, clocks: 2}, steps(
+		node("a", ""),
+		foreach("f", `"needs": ["a"], "items": "${0..6}", "concurrency": 3, "timeout": "150ms", "on_error": "continue"`,
+			node("x", `"if": "${item != 2}", "retry": {"max_attempts": 3}`),
+			choice("s", "", when("odd", "index % 2 == 1", loop("l", `"max_iterations": 3, "delay": "2ms", "until": "${steps.y.output.n == 1}", "on_exhausted": "continue"`, node("y", ""))),
+				otherwise(node("y", `"node": "t.unsafe"`), wait("w", `"for": "1ms"`)))),
+		foreach("g", `"needs": ["a"], "items": [1, 2, 3, 4], "concurrency": 2, "on_item_error": "continue"`,
+			node("x", `"retry": {"max_attempts": 2}`), node("y", "")),
+		loop("l", `"needs": ["a"], "max_iterations": 4, "until": "${steps.in.output[0].n == 1}", "on_exhausted": "continue"`,
+			foreach("in", `"items": [1, 2], "concurrency": 2`, node("x", ""))),
+		// Its iterations have nothing to do, so one transaction cannot open them all.
+		loop("many", `"needs": ["a"], "if": "${run.id matches '[4-b]$'}", "max_iterations": 130`, node("x", `"if": "${false}"`)),
+		// In a quarter of the runs, the step after this wait fails while the rest is going on.
+		wait("w", `"needs": ["a"], "for": "25ms"`),
+		node("breaks", `"needs": ["w"], "if": "${run.id matches '[0-3]$'}", "with": {"x": "${1 / 0}"}`),
+		node("z", `"needs": ["f", "g", "l", "many", "breaks"]`),
+	)+onFailure(foreach("e", `"items": [1, 2, 3], "concurrency": 2, "on_item_error": "continue"`, node("x", ""), wait("w", `"for": "2ms"`))))
+
+	nothingAfterTheEnd(v, `^(f|g|l|many)\[`)
+	none(v, map[string]string{
+		"a foreach had more scopes open than it may": `SELECT count(*) FROM (
+			SELECT s.path, sum(CASE e.type WHEN 'scope.opened' THEN 1 ELSE -1 END) OVER (PARTITION BY s.id ORDER BY e.id) AS open
+			FROM events e JOIN scopes c ON c.id = e.scope_id JOIN steps s ON s.id = c.parent_step_id WHERE s.kind = 'foreach' AND e.type LIKE 'scope.%') t
+			WHERE open > CASE path WHEN 'f' THEN 3 ELSE 2 END`,
+		"a loop had two iterations open": `SELECT count(*) FROM (
+			SELECT sum(CASE e.type WHEN 'scope.opened' THEN 1 ELSE -1 END) OVER (PARTITION BY s.id ORDER BY e.id) AS open
+			FROM events e JOIN scopes c ON c.id = e.scope_id JOIN steps s ON s.id = c.parent_step_id WHERE s.kind = 'loop' AND e.type LIKE 'scope.%') t WHERE open > 1`,
+		"containers whose scopes are not numbered from 0 on": `SELECT count(*) FROM steps s JOIN LATERAL (
+			SELECT count(*) AS n, max(substring(path FROM '\[(\d+)\]$')::int) AS last FROM scopes WHERE parent_step_id = s.id) c ON true
+			WHERE s.kind IN ('foreach', 'loop') AND c.n > 0 AND c.last <> c.n - 1`,
+		"a foreach succeeded without all its items": `SELECT count(*) FROM steps WHERE kind = 'foreach' AND status = 'success'
+			AND (done_children <> expected_children OR jsonb_array_length(output) <> expected_children)`,
+		"loops that ended too early or too late": `SELECT count(*) FROM steps WHERE status = 'success' AND (path = 'many' AND done_children <> 130 OR path = 'l' AND output->0->>'n' <> '1')
+			OR kind = 'loop' AND status = 'failed' AND error->>'code' = 'exhausted' AND done_children <> CASE path WHEN 'l' THEN 4 ELSE 3 END`,
+	})
+	sawAll(v, map[string]string{
+		"runs that succeeded":                `SELECT count(*) FROM runs WHERE status = 'success'`,
+		"a foreach past its time limit":      `SELECT count(*) FROM events WHERE type = 'step.failed' AND data->>'path' = 'f' AND data->>'code' = 'timeout'`,
+		"a foreach closed by one of its own": `SELECT count(*) FROM steps WHERE path = 'f' AND status = 'failed' AND error->>'step' LIKE 'f[%'`,
+		"items that were allowed to fail":    `SELECT count(*) FROM steps WHERE path = 'g' AND status = 'success' AND failed_children > 0`,
+		"loops that ran out":                 `SELECT count(*) FROM events WHERE type = 'step.failed' AND data->>'code' = 'exhausted'`,
+		"loops closed by a failure":          `SELECT count(*) FROM events WHERE type = 'step.canceled' AND data->>'path' IN ('l', 'many') AND data->>'reason' = 'scope_failed'`,
+		"loops that the clock went on with":  `SELECT count(*) FROM events WHERE type = 'step.waiting' AND data->>'path' = 'many' AND data->>'for' = 'timer'`,
+		"results of steps in closed scopes":  resultsInClosedScopes,
+	})
+}
+
+const resultsInClosedScopes = `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id WHERE c.type = 'scope.canceled' AND e.type IN ('step.succeeded', 'step.failed')`
+
+// nothingAfterTheEnd checks that what comes after a container waits for everything inside it.
+// The step z comes after the containers, and inside is how the paths in them begin.
+func nothingAfterTheEnd(v *env, inside string) {
+	none(v, map[string]string{
 		"steps that began while others inside a container before them still ran": `SELECT count(*) FROM events q JOIN events e ON e.run_id = q.run_id AND e.id > q.id
 			WHERE q.type IN ('step.queued', 'step.skipped') AND q.data->>'path' = 'z' AND q.data->>'reason' IS NULL
-			  AND e.type LIKE 'step.%' AND (starts_with(e.data->>'path', 's/') OR starts_with(e.data->>'path', 't/'))`,
+			  AND e.type LIKE 'step.%' AND e.data->>'path' ~ '` + inside + `'`,
 		"runs that went on to on_failure while others still ran": `SELECT count(*) FROM events o JOIN events e ON e.run_id = o.run_id AND e.id > o.id
 			WHERE o.type = 'scope.opened' AND o.data->>'path' = '@on_failure' AND e.type LIKE 'step.%' AND NOT starts_with(e.data->>'path', '@on_failure/')`,
 		"steps that started in a scope after its end": `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id
 			WHERE c.type IN ('scope.succeeded', 'scope.failed', 'scope.canceled') AND e.type IN ('step.queued', 'step.waiting')`,
-	} {
+	})
+}
+
+// none checks that each of these counts nothing.
+func none(v *env, counts map[string]string) {
+	v.t.Helper()
+	for what, sql := range counts {
 		if n := v.one(`SELECT (` + sql + `)::text`); n != "0" {
-			t.Errorf("%s: %s", what, n)
+			v.t.Errorf("%s: %s", what, n)
 		}
 	}
-	// Otherwise the storm did not try what it is for.
-	for what, sql := range map[string]string{
-		"runs that succeeded":               `SELECT count(*) FROM runs WHERE status = 'success'`,
-		"containers past their time limit":  `SELECT count(*) FROM events WHERE type = 'step.failed' AND data->>'path' = 's' AND data->>'code' = 'timeout'`,
-		"containers closed by a failure":    `SELECT count(*) FROM events WHERE type = 'step.canceled' AND data->>'path' IN ('s', 't') AND data->>'reason' = 'scope_failed'`,
-		"results of steps in closed scopes": `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id WHERE c.type = 'scope.canceled' AND e.type IN ('step.succeeded', 'step.failed')`,
-	} {
+}
+
+// sawAll checks that each of these counts something. Otherwise the storm did not try what it
+// is for.
+func sawAll(v *env, counts map[string]string) {
+	v.t.Helper()
+	for what, sql := range counts {
 		n := v.one(`SELECT (` + sql + `)::text`)
 		if n == "0" {
-			t.Errorf("no %s", what)
+			v.t.Errorf("no %s", what)
 		}
-		t.Logf("%s: %s", what, n)
+		v.t.Logf("%s: %s", what, n)
 	}
 }
 
@@ -209,7 +280,7 @@ func storm(v *env, w weather, body string) {
 		t.Error("the storm did not end in time")
 	}
 
-	for what, sql := range map[string]string{
+	none(v, map[string]string{
 		"runs that are open":                  `SELECT count(*) FROM runs WHERE finished_at IS NULL OR status NOT IN ('success', 'failed', 'canceled')`,
 		"scopes that are open":                `SELECT count(*) FROM scopes WHERE finished_at IS NULL OR status = 'running'`,
 		"steps that are open":                 `SELECT count(*) FROM steps WHERE finished_at IS NULL OR status NOT IN ('success', 'failed', 'skipped', 'canceled')`,
@@ -221,21 +292,17 @@ func storm(v *env, w weather, body string) {
 		"runs whose end is not the last event": `SELECT count(*) FROM runs r WHERE (SELECT type FROM events e WHERE e.run_id = r.id ORDER BY id DESC LIMIT 1)
 			<> CASE status WHEN 'success' THEN 'run.succeeded' ELSE 'run.' || status END`,
 		"steps whose events disagree with their state": `SELECT count(*) FROM steps s
-			WHERE 1 <> (SELECT count(*) FROM events e WHERE e.step_id = s.id AND e.type IN ('step.succeeded', 'step.failed', 'step.skipped', 'step.canceled'))
-			   OR (SELECT type FROM events e WHERE e.step_id = s.id ORDER BY id DESC LIMIT 1) <> CASE status WHEN 'success' THEN 'step.succeeded' ELSE 'step.' || status END
-			   OR attempt <> (SELECT count(*) FROM events e WHERE e.step_id = s.id AND e.type = 'step.claimed')`,
+			WHERE 1 <> (SELECT count(*) FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id AND e.type IN ('step.succeeded', 'step.failed', 'step.skipped', 'step.canceled'))
+			   OR (SELECT type FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id ORDER BY id DESC LIMIT 1) <> CASE status WHEN 'success' THEN 'step.succeeded' ELSE 'step.' || status END
+			   OR attempt <> (SELECT count(*) FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id AND e.type = 'step.claimed')`,
 		"scopes whose events disagree with their state": `SELECT count(*) FROM scopes s
-			WHERE (SELECT string_agg(type, ',' ORDER BY id) FROM events e WHERE e.scope_id = s.id AND e.type LIKE 'scope.%')
+			WHERE (SELECT string_agg(type, ',' ORDER BY id) FROM events e WHERE e.run_id = s.run_id AND e.scope_id = s.id AND e.type LIKE 'scope.%')
 			   <> 'scope.opened,' || CASE status WHEN 'success' THEN 'scope.succeeded' ELSE 'scope.' || status END`,
 		"losses without exactly one ping": `SELECT count(*) FROM events e WHERE type = 'worker.lost' AND 1 <> (SELECT count(*) FROM notifications n
 			WHERE n.kind = 'worker_lost' AND n.run_id = e.run_id AND n.payload->>'step' = e.data->>'path' AND n.payload->'attempt' = e.data->'attempt')`,
 		"runs without the ping they should have": `SELECT count(*) FROM runs r WHERE (status = 'failed')::int <> (SELECT count(*) FROM notifications n WHERE n.kind = 'run_failed' AND n.run_id = r.id)`,
 		"unsafe steps that ran twice":            `SELECT count(*) FROM steps WHERE node = 't.unsafe' AND attempt > 1`,
-	} {
-		if n := v.one(`SELECT (` + sql + `)::text`); n != "0" {
-			t.Errorf("%s: %s", what, n)
-		}
-	}
+	})
 	// Otherwise the storm was none.
 	if total := v.one(`SELECT count(*)::text FROM runs`); total != strconv.Itoa(w.runs) {
 		t.Errorf("%s runs", total)

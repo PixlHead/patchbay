@@ -104,7 +104,8 @@ func refuse(format string, args ...any) error {
 // input is wrong.
 func (e *Engine) Start(ctx context.Context, conn Database, workflow string, input []byte, operator string) (string, error) {
 	id := newID()
-	err := transact(ctx, conn, func(q *db.Queries) error {
+	alone := terms{alone: true} // nobody else can see the run yet
+	err := transactOn(ctx, conn, alone, func(q *db.Queries, on terms) error {
 		if err := q.LockWorkflow(ctx, workflow); err != nil {
 			return err
 		}
@@ -139,14 +140,14 @@ func (e *Engine) Start(ctx context.Context, conn Database, workflow string, inpu
 		}); err != nil {
 			return err
 		}
-		m, err := e.open(ctx, q, id, true) // nobody else can see the run yet
+		m, err := e.open(ctx, q, id, on)
 		if err != nil {
 			return err
 		}
 		if err := m.event(ctx, "run.created", subject{}, by("operator", operator), data{"workflow_id": workflow, "version": current.Version.Int32}); err != nil {
 			return err
 		}
-		if err := m.openScope(ctx, pgtype.UUID{}, "", v.workflow.Steps); err != nil {
+		if err := m.openScope(ctx, pgtype.UUID{}, "", nil, v.workflow.Steps); err != nil {
 			return err
 		}
 		return m.work(ctx)
@@ -169,7 +170,7 @@ func unsupported(w *definition.Workflow) []string {
 		for _, s := range steps {
 			path := pathOf(scope, s.ID) // as in the messages of the checks, so without a number
 			switch s.Type {
-			case definition.NodeStep, definition.SwitchStep, definition.WaitStep:
+			case definition.NodeStep, definition.SwitchStep, definition.ForeachStep, definition.LoopStep, definition.WaitStep:
 			default:
 				found = append(found, fmt.Sprintf("%s: type: this version of the engine cannot run a step of the type %q", path, s.Type))
 			}
@@ -216,7 +217,7 @@ func (e *Engine) Cancel(ctx context.Context, conn Database, run, operator string
 	}
 	id := pgtype.UUID{Bytes: parsed, Valid: true}
 	err = transact(ctx, conn, func(q *db.Queries) error {
-		m, err := e.open(ctx, q, id, true)
+		m, err := e.open(ctx, q, id, terms{alone: true})
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return refuse("there is no run %s", run)

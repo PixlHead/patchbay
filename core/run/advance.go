@@ -22,14 +22,15 @@ type move struct {
 	row     db.ReadRunRow
 	version *version
 	todo    []pgtype.UUID // the scopes that work has to move along
+	budget  *budget
 }
 
 // open locks and reads the run. It must come first in the transaction. Others can move the
 // run along at the same time, unless this one wants it alone.
-func (e *Engine) open(ctx context.Context, q *db.Queries, run pgtype.UUID, alone bool) (*move, error) {
+func (e *Engine) open(ctx context.Context, q *db.Queries, run pgtype.UUID, on terms) (*move, error) {
 	var row db.ReadRunRow
 	var err error
-	if alone {
+	if on.alone {
 		var locked db.LockRunRow
 		locked, err = q.LockRun(ctx, run)
 		row = db.ReadRunRow(locked)
@@ -40,7 +41,7 @@ func (e *Engine) open(ctx context.Context, q *db.Queries, run pgtype.UUID, alone
 		return nil, err
 	}
 	v, err := e.version(ctx, q, row.VersionID)
-	return &move{engine: e, q: q, run: run, alone: alone, row: row, version: v}, err
+	return &move{engine: e, q: q, run: run, alone: on.alone, row: row, version: v, budget: &budget{few: on.few}}, err
 }
 
 func (m *move) event(ctx context.Context, kind string, about subject, who actor, d data) error {
@@ -79,12 +80,14 @@ func (m *move) stop(ctx context.Context) (running int, err error) {
 }
 
 // openScope stores a scope with all its steps, and leaves it to work to start those that wait
-// for nothing. opener is the container it is in, and not valid for the run's own scopes.
-func (m *move) openScope(ctx context.Context, opener pgtype.UUID, path string, steps []definition.Step) error {
+// for nothing. opener is the container it is in, and not valid for the run's own scopes. vars
+// are what the container lets the expressions inside read, or nil.
+func (m *move) openScope(ctx context.Context, opener pgtype.UUID, path string, vars []byte, steps []definition.Step) error {
 	id := newID()
-	if err := m.q.CreateScope(ctx, db.CreateScopeParams{ID: id, RunID: m.run, ParentStepID: opener, Path: path}); err != nil {
+	if err := m.q.CreateScope(ctx, db.CreateScopeParams{ID: id, RunID: m.run, ParentStepID: opener, Path: path, Vars: vars}); err != nil {
 		return err
 	}
+	m.budget.opened++
 	ids := make([]string, len(steps))
 	for i, s := range steps {
 		ids[i] = s.ID
@@ -101,7 +104,8 @@ func (m *move) openScope(ctx context.Context, opener pgtype.UUID, path string, s
 
 // work moves these scopes along, and then every scope that has to follow because of that. It
 // is a list, and advance never calls itself: each scope is read when its turn comes, and not
-// before something else in this transaction has changed it.
+// before something else in this transaction has changed it. It returns errFew if this takes too
+// long.
 func (m *move) work(ctx context.Context, scopes ...pgtype.UUID) error {
 	m.todo = append(m.todo, scopes...)
 	for len(m.todo) > 0 {
@@ -109,6 +113,9 @@ func (m *move) work(ctx context.Context, scopes ...pgtype.UUID) error {
 		m.todo = m.todo[1:]
 		if err := m.advance(ctx, next); err != nil {
 			return err
+		}
+		if m.budget.overdrawn() {
+			return errFew
 		}
 	}
 	return nil
@@ -123,7 +130,19 @@ type step struct {
 }
 
 // broke says that the step has failed and takes its scope with it.
-func (s *step) broke() bool { return s.Status == "failed" && s.def.OnError != "continue" }
+func (s *step) broke() bool {
+	return s.Status == "failed" && s.def.OnError != "continue" && !s.ranOut()
+}
+
+// ranOut says that the step is a loop that has used up its iterations, and may do so. An error
+// that names a step is that of another loop inside this one.
+func (s *step) ranOut() bool {
+	if s.Kind != definition.LoopStep || s.def.OnExhausted != "continue" {
+		return false
+	}
+	var why stepError
+	return json.Unmarshal(s.Error, &why) == nil && why.Code == codeExhausted && why.Step == nil
+}
 
 func (s *step) ended() bool {
 	return s.Status == "success" || s.Status == "skipped" || s.Status == "failed" && !s.broke() && !s.busy
@@ -229,7 +248,7 @@ func (m *move) resolver(ctx context.Context, s *scope) (*definition.Resolver, er
 	}
 	facts := definition.Facts{
 		Now: m.row.DbNow.Time, Input: m.row.Input, RunID: m.run.String(), StartedAt: m.row.StartedAt.Time,
-		TriggerID: m.row.TriggerID.String, ScheduledFor: m.row.ScheduledFor.Time,
+		TriggerID: m.row.TriggerID.String, ScheduledFor: m.row.ScheduledFor.Time, Spent: &m.budget.spent,
 	}
 	scopes, err := m.q.EnclosingScopes(ctx, s.id)
 	if err != nil {
@@ -316,6 +335,10 @@ func (m *move) begin(ctx context.Context, s *scope, step *step) error {
 		return m.queue(ctx, s, step, r)
 	case definition.SwitchStep:
 		return m.beginSwitch(ctx, s, step, r)
+	case definition.ForeachStep:
+		return m.beginForeach(ctx, s, step, r)
+	case definition.LoopStep:
+		return m.beginLoop(ctx, s, step)
 	case definition.WaitStep:
 		return m.beginWait(ctx, s, step, r)
 	}
@@ -558,7 +581,7 @@ func (m *move) finishScope(ctx context.Context, s *scope, output []byte, why *fa
 		return nil
 	}
 	if after := m.version.workflow.OnFailure; len(after) > 0 {
-		return m.openScope(ctx, pgtype.UUID{}, onFailurePath, after)
+		return m.openScope(ctx, pgtype.UUID{}, onFailurePath, nil, after)
 	}
 	return m.finishRun(ctx, "failed", nil, why)
 }

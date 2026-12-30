@@ -87,7 +87,7 @@ func TestRunAndCancelCommands(t *testing.T) {
 	}
 	// It names each step and field that this version cannot do.
 	out, err = engine("run", "disk_cleanup", "--input", `{"hosts": ["a"]}`)
-	for _, want := range []string{"workflow: concurrency: ", "check_hosts: type: ", "triage: type: "} {
+	for _, want := range []string{"workflow: concurrency: ", "triage: type: "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is missing in %q", want, out)
 		}
