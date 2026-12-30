@@ -34,7 +34,9 @@ As of 30 December 2026. Each session writes its own report in `docs/status/` and
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**Next:** M5, triggers, once this is merged. It is no design gate. M8, the HTTP API, could also start: it begins with a design note.
+**After M4:** CI failed on `master` at `879e4ab`, in `TestStormOfOutages`. It was the test: it cut the connections of the workers until every run had ended, and on a busy machine nothing gets through between two cuts. Now the outages stop after 5 seconds at the latest, and every run must end after that. With 8 copies at once it failed 8 of 8 times before and passes 16 of 16 now. No engine code changed.
+
+**Next:** M5, triggers. It is no design gate, but it begins with a design note, because the spec leaves some points open. M8, the HTTP API, could also start: it begins with a design note too.
 
 **Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 
