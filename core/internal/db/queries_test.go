@@ -235,7 +235,12 @@ func TestEveryStatement(t *testing.T) {
 	if len(steps) != 1 || steps[0].Status != "success" || steps[0].Error != nil {
 		t.Errorf("steps in scope: %+v", steps)
 	}
-	sameJSON("output", steps[0].Output, `{"exit_code": 0}`)
+	results, err := q.ReadResults(ctx, db.ReadResultsParams{Column1: []pgtype.UUID{top}, Column2: []string{"df"}})
+	ok(err)
+	if len(results) != 1 || results[0].ScopeID != top || results[0].StepKey != "df" || results[0].Status != "success" || results[0].Error != nil {
+		t.Fatalf("results: %+v", results)
+	}
+	sameJSON("output", results[0].Output, `{"exit_code": 0}`)
 
 	// Failing, losing a worker, running out of time
 	flaky := newStep(run, top, "flaky", "node", "queued", func(p *db.InsertStepParams) { p.RerunSafe, p.MaxAttempts = true, 3 })
@@ -265,15 +270,31 @@ func TestEveryStatement(t *testing.T) {
 
 	// Containers and timers
 	each := newStep(run, top, "each", "foreach", "pending", nil)
-	_, err = q.StartContainer(ctx, db.StartContainerParams{ID: each, ExpectedChildren: pgtype.Int4{Int32: 1, Valid: true}, Column3: []byte(`{"items": 1}`)})
+	waits, err := q.StartContainer(ctx, db.StartContainerParams{ID: each, ExpectedChildren: pgtype.Int4{Int32: 1, Valid: true}, Column3: []byte(`{"items": ["x"]}`)})
 	ok(err)
+	equal("started container", waits, db.StartContainerRow{ID: each, ExpectedChildren: pgtype.Int4{Int32: 1, Valid: true}})
+	first, err := q.ReadItem(ctx, db.ReadItemParams{ID: each})
+	ok(err)
+	sameJSON("item", first, `"x"`)
 	item := newScope(run, each, "each[0]", []byte(`{"index": 0}`))
+	around, err := q.EnclosingScopes(ctx, item)
+	ok(err)
+	if len(around) != 2 {
+		t.Fatalf("enclosing scopes: %+v", around)
+	}
+	sameJSON("variables", around[0].Vars, `{"index": 0}`)
+	around[0].Vars = nil
+	equal("enclosing scopes", around, []db.EnclosingScopesRow{{ID: item, ParentStepID: each, Path: "each[0]", Status: "running"}, {ID: top, Status: "running"}})
 	opened, err := q.CountScopesOpened(ctx, each)
 	ok(err)
 	equal("scopes opened", opened, int64(1))
 	finished, err := q.FinishScope(ctx, db.FinishScopeParams{ID: item, Status: "failed", Output: []byte(`"out"`), Error: []byte(`"err"`)})
 	ok(err)
 	equal("finished scope", finished, db.FinishScopeRow{ParentStepID: each, RunID: run, Path: "each[0]"})
+	together, err := q.ForeachOutput(ctx, db.ForeachOutputParams{ParentStepID: each, Column2: 100})
+	ok(err)
+	equal("size of the outputs", together.Bytes, int64(len(`"out"`)))
+	sameJSON("outputs", together.Output, `["out"]`)
 	children, err := q.ChildFinished(ctx, db.ChildFinishedParams{ID: each, Column2: true})
 	ok(err)
 	equal("children", children, db.ChildFinishedRow{DoneChildren: 1, FailedChildren: 1, ExpectedChildren: pgtype.Int4{Int32: 1, Valid: true}, ScopeID: top})
@@ -290,7 +311,27 @@ func TestEveryStatement(t *testing.T) {
 	ok(err)
 	timers, err := q.DueTimers(ctx, 10)
 	ok(err)
-	equal("due timers", timers, []db.DueTimersRow{{ID: settle, ScopeID: top, RunID: run, Kind: "wait"}})
+	equal("due timers", timers, []db.DueTimersRow{{ID: settle, ScopeID: top, RunID: run, Path: "settle", Kind: "wait"}})
+	long := newStep(run, top, "long", "loop", "pending", nil)
+	_, err = q.StartContainer(ctx, db.StartContainerParams{ID: long})
+	ok(err)
+	raw(`UPDATE steps SET timeout_at = now() WHERE id = $1`, long)
+	past, err := q.OverdueContainers(ctx, 10)
+	ok(err)
+	equal("overdue containers", past, []db.OverdueContainersRow{{ID: long, ScopeID: top, RunID: run, Path: "long", WaitingFor: text("children")}})
+	round := newScope(run, long, "long[0]", nil)
+	inside := newStep(run, round, "x", "node", "queued", func(p *db.InsertStepParams) { p.Path = "long[0]/x" })
+	claim(inside)
+	below := newStep(run, round, "y", "node", "pending", func(p *db.InsertStepParams) { p.Path = "long[0]/y" })
+	unfinished, err := q.ListRunningInside(ctx, db.ListRunningInsideParams{RunID: run, StartsWith: "long["})
+	ok(err)
+	equal("running inside", unfinished, []string{"long[0]/x"})
+	ended, err := q.StopStepsInside(ctx, db.StopStepsInsideParams{RunID: run, StartsWith: "long["})
+	ok(err)
+	equal("stopped inside", ended, []db.StopStepsInsideRow{{ID: below, ScopeID: round, Path: "long[0]/y", Status: "skipped"}})
+	shut, err := q.CloseScopesInside(ctx, db.CloseScopesInsideParams{RunID: run, StartsWith: "long["})
+	ok(err)
+	equal("closed inside", shut, []db.CloseScopesInsideRow{{ID: round, Path: "long[0]"}})
 
 	// Approvals and pings
 	hold := func(run, scope pgtype.UUID, key string) (step, approval pgtype.UUID) {
@@ -429,6 +470,10 @@ func TestEveryStatement(t *testing.T) {
 		t.Fatalf("history: %+v", history)
 	}
 	sameJSON("event data", history[0].Data, `{"n": 1}`)
+	ok(q.AppendEvent(ctx, db.AppendEventParams{Type: "step.failed", RunID: run, ScopeID: top, StepID: wrong, ActorType: "engine", Data: []byte(`{}`)}))
+	failures, err := q.FailuresInScope(ctx, db.FailuresInScopeParams{RunID: run, ScopeID: top})
+	ok(err)
+	equal("failures in the scope", failures, []pgtype.UUID{wrong})
 
 	// Agent budgets
 	agent := newStep(run, top, "triage", "agent", "pending", nil)

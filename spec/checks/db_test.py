@@ -770,15 +770,19 @@ async def t_timers(e):
         check("only the due timer is returned", [r["id"] for r in due] == [soon])
         other = await engine()
         async with other.transaction():
-            check("a second clock sees nothing while the first holds it", len(await q(other, "DueTimers", 50)) == 0)
-        await other.close()
+            check("a second clock sees it too, because this takes no lock", len(await q(other, "DueTimers", 50)) == 1)
         await q(e, "FinishWaitingStep", soon, "timer", "success", None, None)
+    check("but only one of them can fire it",
+          await q(other, "FinishWaitingStep", soon, "timer", "success", None, None) is None)
+    await other.close()
     check("the wait step succeeded", await e.fetchval("SELECT status FROM steps WHERE id=$1", soon) == "success")
     check("the other is still waiting", await e.fetchval("SELECT status FROM steps WHERE id=$1", w) == "waiting")
     # loop: delay then next iteration
     lp = await new_step(e, run, "verify", kind="loop", status="pending")
     await q(e, "StartContainer", lp, None, None)
-    await q(e, "StartTimer", lp, now - timedelta(seconds=1))
+    await q(e, "StartTimer", lp, now + timedelta(hours=1))
+    check("a loop cannot leave its delay early", await q(e, "StartContainer", lp, None, None) is None)
+    await e.execute("UPDATE steps SET run_at = now() - interval '1 second' WHERE id = $1", lp)
     check("loop pauses on a timer between iterations",
           await e.fetchval("SELECT waiting_for FROM steps WHERE id=$1", lp) == "timer")
     await q(e, "StartContainer", lp, None, None)
@@ -958,6 +962,10 @@ async def t_overdue(e):
     check("nothing overdue yet", len(await q(e, "ExpireOverdueSteps", timedelta(seconds=10))) == 0)
     await e.execute("UPDATE steps SET timeout_at = now() - interval '1 minute' WHERE id = ANY($1::uuid[])", [s, cont])
     ex = await q(e, "ExpireOverdueSteps", timedelta(seconds=10))
+    check("an overdue container is left to OverdueContainers", {r["id"] for r in ex} == {s})
+    for r in await q(e, "OverdueContainers", 50):
+        ex.append(r)
+        await q(e, "FinishWaitingStep", r["id"], r["waiting_for"], "failed", None, {"code": "timeout"})
     check("overdue attempt and overdue container both fail with code timeout",
           {r["id"] for r in ex} == {s, cont}
           and await e.fetchval("SELECT count(*) FROM steps WHERE id = ANY($1::uuid[]) AND status='failed' "

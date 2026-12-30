@@ -117,12 +117,7 @@ func (e *Engine) followRun(ctx context.Context, q *db.Queries, run pgtype.UUID, 
 		_, err := m.stop(ctx)
 		return err
 	}
-	for _, scope := range slices.SortedFunc(maps.Keys(scopes), byID) {
-		if err := m.advance(ctx, scope); err != nil {
-			return err
-		}
-	}
-	return nil
+	return m.work(ctx, slices.SortedFunc(maps.Keys(scopes), byID)...)
 }
 
 // taken writes the events of one step that was taken from its worker, and the ping if the

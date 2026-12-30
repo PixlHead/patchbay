@@ -198,7 +198,7 @@ func (e *Engine) report(ctx context.Context, conn Database, a Attempt, alone boo
 			_, err := m.stop(ctx)
 			return err
 		}
-		return m.advance(ctx, scope)
+		return m.work(ctx, scope)
 	}
 	err := transact(ctx, conn, try)
 	if errors.Is(err, errCanceling) {

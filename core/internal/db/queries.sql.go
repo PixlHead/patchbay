@@ -376,6 +376,45 @@ func (q *Queries) ClaimStep(ctx context.Context, arg ClaimStepParams) (ClaimStep
 	return i, err
 }
 
+const closeScopesInside = `-- name: CloseScopesInside :many
+UPDATE scopes
+SET status = 'canceled', finished_at = now()
+WHERE run_id = $1 AND starts_with(path, $2) AND status = 'running'
+RETURNING id, path
+`
+
+type CloseScopesInsideParams struct {
+	RunID      pgtype.UUID
+	StartsWith string
+}
+
+type CloseScopesInsideRow struct {
+	ID   pgtype.UUID
+	Path string
+}
+
+// Follows StopStepsInside. Steps still running in these scopes finish on their own.
+// $1 run id, $2 as for StopStepsInside
+func (q *Queries) CloseScopesInside(ctx context.Context, arg CloseScopesInsideParams) ([]CloseScopesInsideRow, error) {
+	rows, err := q.db.Query(ctx, closeScopesInside, arg.RunID, arg.StartsWith)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CloseScopesInsideRow
+	for rows.Next() {
+		var i CloseScopesInsideRow
+		if err := rows.Scan(&i.ID, &i.Path); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const completeStep = `-- name: CompleteStep :one
 UPDATE steps
 SET status = 'success', output = $4, error = NULL, finished_at = now(),
@@ -701,21 +740,23 @@ func (q *Queries) DueSchedules(ctx context.Context, limit int32) ([]DueSchedules
 }
 
 const dueTimers = `-- name: DueTimers :many
-SELECT id, scope_id, run_id, kind
+SELECT id, scope_id, run_id, path, kind
 FROM steps
 WHERE status = 'waiting' AND waiting_for = 'timer' AND run_at <= now()
 ORDER BY run_at
 LIMIT $1
-FOR UPDATE SKIP LOCKED
 `
 
 type DueTimersRow struct {
 	ID      pgtype.UUID
 	ScopeID pgtype.UUID
 	RunID   pgtype.UUID
+	Path    string
 	Kind    string
 }
 
+// Takes no lock, because the run has to be locked first. So two clocks can see the same
+// timer: the one that gets no row from FinishWaitingStep or StartContainer was too late.
 // $1 batch size
 func (q *Queries) DueTimers(ctx context.Context, limit int32) ([]DueTimersRow, error) {
 	rows, err := q.db.Query(ctx, dueTimers, limit)
@@ -730,7 +771,61 @@ func (q *Queries) DueTimers(ctx context.Context, limit int32) ([]DueTimersRow, e
 			&i.ID,
 			&i.ScopeID,
 			&i.RunID,
+			&i.Path,
 			&i.Kind,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const enclosingScopes = `-- name: EnclosingScopes :many
+WITH RECURSIVE around AS (
+  SELECT s.id, s.parent_step_id, s.path, s.vars, s.status, 0 AS distance
+  FROM scopes s
+  WHERE s.id = $1
+  UNION ALL
+  SELECT s.id, s.parent_step_id, s.path, s.vars, s.status, a.distance + 1
+  FROM around a
+  JOIN steps opener ON opener.id = a.parent_step_id
+  JOIN scopes s ON s.id = opener.scope_id
+)
+SELECT id, parent_step_id, path, vars, status
+FROM around
+ORDER BY distance
+`
+
+type EnclosingScopesRow struct {
+	ID           pgtype.UUID
+	ParentStepID pgtype.UUID
+	Path         string
+	Vars         []byte
+	Status       string
+}
+
+// A scope and all those around it, the innermost first: what the expressions in it can
+// read, and the scope that goes on when this one is closed. Takes no lock.
+// $1 scope id
+func (q *Queries) EnclosingScopes(ctx context.Context, id pgtype.UUID) ([]EnclosingScopesRow, error) {
+	rows, err := q.db.Query(ctx, enclosingScopes, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EnclosingScopesRow
+	for rows.Next() {
+		var i EnclosingScopesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ParentStepID,
+			&i.Path,
+			&i.Vars,
+			&i.Status,
 		); err != nil {
 			return nil, err
 		}
@@ -805,12 +900,12 @@ WITH overdue AS (
   SELECT id
   FROM steps
   WHERE timeout_at IS NOT NULL
-    AND status IN ('running', 'waiting')
+    AND status = 'running'
     AND timeout_at < now() - $1::interval
   FOR UPDATE SKIP LOCKED
 )
 UPDATE steps s
-SET status = 'failed', waiting_for = NULL, finished_at = now(), last_ping = NULL, timeout_at = NULL,
+SET status = 'failed', finished_at = now(), last_ping = NULL, timeout_at = NULL,
     error = jsonb_build_object('code', 'timeout', 'message', 'time limit reached', 'retryable', false)
 FROM overdue
 WHERE s.id = overdue.id
@@ -827,7 +922,7 @@ type ExpireOverdueStepsRow struct {
 }
 
 // Backstop for time limits. A worker enforces the limit itself and reports the failure;
-// this catches attempts that ran past it anyway, and containers, which no worker watches.
+// this catches attempts that ran past it anyway. For containers see OverdueContainers.
 // $1 grace period on top of the limit
 func (q *Queries) ExpireOverdueSteps(ctx context.Context, dollar_1 pgtype.Interval) ([]ExpireOverdueStepsRow, error) {
 	rows, err := q.db.Query(ctx, expireOverdueSteps, dollar_1)
@@ -931,6 +1026,41 @@ func (q *Queries) FailStep(ctx context.Context, arg FailStepParams) (FailStepRow
 		&i.Attempt,
 	)
 	return i, err
+}
+
+const failuresInScope = `-- name: FailuresInScope :many
+SELECT step_id
+FROM events
+WHERE run_id = $1 AND scope_id = $2 AND type = 'step.failed'
+ORDER BY id
+`
+
+type FailuresInScopeParams struct {
+	RunID   pgtype.UUID
+	ScopeID pgtype.UUID
+}
+
+// The steps of a scope that have failed, in the order of the log. The first one that failed
+// the scope is the cause.
+// $1 run id, $2 scope id
+func (q *Queries) FailuresInScope(ctx context.Context, arg FailuresInScopeParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, failuresInScope, arg.RunID, arg.ScopeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var step_id pgtype.UUID
+		if err := rows.Scan(&step_id); err != nil {
+			return nil, err
+		}
+		items = append(items, step_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const findScope = `-- name: FindScope :one
@@ -1105,8 +1235,9 @@ type FinishWaitingStepRow struct {
 }
 
 // Ends a step the engine was holding: a wait whose timer fired, a container whose
-// children are done, an approval step that was decided.
-// $1 step id, $2 what it was waiting for, $3 status (success | failed), $4 output, $5 error
+// children are done or that ends early, an approval step that was decided.
+// $1 step id, $2 what it was waiting for, $3 status (success | failed | canceled), $4 output,
+// $5 error
 func (q *Queries) FinishWaitingStep(ctx context.Context, arg FinishWaitingStepParams) (FinishWaitingStepRow, error) {
 	row := q.db.QueryRow(ctx, finishWaitingStep,
 		arg.ID,
@@ -1117,6 +1248,41 @@ func (q *Queries) FinishWaitingStep(ctx context.Context, arg FinishWaitingStepPa
 	)
 	var i FinishWaitingStepRow
 	err := row.Scan(&i.ScopeID, &i.RunID, &i.Path)
+	return i, err
+}
+
+const foreachOutput = `-- name: ForeachOutput :one
+WITH size AS (
+  SELECT COALESCE(sum(octet_length(i.output::text)), 0)::bigint AS bytes
+  FROM scopes i
+  WHERE i.parent_step_id = $1
+)
+SELECT size.bytes,
+       CASE WHEN size.bytes <= $2::bigint THEN
+         (SELECT COALESCE(jsonb_agg(o.output ORDER BY (o.vars->>'index')::int), '[]')
+          FROM scopes o
+          WHERE o.parent_step_id = $1)
+       END::jsonb AS output
+FROM size
+`
+
+type ForeachOutputParams struct {
+	ParentStepID pgtype.UUID
+	Column2      int64
+}
+
+type ForeachOutputRow struct {
+	Bytes  int64
+	Output []byte
+}
+
+// The outputs of all items in their order, with null for one that failed. They are only put
+// together if they are not too large: bytes says how large they are.
+// $1 step id, $2 most bytes
+func (q *Queries) ForeachOutput(ctx context.Context, arg ForeachOutputParams) (ForeachOutputRow, error) {
+	row := q.db.QueryRow(ctx, foreachOutput, arg.ParentStepID, arg.Column2)
+	var i ForeachOutputRow
+	err := row.Scan(&i.Bytes, &i.Output)
 	return i, err
 }
 
@@ -1210,15 +1376,23 @@ type GetWorkflowRow struct {
 //	                   scope), QueueStep (the steps with nothing to wait for), AppendEvent
 //	Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
 //	                   runs outside any transaction, with Heartbeat every few seconds.
-//	Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope, and
-//	                   whatever follows from the definition: QueueStep, SkipStep,
-//	                   FailPendingStep, HoldStepForApproval, StartTimer, or StartContainer with
-//	                   CreateScope and InsertStep for what it opens. When a step has failed the
-//	                   scope: StopQueuedSteps, and SkipStep for the pending ones. When the scope
+//	Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
+//	                   EnclosingScopes, and whatever follows from the definition: QueueStep,
+//	                   SkipStep, FailPendingStep, HoldStepForApproval, StartTimer, or
+//	                   StartContainer with CreateScope and InsertStep for what it opens.
+//	                   ReadResults first, for the steps that an expression names. When the scope
 //	                   has no open steps left: FinishScope, then ChildFinished on the step that
-//	                   opened it, and so on upward; at the top, FinishRun. One AppendEvent per
-//	                   change. All of it in one transaction. ReapLostSteps and
-//	                   ExpireOverdueSteps are followed up the same way, with ReadRun after them.
+//	                   opened it, which opens its next scope or ends with FinishWaitingStep, and
+//	                   so on upward; at the top, FinishRun. One AppendEvent per change. All of it
+//	                   in one transaction. ReapLostSteps and ExpireOverdueSteps are followed up
+//	                   the same way, with ReadRun after them.
+//	When a step fails  SkipStep for the pending steps of its scope, StopQueuedSteps, and
+//	its scope          FinishWaitingStep for the timers and containers. For each container,
+//	                   StopStepsInside and CloseScopesInside, under LockRun. The scope ends when
+//	                   ListRunningInside is empty. FailuresInScope says which step was first.
+//	A container ends   StopStepsInside and CloseScopesInside if anything in it is still open,
+//	early              under LockRun: an item of a foreach has failed, or OverdueContainers
+//	                   named it. The step after it waits until ListRunningInside is empty.
 //	Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
 //	                   CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
 //	                   A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
@@ -1229,6 +1403,12 @@ type GetWorkflowRow struct {
 //	                   and the same follow-up as "Report a result"
 //	Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
 //	                   and AdvanceSchedule
+//	Timers and limits  DueTimers and OverdueContainers, each on its own. Then one transaction for
+//	                   each row. A timer: ReadRun, LockScope for the scope of the step,
+//	                   FinishWaitingStep for a wait, or StartContainer and the next scope for a
+//	                   container, and the same follow-up as "Report a result". A container past
+//	                   its limit: LockRun, LockScope, FinishWaitingStep, and "A container ends
+//	                   early".
 //	Credentials        InsertCredential, UpdateCredential or DeleteCredential, and AppendEvent.
 //	                   To move every credential to a new key: ListCredentials, then
 //	                   UpdateCredential and AppendEvent for each, all in one transaction
@@ -1241,6 +1421,10 @@ type GetWorkflowRow struct {
 //     LockRun, so nothing is queued behind its back. If ReadRun says that a cancel was
 //     requested, roll back and begin again with LockRun: then whoever counts the running steps
 //     is the only one counting.
+//   - Closing what is inside a container takes locks from the outside in. So it needs LockRun
+//     too: roll back and begin again when it turns out that there is something to close.
+//   - For a timer, take the scope of the step before the step. A scope that fails holds that lock
+//     while it closes its timers. Nothing is open inside a container that waits for a timer.
 //   - Then take locks from the inside out: a scope, then the step that opened it, then that
 //     step's scope. ReapLostSteps and ExpireOverdueSteps lock steps before the run, so they can
 //     still deadlock with another transaction. Postgres aborts one side (SQLSTATE 40P01); run
@@ -1648,8 +1832,42 @@ func (q *Queries) ListCredentials(ctx context.Context) ([]ListCredentialsRow, er
 	return items, nil
 }
 
+const listRunningInside = `-- name: ListRunningInside :many
+SELECT path
+FROM steps
+WHERE run_id = $1 AND starts_with(path, $2) AND status = 'running'
+`
+
+type ListRunningInsideParams struct {
+	RunID      pgtype.UUID
+	StartsWith string
+}
+
+// What still runs below a scope or a container, at any depth. Nothing that comes after may
+// start before this is empty. Call after LockScope.
+// $1 run id, $2 how the paths in it begin: an empty text for the whole run
+func (q *Queries) ListRunningInside(ctx context.Context, arg ListRunningInsideParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRunningInside, arg.RunID, arg.StartsWith)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		items = append(items, path)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStepsInScope = `-- name: ListStepsInScope :many
-SELECT id, step_key, path, kind, status, waiting_for, output, error
+SELECT id, step_key, path, kind, status, waiting_for, error
 FROM steps
 WHERE scope_id = $1
 ORDER BY seq
@@ -1662,10 +1880,10 @@ type ListStepsInScopeRow struct {
 	Kind       string
 	Status     string
 	WaitingFor pgtype.Text
-	Output     []byte
 	Error      []byte
 }
 
+// Without the outputs, which can be large: see ReadResults.
 // $1 scope id
 func (q *Queries) ListStepsInScope(ctx context.Context, scopeID pgtype.UUID) ([]ListStepsInScopeRow, error) {
 	rows, err := q.db.Query(ctx, listStepsInScope, scopeID)
@@ -1683,7 +1901,6 @@ func (q *Queries) ListStepsInScope(ctx context.Context, scopeID pgtype.UUID) ([]
 			&i.Kind,
 			&i.Status,
 			&i.WaitingFor,
-			&i.Output,
 			&i.Error,
 		); err != nil {
 			return nil, err
@@ -1916,6 +2133,51 @@ func (q *Queries) NextQueuedRun(ctx context.Context, workflowID string) (pgtype.
 	return id, err
 }
 
+const overdueContainers = `-- name: OverdueContainers :many
+SELECT id, scope_id, run_id, path, waiting_for
+FROM steps
+WHERE status = 'waiting' AND waiting_for IN ('children', 'timer') AND timeout_at <= now()
+ORDER BY timeout_at
+LIMIT $1
+`
+
+type OverdueContainersRow struct {
+	ID         pgtype.UUID
+	ScopeID    pgtype.UUID
+	RunID      pgtype.UUID
+	Path       string
+	WaitingFor pgtype.Text
+}
+
+// Containers past their time limit, also a loop that is in its delay. No worker watches them,
+// so they get no grace period. Takes no lock, like DueTimers.
+// $1 batch size
+func (q *Queries) OverdueContainers(ctx context.Context, limit int32) ([]OverdueContainersRow, error) {
+	rows, err := q.db.Query(ctx, overdueContainers, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []OverdueContainersRow
+	for rows.Next() {
+		var i OverdueContainersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ScopeID,
+			&i.RunID,
+			&i.Path,
+			&i.WaitingFor,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pruneRuns = `-- name: PruneRuns :many
 
 DELETE FROM runs
@@ -1977,6 +2239,73 @@ func (q *Queries) QueueStep(ctx context.Context, arg QueueStepParams) (pgtype.UU
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const readItem = `-- name: ReadItem :one
+SELECT (input->'items'->$2::int)::jsonb AS item
+FROM steps
+WHERE id = $1
+`
+
+type ReadItemParams struct {
+	ID      pgtype.UUID
+	Column2 int32
+}
+
+// One item of a foreach, from the input that StartContainer stored.
+// $1 step id, $2 position, from 0
+func (q *Queries) ReadItem(ctx context.Context, arg ReadItemParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, readItem, arg.ID, arg.Column2)
+	var item []byte
+	err := row.Scan(&item)
+	return item, err
+}
+
+const readResults = `-- name: ReadResults :many
+SELECT scope_id, step_key, status, output, error
+FROM steps
+WHERE scope_id = ANY($1::uuid[]) AND step_key = ANY($2::text[])
+`
+
+type ReadResultsParams struct {
+	Column1 []pgtype.UUID
+	Column2 []string
+}
+
+type ReadResultsRow struct {
+	ScopeID pgtype.UUID
+	StepKey string
+	Status  string
+	Output  []byte
+	Error   []byte
+}
+
+// What expressions can read of the steps they name.
+// $1 scope ids, $2 step keys
+func (q *Queries) ReadResults(ctx context.Context, arg ReadResultsParams) ([]ReadResultsRow, error) {
+	rows, err := q.db.Query(ctx, readResults, arg.Column1, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadResultsRow
+	for rows.Next() {
+		var i ReadResultsRow
+		if err := rows.Scan(
+			&i.ScopeID,
+			&i.StepKey,
+			&i.Status,
+			&i.Output,
+			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const readRun = `-- name: ReadRun :one
@@ -2315,13 +2644,13 @@ const startContainer = `-- name: StartContainer :one
 
 UPDATE steps
 SET status = 'waiting', waiting_for = 'children',
-    expected_children = $2,
+    expected_children = COALESCE($2, expected_children),
     input      = COALESCE(input, $3::jsonb),
     started_at = COALESCE(started_at, now()),
     timeout_at = COALESCE(timeout_at, now() + timeout)
 WHERE id = $1
-  AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'timer'))
-RETURNING id
+  AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'timer' AND run_at <= now()))
+RETURNING id, expected_children, done_children
 `
 
 type StartContainerParams struct {
@@ -2330,17 +2659,25 @@ type StartContainerParams struct {
 	Column3          []byte
 }
 
+type StartContainerRow struct {
+	ID               pgtype.UUID
+	ExpectedChildren pgtype.Int4
+	DoneChildren     int32
+}
+
 // =====================================================================
 // Containers, timers and other steps the engine moves along itself
 // =====================================================================
 // A foreach, loop, switch or agent starts waiting for the scopes it opens.
-// Also used by a loop to go from its delay into the next iteration.
-// $1 step id, $2 scopes to wait for (NULL for a loop), $3 input
-func (q *Queries) StartContainer(ctx context.Context, arg StartContainerParams) (pgtype.UUID, error) {
+// Also used by a loop to go from its delay into the next iteration, and by any container
+// that went on a timer to split its work. No row then means that it is not due yet, or that
+// another clock was faster.
+// $1 step id, $2 scopes to wait for (NULL for a loop, and after a timer), $3 input
+func (q *Queries) StartContainer(ctx context.Context, arg StartContainerParams) (StartContainerRow, error) {
 	row := q.db.QueryRow(ctx, startContainer, arg.ID, arg.ExpectedChildren, arg.Column3)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
+	var i StartContainerRow
+	err := row.Scan(&i.ID, &i.ExpectedChildren, &i.DoneChildren)
+	return i, err
 }
 
 const startQueuedRun = `-- name: StartQueuedRun :one
@@ -2371,7 +2708,8 @@ type StartTimerParams struct {
 	RunAt pgtype.Timestamptz
 }
 
-// A wait step, or the delay between two loop iterations.
+// A wait step, the delay between two loop iterations, or a container that leaves the rest of
+// its work to another transaction. Nothing may be open inside it.
 // $1 step id, $2 when to wake
 func (q *Queries) StartTimer(ctx context.Context, arg StartTimerParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, startTimer, arg.ID, arg.RunAt)
@@ -2410,6 +2748,61 @@ func (q *Queries) StopQueuedSteps(ctx context.Context, scopeID pgtype.UUID) ([]S
 		var i StopQueuedStepsRow
 		if err := rows.Scan(
 			&i.ID,
+			&i.Path,
+			&i.Status,
+			&i.Attempt,
+			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const stopStepsInside = `-- name: StopStepsInside :many
+UPDATE steps
+SET status = CASE WHEN status = 'waiting' THEN 'canceled'
+                  WHEN status = 'queued' AND attempt > 0 THEN 'failed'
+                  ELSE 'skipped' END,
+    waiting_for = NULL, finished_at = now(), timeout_at = NULL
+WHERE run_id = $1 AND starts_with(path, $2) AND status IN ('pending', 'queued', 'waiting')
+RETURNING id, scope_id, path, status, attempt, error
+`
+
+type StopStepsInsideParams struct {
+	RunID      pgtype.UUID
+	StartsWith string
+}
+
+type StopStepsInsideRow struct {
+	ID      pgtype.UUID
+	ScopeID pgtype.UUID
+	Path    string
+	Status  string
+	Attempt int32
+	Error   []byte
+}
+
+// Closes what has not started in the scopes inside a container that ends early, at any
+// depth, and the containers and timers there. Steps that are running are left alone. As in
+// StopQueuedSteps, one that waits for another attempt has failed. Call under LockRun.
+// $1 run id, $2 how the paths in it begin: 'a[' for a foreach or a loop, 'a/' for a switch
+func (q *Queries) StopStepsInside(ctx context.Context, arg StopStepsInsideParams) ([]StopStepsInsideRow, error) {
+	rows, err := q.db.Query(ctx, stopStepsInside, arg.RunID, arg.StartsWith)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StopStepsInsideRow
+	for rows.Next() {
+		var i StopStepsInsideRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ScopeID,
 			&i.Path,
 			&i.Status,
 			&i.Attempt,
