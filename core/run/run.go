@@ -81,8 +81,7 @@ const mostRetries = 10
 const longestPause = 50 * time.Millisecond
 
 // transact runs f in a transaction, and again if Postgres stopped it to end a deadlock. The
-// pause before that is random. If two that hold a run together begin again at once, one of
-// them always holds it, and a third that wants it alone never gets it.
+// pause before that is random, so that two of them do not meet again and again.
 func transact(ctx context.Context, conn Database, f func(*db.Queries) error) error {
 	for retries := 0; ; retries++ {
 		err := pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {

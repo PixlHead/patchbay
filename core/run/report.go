@@ -170,6 +170,7 @@ func (e *Engine) Canceled(ctx context.Context, conn Database, a Attempt) error {
 type terms struct {
 	alone bool // it has the run to itself
 	few   bool // it opens only a few scopes
+	again bool // Postgres stopped it before, to end a deadlock
 }
 
 // A transaction ends with one of these when it has to begin again on other terms.
@@ -183,7 +184,12 @@ var (
 // transactOn runs f in a transaction, and again if it turns out to need other terms.
 func transactOn(ctx context.Context, conn Database, on terms, f func(*db.Queries, terms) error) error {
 	for {
-		err := transact(ctx, conn, func(q *db.Queries) error { return f(q, on) })
+		first := true
+		err := transact(ctx, conn, func(q *db.Queries) error {
+			on.again = on.again || !first
+			first = false
+			return f(q, on)
+		})
 		switch {
 		case errors.Is(err, errAlone) && !on.alone:
 			on.alone = true
@@ -197,9 +203,13 @@ func transactOn(ctx context.Context, conn Database, on terms, f func(*db.Queries
 
 var errNoRun = errors.New("the run was pruned")
 
-// moving runs one transaction that moves a run along.
+// moving runs one transaction that moves a run along. After a deadlock it asks for the run
+// alone. Then it waits in line and holds nothing that the others need. If it shared the run
+// again, two such transactions could take turns to hold it, and a reaper that wants it alone
+// would wait until they give up.
 func (e *Engine) moving(ctx context.Context, conn Database, run pgtype.UUID, alone bool, f func(*move) error) error {
 	return transactOn(ctx, conn, terms{alone: alone}, func(q *db.Queries, on terms) error {
+		on.alone = on.alone || on.again
 		m, err := e.open(ctx, q, run, on)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNoRun

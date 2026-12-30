@@ -159,7 +159,8 @@ func storm(v *env, w weather, body string) {
 	const workers = 8
 	v.save("storm", body)
 
-	ctx, stop := context.WithTimeout(t.Context(), 50*time.Second)
+	// Only a storm that hangs takes this long. On a busy machine one can take a minute.
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer stop()
 	var started, active atomic.Int32
 	active.Store(1)

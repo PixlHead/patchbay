@@ -49,7 +49,7 @@ A loop of 2,000 iterations with nothing to do took 20 further transactions, the 
 
 ## Two errors in what was there
 
-- **Two workers could keep the reaper from a run.** Both report on steps that it has just taken, and Postgres ends their transactions as a deadlock. They began again at once, and one of them always held the run. This lasted until their ten retries were used up, 11 seconds. Now there is a short random pause first. `TestAReaperBetweenTwoReports` failed 3 times out of 3 without it. The new storm found this, but M3 and session 2 had it too.
+- **Two workers could keep the reaper from a run.** Both report on steps that it has just taken, and Postgres ends their transactions as a deadlock. They began again at once, and one of them always held the run. This lasted until their ten retries were used up, 11 seconds. Now there is a short random pause first. **That was not enough,** and was fixed properly after the merge: see "After M4" in [STATUS.md](../STATUS.md). `TestAReaperBetweenTwoReports` failed 3 times out of 3 without the pause. The new storm found this, but M3 and session 2 had it too.
 - **A failure beside a loop that goes into its delay at that moment** would have failed its transaction. Now it takes the run for itself before it looks at a container. No run could get there before, because loops did not run. `TestAFailureWhileALoopGoesOn` has it.
 
 ## How some things were read

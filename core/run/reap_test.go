@@ -149,8 +149,9 @@ func TestExpireInACancelledRun(t *testing.T) {
 }
 
 // The reaper has taken two steps and wants the run to itself, while their workers report. Both
-// workers hold the run, so Postgres ends their transactions. If each began again at once, one
-// of them would always hold the run, and the reaper would wait until they give up.
+// workers hold the run, so Postgres ends their transactions, one a second after the other. If
+// each shared the run again, one of them would always hold it, and the reaper would wait until
+// they give up.
 func TestAReaperBetweenTwoReports(t *testing.T) {
 	v := newEnv(t)
 	run := v.run(steps(foreach("f", `"items": [1, 2], "concurrency": 2, "on_error": "continue"`, node("x", ""))))
@@ -165,7 +166,7 @@ func TestAReaperBetweenTwoReports(t *testing.T) {
 		v.ok(err)
 		return conn
 	}
-	reaper, one, two := connect("1min"), connect("2s"), connect("2s")
+	reaper, one, two := connect("1min"), connect("3s"), connect("3s")
 	waits := func(conn *pgx.Conn) {
 		t.Helper()
 		for deadline := time.Now().Add(20 * time.Second); v.one(`SELECT count(*)::text FROM pg_locks WHERE pid = $1 AND NOT granted`, conn.PgConn().PID()) == "0"; time.Sleep(time.Millisecond) {
@@ -181,14 +182,14 @@ func TestAReaperBetweenTwoReports(t *testing.T) {
 	reported := make(chan error, 2)
 	go func() { reported <- v.e.Complete(t.Context(), one, a, []byte(`{}`)) }()
 	waits(one)
-	time.Sleep(20 * time.Millisecond) // so that the two are not ended at the same moment
+	time.Sleep(time.Second)
 	go func() { reported <- v.e.Complete(t.Context(), two, b, []byte(`{}`)) }()
 	waits(two)
 	began := time.Now()
 	_, err = db.New(tx).LockRun(t.Context(), id)
 	v.ok(err)
 	v.ok(tx.Commit(t.Context()))
-	if took := time.Since(began); took > 15*time.Second { // the workers would give up after 22
+	if took := time.Since(began); took > 15*time.Second { // the workers would give up after 33
 		t.Errorf("the reaper had to wait for %v", took)
 	}
 	for range 2 {

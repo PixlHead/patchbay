@@ -34,7 +34,11 @@ As of 30 December 2026. Each session writes its own report in `docs/status/` and
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
-**After M4:** CI failed on `master` at `879e4ab`, in `TestStormOfOutages`. It was the test: it cut the connections of the workers until every run had ended, and on a busy machine nothing gets through between two cuts. Now the outages stop after 5 seconds at the latest, and every run must end after that. With 8 copies at once it failed 8 of 8 times before and passes 16 of 16 now. No engine code changed.
+**After M4,** CI passed on the pull requests and failed on `master`, twice:
+
+- **`TestStormOfOutages`, at `879e4ab`: the test.** It cut the connections of the workers until every run had ended, and on a busy machine nothing gets through between two cuts. Now the outages stop after 5 seconds at the latest, and every run must end after that.
+- **`TestAReaperBetweenTwoReports`, at `5605d04`: the engine.** Two workers that report on steps the reaper has just taken could keep it from the run until their retries were used up. The random pause from session 3 of M4 helped only if both workers paused at the same moment. With a second between them, the reaper waited 23 seconds, 4 times out of 4. Now a report that was stopped to end a deadlock asks for the run alone the next time. It waits in line and holds nothing, so each worker loses once at most. The test now has that second between them.
+- **`TestStormOfAllTypes`: a time limit that was too short.** It had 50 seconds, and did not end in time when three suites ran at once. It has 3 minutes now.
 
 **Next:** M5, triggers. It is no design gate, but it begins with a design note, because the spec leaves some points open. M8, the HTTP API, could also start: it begins with a design note too.
 
