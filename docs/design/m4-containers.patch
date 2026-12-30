@@ -1,0 +1,379 @@
+Statements for spec/db/queries.sql, for containers and timers (M4), and the checks in
+spec/checks/db_test.py that follow from them.
+
+APPROVED by the owner on 30 December 2026, as written. Not applied yet: session 1 of M4 does
+that. The reasons are in docs/design/m4-containers.md.
+
+Nine new statements: EnclosingScopes, ReadResults, FailuresInScope, OverdueContainers,
+ReadItem, ForeachOutput, StopStepsInside, CloseScopesInside, ListRunningInside.
+
+Four changed ones:
+  ListStepsInScope    no longer returns the outputs
+  ExpireOverdueSteps  running steps only; containers are for OverdueContainers
+  StartContainer      not before a timer is due, keeps the number of scopes after a timer,
+                      and returns the counters
+  DueTimers           takes no lock, and returns the path
+
+FinishWaitingStep and StartTimer have new comments only. The header says which statements
+share a transaction, and adds two rules about locks. Nothing in 001_init.sql changes, so
+there is no migration.
+
+These tests must follow, in the same commit:
+  spec/checks/db_test.py                   in this patch: 210 checks instead of 207
+  core/internal/db/checks_flow_test.go     TestTimers, as in db_test.py
+  core/internal/db/checks_queue_test.go    TestOverdue, as in db_test.py
+  core/internal/db/queries_test.go         ListStepsInScope and DueTimers return other
+                                           columns, and it must call the new statements
+core/run must follow too, because it reads the outputs from ListStepsInScope.
+
+TEST PLAN
+
+Every test runs on Postgres as wf_engine, in a database of its own. All of them passed on
+a scratch copy with Postgres 16.16.
+
+StartContainer
+  1. Returns the counters.
+  2. Before the timer is due: no row.
+  3. After a timer it keeps the number of scopes and the input.
+  4. A second clock: no row.
+
+ReadItem
+  1. An item of any type, with its digits as they were (1.50).
+  2. An item that is null: null, and not nothing.
+
+EnclosingScopes
+  1. From the inside out, each with its vars and the step that opened it.
+  2. The top scope: itself alone.
+
+ReadResults
+  1. A name that is in two of the scopes: both rows, also for a step that has not ended.
+     A name that is in none: no row.
+
+ListRunningInside
+  1. A running step at any depth, and none of a container beside it, or of one whose name
+     begins the same (each and each2). An empty text: the whole run.
+
+StopStepsInside
+  1. At any depth: a pending step and a queued one that never ran are skipped, one that
+     waited for another attempt has failed with the error it has, and a timer and a
+     container are canceled.
+  2. Left alone: a running step, the container itself, one whose name begins the same, and
+     the same path in another run.
+  3. A second time: no rows.
+
+CloseScopesInside
+  1. The open scopes below, and no others.
+
+ForeachOutput
+  1. No items: an empty list.
+  2. Twelve items: in the order of their numbers (2 before 10), with null for one that has
+     no output.
+  3. One byte over the limit: the size, and no output. Exactly at the limit: the output.
+
+FailuresInScope
+  1. In the order of the log and not of the steps, and of this scope only.
+
+OverdueContainers
+  1. At once when the limit is reached, and no running step.
+  2. Also a container that waits for a timer.
+
+ExpireOverdueSteps
+  1. Leaves an overdue container alone.
+
+DueTimers
+  1. Two clocks see the same timer, and only one can fire it.
+
+diff --git a/spec/checks/db_test.py b/spec/checks/db_test.py
+index f8c7420..8e00f8c 100644
+--- a/spec/checks/db_test.py
++++ b/spec/checks/db_test.py
+@@ -770,15 +770,19 @@ async def t_timers(e):
+         check("only the due timer is returned", [r["id"] for r in due] == [soon])
+         other = await engine()
+         async with other.transaction():
+-            check("a second clock sees nothing while the first holds it", len(await q(other, "DueTimers", 50)) == 0)
+-        await other.close()
++            check("a second clock sees it too, because this takes no lock", len(await q(other, "DueTimers", 50)) == 1)
+         await q(e, "FinishWaitingStep", soon, "timer", "success", None, None)
++    check("but only one of them can fire it",
++          await q(other, "FinishWaitingStep", soon, "timer", "success", None, None) is None)
++    await other.close()
+     check("the wait step succeeded", await e.fetchval("SELECT status FROM steps WHERE id=$1", soon) == "success")
+     check("the other is still waiting", await e.fetchval("SELECT status FROM steps WHERE id=$1", w) == "waiting")
+     # loop: delay then next iteration
+     lp = await new_step(e, run, "verify", kind="loop", status="pending")
+     await q(e, "StartContainer", lp, None, None)
+-    await q(e, "StartTimer", lp, now - timedelta(seconds=1))
++    await q(e, "StartTimer", lp, now + timedelta(hours=1))
++    check("a loop cannot leave its delay early", await q(e, "StartContainer", lp, None, None) is None)
++    await e.execute("UPDATE steps SET run_at = now() - interval '1 second' WHERE id = $1", lp)
+     check("loop pauses on a timer between iterations",
+           await e.fetchval("SELECT waiting_for FROM steps WHERE id=$1", lp) == "timer")
+     await q(e, "StartContainer", lp, None, None)
+@@ -958,6 +962,10 @@ async def t_overdue(e):
+     check("nothing overdue yet", len(await q(e, "ExpireOverdueSteps", timedelta(seconds=10))) == 0)
+     await e.execute("UPDATE steps SET timeout_at = now() - interval '1 minute' WHERE id = ANY($1::uuid[])", [s, cont])
+     ex = await q(e, "ExpireOverdueSteps", timedelta(seconds=10))
++    check("an overdue container is left to OverdueContainers", {r["id"] for r in ex} == {s})
++    for r in await q(e, "OverdueContainers", 50):
++        ex.append(r)
++        await q(e, "FinishWaitingStep", r["id"], r["waiting_for"], "failed", None, {"code": "timeout"})
+     check("overdue attempt and overdue container both fail with code timeout",
+           {r["id"] for r in ex} == {s, cont}
+           and await e.fetchval("SELECT count(*) FROM steps WHERE id = ANY($1::uuid[]) AND status='failed' "
+diff --git a/spec/db/queries.sql b/spec/db/queries.sql
+index 7d8da83..4282107 100644
+--- a/spec/db/queries.sql
++++ b/spec/db/queries.sql
+@@ -20,15 +20,23 @@
+ --                      scope), QueueStep (the steps with nothing to wait for), AppendEvent
+ --   Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
+ --                      runs outside any transaction, with Heartbeat every few seconds.
+---   Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope, and
+---                      whatever follows from the definition: QueueStep, SkipStep,
+---                      FailPendingStep, HoldStepForApproval, StartTimer, or StartContainer with
+---                      CreateScope and InsertStep for what it opens. When a step has failed the
+---                      scope: StopQueuedSteps, and SkipStep for the pending ones. When the scope
++--   Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
++--                      EnclosingScopes, and whatever follows from the definition: QueueStep,
++--                      SkipStep, FailPendingStep, HoldStepForApproval, StartTimer, or
++--                      StartContainer with CreateScope and InsertStep for what it opens.
++--                      ReadResults first, for the steps that an expression names. When the scope
+ --                      has no open steps left: FinishScope, then ChildFinished on the step that
+---                      opened it, and so on upward; at the top, FinishRun. One AppendEvent per
+---                      change. All of it in one transaction. ReapLostSteps and
+---                      ExpireOverdueSteps are followed up the same way, with ReadRun after them.
++--                      opened it, which opens its next scope or ends with FinishWaitingStep, and
++--                      so on upward; at the top, FinishRun. One AppendEvent per change. All of it
++--                      in one transaction. ReapLostSteps and ExpireOverdueSteps are followed up
++--                      the same way, with ReadRun after them.
++--   When a step fails  SkipStep for the pending steps of its scope, StopQueuedSteps, and
++--   its scope          FinishWaitingStep for the timers and containers. For each container,
++--                      StopStepsInside and CloseScopesInside, under LockRun. The scope ends when
++--                      ListRunningInside is empty. FailuresInScope says which step was first.
++--   A container ends   StopStepsInside and CloseScopesInside if anything in it is still open,
++--   early              under LockRun: an item of a foreach has failed, or OverdueContainers
++--                      named it. The step after it waits until ListRunningInside is empty.
+ --   Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
+ --                      CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
+ --                      A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
+@@ -39,6 +47,12 @@
+ --                      and the same follow-up as "Report a result"
+ --   Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
+ --                      and AdvanceSchedule
++--   Timers and limits  DueTimers and OverdueContainers, each on its own. Then one transaction for
++--                      each row. A timer: ReadRun, LockScope for the scope of the step,
++--                      FinishWaitingStep for a wait, or StartContainer and the next scope for a
++--                      container, and the same follow-up as "Report a result". A container past
++--                      its limit: LockRun, LockScope, FinishWaitingStep, and "A container ends
++--                      early".
+ --   Credentials        InsertCredential, UpdateCredential or DeleteCredential, and AppendEvent.
+ --                      To move every credential to a new key: ListCredentials, then
+ --                      UpdateCredential and AppendEvent for each, all in one transaction
+@@ -51,6 +65,10 @@
+ --     LockRun, so nothing is queued behind its back. If ReadRun says that a cancel was
+ --     requested, roll back and begin again with LockRun: then whoever counts the running steps
+ --     is the only one counting.
++--   * Closing what is inside a container takes locks from the outside in. So it needs LockRun
++--     too: roll back and begin again when it turns out that there is something to close.
++--   * For a timer, take the scope of the step before the step. A scope that fails holds that lock
++--     while it closes its timers. Nothing is open inside a container that waits for a timer.
+ --   * Then take locks from the inside out: a scope, then the step that opened it, then that
+ --     step's scope. ReapLostSteps and ExpireOverdueSteps lock steps before the run, so they can
+ --     still deadlock with another transaction. Postgres aborts one side (SQLSTATE 40P01); run
+@@ -342,13 +360,48 @@ SELECT id, status, vars, error
+ FROM scopes
+ WHERE run_id = $1 AND path = $2;
+ 
++-- name: EnclosingScopes :many
++-- A scope and all those around it, the innermost first: what the expressions in it can
++-- read, and the scope that goes on when this one is closed. Takes no lock.
++-- $1 scope id
++WITH RECURSIVE around AS (
++  SELECT s.id, s.parent_step_id, s.path, s.vars, s.status, 0 AS distance
++  FROM scopes s
++  WHERE s.id = $1
++  UNION ALL
++  SELECT s.id, s.parent_step_id, s.path, s.vars, s.status, a.distance + 1
++  FROM around a
++  JOIN steps opener ON opener.id = a.parent_step_id
++  JOIN scopes s ON s.id = opener.scope_id
++)
++SELECT id, parent_step_id, path, vars, status
++FROM around
++ORDER BY distance;
++
+ -- name: ListStepsInScope :many
++-- Without the outputs, which can be large: see ReadResults.
+ -- $1 scope id
+-SELECT id, step_key, path, kind, status, waiting_for, output, error
++SELECT id, step_key, path, kind, status, waiting_for, error
+ FROM steps
+ WHERE scope_id = $1
+ ORDER BY seq;
+ 
++-- name: ReadResults :many
++-- What expressions can read of the steps they name.
++-- $1 scope ids, $2 step keys
++SELECT scope_id, step_key, status, output, error
++FROM steps
++WHERE scope_id = ANY($1::uuid[]) AND step_key = ANY($2::text[]);
++
++-- name: FailuresInScope :many
++-- The steps of a scope that have failed, in the order of the log. The first one that failed
++-- the scope is the cause.
++-- $1 run id, $2 scope id
++SELECT step_id
++FROM events
++WHERE run_id = $1 AND scope_id = $2 AND type = 'step.failed'
++ORDER BY id;
++
+ -- name: FinishScope :one
+ -- When every step of the scope has finished. If parent_step_id comes back set,
+ -- follow with ChildFinished on it; if not, this was the run's own scope: FinishRun.
+@@ -520,18 +573,18 @@ RETURNING s.id, s.scope_id, s.run_id, s.path, s.status, s.attempt, s.restarts, l
+ 
+ -- name: ExpireOverdueSteps :many
+ -- Backstop for time limits. A worker enforces the limit itself and reports the failure;
+--- this catches attempts that ran past it anyway, and containers, which no worker watches.
++-- this catches attempts that ran past it anyway. For containers see OverdueContainers.
+ -- $1 grace period on top of the limit
+ WITH overdue AS (
+   SELECT id
+   FROM steps
+   WHERE timeout_at IS NOT NULL
+-    AND status IN ('running', 'waiting')
++    AND status = 'running'
+     AND timeout_at < now() - $1::interval
+   FOR UPDATE SKIP LOCKED
+ )
+ UPDATE steps s
+-SET status = 'failed', waiting_for = NULL, finished_at = now(), last_ping = NULL, timeout_at = NULL,
++SET status = 'failed', finished_at = now(), last_ping = NULL, timeout_at = NULL,
+     error = jsonb_build_object('code', 'timeout', 'message', 'time limit reached', 'retryable', false)
+ FROM overdue
+ WHERE s.id = overdue.id
+@@ -552,17 +605,19 @@ SELECT $1::uuid, $2::integer, unnest($3::text[]), unnest($4::text[]);
+ 
+ -- name: StartContainer :one
+ -- A foreach, loop, switch or agent starts waiting for the scopes it opens.
+--- Also used by a loop to go from its delay into the next iteration.
+--- $1 step id, $2 scopes to wait for (NULL for a loop), $3 input
++-- Also used by a loop to go from its delay into the next iteration, and by any container
++-- that went on a timer to split its work. No row then means that it is not due yet, or that
++-- another clock was faster.
++-- $1 step id, $2 scopes to wait for (NULL for a loop, and after a timer), $3 input
+ UPDATE steps
+ SET status = 'waiting', waiting_for = 'children',
+-    expected_children = $2,
++    expected_children = COALESCE($2, expected_children),
+     input      = COALESCE(input, $3::jsonb),
+     started_at = COALESCE(started_at, now()),
+     timeout_at = COALESCE(timeout_at, now() + timeout)
+ WHERE id = $1
+-  AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'timer'))
+-RETURNING id;
++  AND (status = 'pending' OR (status = 'waiting' AND waiting_for = 'timer' AND run_at <= now()))
++RETURNING id, expected_children, done_children;
+ 
+ -- name: ChildFinished :one
+ -- Fan-in. The counters are raised in one statement, so any number of
+@@ -576,7 +631,8 @@ WHERE id = $1 AND status = 'waiting' AND waiting_for = 'children'
+ RETURNING done_children, failed_children, expected_children, scope_id;
+ 
+ -- name: StartTimer :one
+--- A wait step, or the delay between two loop iterations.
++-- A wait step, the delay between two loop iterations, or a container that leaves the rest of
++-- its work to another transaction. Nothing may be open inside it.
+ -- $1 step id, $2 when to wake
+ UPDATE steps
+ SET status = 'waiting', waiting_for = 'timer', run_at = $2,
+@@ -586,18 +642,83 @@ WHERE id = $1
+ RETURNING id;
+ 
+ -- name: DueTimers :many
++-- Takes no lock, because the run has to be locked first. So two clocks can see the same
++-- timer: the one that gets no row from FinishWaitingStep or StartContainer was too late.
+ -- $1 batch size
+-SELECT id, scope_id, run_id, kind
++SELECT id, scope_id, run_id, path, kind
+ FROM steps
+ WHERE status = 'waiting' AND waiting_for = 'timer' AND run_at <= now()
+ ORDER BY run_at
+-LIMIT $1
+-FOR UPDATE SKIP LOCKED;
++LIMIT $1;
++
++-- name: OverdueContainers :many
++-- Containers past their time limit, also a loop that is in its delay. No worker watches them,
++-- so they get no grace period. Takes no lock, like DueTimers.
++-- $1 batch size
++SELECT id, scope_id, run_id, path, waiting_for
++FROM steps
++WHERE status = 'waiting' AND waiting_for IN ('children', 'timer') AND timeout_at <= now()
++ORDER BY timeout_at
++LIMIT $1;
++
++-- name: ReadItem :one
++-- One item of a foreach, from the input that StartContainer stored.
++-- $1 step id, $2 position, from 0
++SELECT (input->'items'->$2::int)::jsonb AS item
++FROM steps
++WHERE id = $1;
++
++-- name: ForeachOutput :one
++-- The outputs of all items in their order, with null for one that failed. They are only put
++-- together if they are not too large: bytes says how large they are.
++-- $1 step id, $2 most bytes
++WITH size AS (
++  SELECT COALESCE(sum(octet_length(i.output::text)), 0)::bigint AS bytes
++  FROM scopes i
++  WHERE i.parent_step_id = $1
++)
++SELECT size.bytes,
++       CASE WHEN size.bytes <= $2::bigint THEN
++         (SELECT COALESCE(jsonb_agg(o.output ORDER BY (o.vars->>'index')::int), '[]')
++          FROM scopes o
++          WHERE o.parent_step_id = $1)
++       END::jsonb AS output
++FROM size;
++
++-- name: StopStepsInside :many
++-- Closes what has not started in the scopes inside a container that ends early, at any
++-- depth, and the containers and timers there. Steps that are running are left alone. As in
++-- StopQueuedSteps, one that waits for another attempt has failed. Call under LockRun.
++-- $1 run id, $2 how the paths in it begin: 'a[' for a foreach or a loop, 'a/' for a switch
++UPDATE steps
++SET status = CASE WHEN status = 'waiting' THEN 'canceled'
++                  WHEN status = 'queued' AND attempt > 0 THEN 'failed'
++                  ELSE 'skipped' END,
++    waiting_for = NULL, finished_at = now(), timeout_at = NULL
++WHERE run_id = $1 AND starts_with(path, $2) AND status IN ('pending', 'queued', 'waiting')
++RETURNING id, scope_id, path, status, attempt, error;
++
++-- name: CloseScopesInside :many
++-- Follows StopStepsInside. Steps still running in these scopes finish on their own.
++-- $1 run id, $2 as for StopStepsInside
++UPDATE scopes
++SET status = 'canceled', finished_at = now()
++WHERE run_id = $1 AND starts_with(path, $2) AND status = 'running'
++RETURNING id, path;
++
++-- name: ListRunningInside :many
++-- What still runs below a scope or a container, at any depth. Nothing that comes after may
++-- start before this is empty. Call after LockScope.
++-- $1 run id, $2 how the paths in it begin: an empty text for the whole run
++SELECT path
++FROM steps
++WHERE run_id = $1 AND starts_with(path, $2) AND status = 'running';
+ 
+ -- name: FinishWaitingStep :one
+ -- Ends a step the engine was holding: a wait whose timer fired, a container whose
+--- children are done, an approval step that was decided.
+--- $1 step id, $2 what it was waiting for, $3 status (success | failed), $4 output, $5 error
++-- children are done or that ends early, an approval step that was decided.
++-- $1 step id, $2 what it was waiting for, $3 status (success | failed | canceled), $4 output,
++-- $5 error
+ UPDATE steps
+ SET status = $3, waiting_for = NULL, output = $4, error = $5,
+     finished_at = now(), timeout_at = NULL
