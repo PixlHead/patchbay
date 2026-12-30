@@ -1,12 +1,13 @@
 // Package upkeep is what "engine serve" does besides carrying out steps, as
-// docs/design/m3-running.md describes: it finds the steps of workers that died and those
-// past their time limit, and sends the engine's own pings. Any number of processes can do so
-// at once.
+// docs/design/m3-running.md and m4-containers.md describe: it finds the steps of workers that
+// died and those past their time limit, sends the engine's own pings, and is the clock for
+// timers and for the time limits of containers. Any number of processes can do so at once.
 package upkeep
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ type Config struct {
 // timing holds every interval. The tests use shorter ones.
 type timing struct {
 	every  time.Duration // between two looks at the steps, and at the pings
+	tick   time.Duration // between two looks of the clock, when there is nothing to do
 	calm   time.Duration // that the database must have been there before a step is taken from its worker
 	pause  time.Duration // between two looks, after which the database counts as having been away
 	silent time.Duration // without a heartbeat, after which a worker counts as lost
@@ -50,7 +52,7 @@ type timing struct {
 // grace is longer than silent, so that the step of a dead worker is recorded as lost. pause
 // is so short that a heartbeat still gets through in time after an interruption that long.
 var normal = timing{
-	every: 5 * time.Second, calm: 30 * time.Second, pause: 20 * time.Second, silent: 30 * time.Second, grace: time.Minute,
+	every: 5 * time.Second, tick: time.Second, calm: 30 * time.Second, pause: 20 * time.Second, silent: 30 * time.Second, grace: time.Minute,
 	answer: time.Minute, send: 15 * time.Second, once: 5 * time.Second, lease: time.Minute, again: time.Second,
 }
 
@@ -68,30 +70,37 @@ func New(c Config) *Upkeep {
 
 // Run works until ctx ends, and finishes what it has begun by then.
 func (u *Upkeep) Run(ctx context.Context) {
-	var both sync.WaitGroup
-	both.Go(func() {
+	var all sync.WaitGroup
+	all.Go(func() {
 		calm := unknown
-		u.repeat(ctx, "could not look for lost steps", func() error {
+		u.repeat(ctx, u.times.every, "could not look for lost steps", func() (bool, error) {
 			err := u.takeSteps(ctx, &calm)
 			if err != nil {
 				calm = unknown
 			}
-			return err
+			return false, err
 		})
+	})
+	// Apart, because it looks more often. And it need not wait after the database was away: a
+	// timer that is due stays due.
+	all.Go(func() {
+		u.repeat(ctx, u.times.tick, "could not move on what waits for a time", func() (bool, error) { return u.lookAtClock(ctx) })
 	})
 	// Apart, because Discord can be slow.
 	if u.Sender != nil {
-		both.Go(func() { u.repeat(ctx, "no pings are sent", func() error { return u.sendPings(ctx) }) })
+		all.Go(func() {
+			u.repeat(ctx, u.times.every, "no pings are sent", func() (bool, error) { return false, u.sendPings(ctx) })
+		})
 	}
-	both.Wait()
+	all.Wait()
 }
 
-// repeat calls f again and again until ctx ends. It says what goes wrong once, and not every
-// five seconds.
-func (u *Upkeep) repeat(ctx context.Context, failed string, f func() error) {
+// repeat calls f again and again until ctx ends, at once while it returns true. It says what
+// goes wrong once, and not every few seconds.
+func (u *Upkeep) repeat(ctx context.Context, pause time.Duration, failed string, f func() (more bool, err error)) {
 	trouble := ""
 	for {
-		err := f()
+		more, err := f()
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -102,10 +111,47 @@ func (u *Upkeep) repeat(ctx context.Context, failed string, f func() error) {
 			u.Say("%s: %v", failed, err)
 			trouble = err.Error()
 		}
-		if !sleep(ctx, u.times.every) {
+		if !more && !sleep(ctx, pause) {
 			return
 		}
 	}
+}
+
+// mostDue is how many timers, and how many containers, one look of the clock takes.
+const mostDue = 100
+
+// lookAtClock lets the waits go on whose time has come, and fails the containers past their
+// time limit. It returns true if there may be more to do at once. Each one has its own
+// transaction, so that a run with a fault does not hold up the others.
+func (u *Upkeep) lookAtClock(ctx context.Context) (more bool, err error) {
+	asking, cancel := context.WithTimeout(ctx, u.times.answer)
+	defer cancel()
+	due, err := run.ListDue(asking, u.Pool, mostDue)
+	if err != nil {
+		return false, err
+	}
+	var first error
+	for _, d := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		woken, err := u.wake(ctx, d)
+		if err != nil && first == nil {
+			first = fmt.Errorf("step %s/%s: %w", d.Run, d.Path, err)
+		}
+		more = more || woken
+	}
+	return more, first
+}
+
+func (u *Upkeep) wake(ctx context.Context, d run.Due) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, u.times.answer)
+	defer cancel()
+	woken, err := u.engine.Wake(ctx, u.Pool, d)
+	if woken && d.Late {
+		u.Say("step %s/%s: its time limit was reached, and the step failed", d.Run, d.Path)
+	}
+	return woken, err
 }
 
 // calm knows for how long the database has been there without a break. It uses the clock of

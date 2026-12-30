@@ -97,7 +97,7 @@ func TestAStepThatEndsAfterItWasRead(t *testing.T) {
 	var run, scope pgtype.UUID
 	v.ok(v.conn.QueryRow(t.Context(), `SELECT run_id, id FROM scopes`).Scan(&run, &scope))
 	v.ok(transact(t.Context(), v.conn, func(q *db.Queries) error {
-		m, err := v.e.open(t.Context(), q, run, q.ReadRun)
+		m, err := v.e.open(t.Context(), q, run, false)
 		v.ok(err)
 		locked, err := q.LockScope(t.Context(), scope)
 		v.ok(err)
@@ -136,9 +136,9 @@ func (v *env) byHand(body string) string {
 		_, err = q.CreateRun(v.t.Context(), db.CreateRunParams{ID: id, WorkflowID: "flow", VersionID: w.CurrentVersionID.Int64, PolicyVersionID: policy,
 			Status: "running", Lane: "default", Priority: 50, Input: []byte(`{}`)})
 		v.ok(err)
-		m, err := v.e.open(v.t.Context(), q, id, q.ReadRun)
+		m, err := v.e.open(v.t.Context(), q, id, false)
 		v.ok(err)
-		v.ok(m.openScope(v.t.Context(), "", m.version.workflow.Steps))
+		v.ok(m.openScope(v.t.Context(), pgtype.UUID{}, "", m.version.workflow.Steps))
 		return m.work(v.t.Context())
 	}))
 	return id.String()
@@ -151,7 +151,7 @@ func (v *env) openInside(run, container, path, vars string) {
 	v.ok(id.Scan(run))
 	v.ok(v.conn.QueryRow(v.t.Context(), `SELECT id FROM steps WHERE run_id = $1 AND path = $2`, id, container).Scan(&opener))
 	v.ok(transact(v.t.Context(), v.conn, func(q *db.Queries) error {
-		m, err := v.e.open(v.t.Context(), q, id, q.ReadRun)
+		m, err := v.e.open(v.t.Context(), q, id, false)
 		v.ok(err)
 		_, err = q.StartContainer(v.t.Context(), db.StartContainerParams{ID: opener})
 		v.ok(err)

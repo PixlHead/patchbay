@@ -139,14 +139,14 @@ func (e *Engine) Start(ctx context.Context, conn Database, workflow string, inpu
 		}); err != nil {
 			return err
 		}
-		m, err := e.open(ctx, q, id, q.ReadRun)
+		m, err := e.open(ctx, q, id, true) // nobody else can see the run yet
 		if err != nil {
 			return err
 		}
 		if err := m.event(ctx, "run.created", subject{}, by("operator", operator), data{"workflow_id": workflow, "version": current.Version.Int32}); err != nil {
 			return err
 		}
-		if err := m.openScope(ctx, "", v.workflow.Steps); err != nil {
+		if err := m.openScope(ctx, pgtype.UUID{}, "", v.workflow.Steps); err != nil {
 			return err
 		}
 		return m.work(ctx)
@@ -164,15 +164,23 @@ func unsupported(w *definition.Workflow) []string {
 	if w.Concurrency != nil {
 		found = append(found, "workflow: concurrency: this version of the engine cannot limit how many runs there are at once")
 	}
-	check := func(steps []definition.Step, scope string) {
+	var check func(steps []definition.Step, scope string)
+	check = func(steps []definition.Step, scope string) {
 		for _, s := range steps {
-			path := pathOf(scope, s.ID)
-			if s.Type != definition.NodeStep {
+			path := pathOf(scope, s.ID) // as in the messages of the checks, so without a number
+			switch s.Type {
+			case definition.NodeStep, definition.SwitchStep, definition.WaitStep:
+			default:
 				found = append(found, fmt.Sprintf("%s: type: this version of the engine cannot run a step of the type %q", path, s.Type))
 			}
 			if s.RequireApproval {
 				found = append(found, path+": require_approval: this version of the engine cannot ask for approval")
 			}
+			for _, c := range s.Cases {
+				check(c.Steps, pathOf(path, c.ID))
+			}
+			check(s.Default, pathOf(path, definition.DefaultBranch))
+			check(s.Steps, path)
 		}
 	}
 	check(w.Steps, "")
@@ -208,7 +216,7 @@ func (e *Engine) Cancel(ctx context.Context, conn Database, run, operator string
 	}
 	id := pgtype.UUID{Bytes: parsed, Valid: true}
 	err = transact(ctx, conn, func(q *db.Queries) error {
-		m, err := e.open(ctx, q, id, lockRun(q))
+		m, err := e.open(ctx, q, id, true)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return refuse("there is no run %s", run)
@@ -240,7 +248,7 @@ const onFailurePath = "@on_failure"
 
 func pathOf(scope, step string) string { return strings.TrimPrefix(scope+"/"+step, "/") }
 
-// lastResort is the time limit of a step when nothing else sets one.
+// lastResort is the time limit of a node step when nothing else sets one.
 const lastResort = 10 * time.Minute
 
 // newStep is a step as it is stored when its scope opens.
@@ -249,6 +257,12 @@ func (m *move) newStep(scope pgtype.UUID, scopePath string, s definition.Step) d
 	p := db.InsertStepParams{
 		ID: newID(), ScopeID: scope, RunID: m.run, StepKey: s.ID, Path: pathOf(scopePath, s.ID), Kind: s.Type,
 		Node: text(s.Node), Status: "pending", MaxAttempts: 1, Lane: m.row.Lane, Priority: m.row.Priority,
+	}
+	if s.Type != definition.NodeStep {
+		if s.Timeout > 0 { // or else it has no limit: the defaults are for nodes
+			p.Timeout = interval(time.Duration(s.Timeout))
+		}
+		return p
 	}
 	limits := []time.Duration{time.Duration(s.Timeout), time.Duration(w.Defaults.Timeout)}
 	// A node that this build does not have fails its step when the turn comes to it.

@@ -58,7 +58,7 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
-They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died.
+They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and no `wait` ends without it.
 
 On the first Ctrl-C or SIGTERM, `serve` and `worker` take no more steps and wait up to 30 seconds for those that are running. A second one ends them at once. `docker stop` waits only 10 seconds unless told otherwise, so raise its limit above 30.
 
@@ -73,7 +73,7 @@ PATCHBAY_PING_CREDENTIAL=ops_pings engine serve
 
 Without it the pings wait in the database, and all go out once it is set.
 
-A workflow that uses `concurrency`, `require_approval` or a step type other than `node` can be saved but not started.
+A workflow that uses `concurrency`, `require_approval` or a step type other than `node`, `switch` and `wait` can be saved but not started.
 
 The expressions of one step may do a limited amount of work together. A step that needs more fails with `bad_expression`. [The design note](docs/design/m3-running.md#a-limit-on-expressions) shows how much that is.
 

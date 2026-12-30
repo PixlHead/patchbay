@@ -50,11 +50,11 @@ func stepIn(steps []Step, id string) (Step, bool) {
 	return steps[i], true
 }
 
-// defaultBranch is the name of a switch's default in paths. No case can have it as its id.
-const defaultBranch = "default"
+// DefaultBranch is the name of a switch's default in paths. No case can have it as its id.
+const DefaultBranch = "default"
 
 func (s Step) branch(name string) []Step {
-	if name == defaultBranch {
+	if name == DefaultBranch {
 		return s.Default
 	}
 	i := slices.IndexFunc(s.Cases, func(c Case) bool { return c.ID == name })
