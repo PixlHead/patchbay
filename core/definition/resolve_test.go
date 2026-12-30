@@ -357,3 +357,34 @@ func TestFactsMustBeRight(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+// Facts.Spent has the work of everything together: reading, and the expressions of all steps.
+func TestSpent(t *testing.T) {
+	spent := 0
+	r, err := NewResolver(Facts{Now: time.Now(), Input: []byte(`{"a": [1, 2, 3]}`), Spent: &spent}) // 1, 2 for the name, 1, 3
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spent != 7*readPrice {
+		t.Errorf("reading the input: %d", spent)
+	}
+	for range 2 {
+		before := spent
+		step := r.ForStep()
+		if _, err := step.Value("x", "${map(1..100, #)}"); err != nil {
+			t.Fatal(err)
+		}
+		if spent-before != step.work.used || step.work.used == 0 {
+			t.Errorf("a step has used %d, and the sum grew by %d", step.work.used, spent-before)
+		}
+	}
+	before := spent
+	if err := r.SetStep("s", StepFacts{Status: "success", Output: []byte(`[1, 2]`)}); err != nil || spent-before != 3*readPrice {
+		t.Errorf("reading an output: %d, %v", spent-before, err)
+	}
+	before = spent
+	step := r.ForStep()
+	if _, err := step.Value("x", "${reduce(1..40, [#acc, #acc], 1)}"); err == nil || spent-before != WorkLimit {
+		t.Errorf("one that is refused: %d, %v", spent-before, err)
+	}
+}

@@ -130,7 +130,7 @@ func TestWorkIsForEachStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := step.work.used
-	if first < workLimit/4 || first > workLimit/2 {
+	if first < WorkLimit/4 || first > WorkLimit/2 {
 		t.Fatalf("the test wants something between a quarter and a half of the limit, not %d", first)
 	}
 	if _, err := step.ForStep().Condition("if", strings.Replace(third, ")}", ") > 1}", 1)); err != nil {
@@ -145,8 +145,8 @@ func TestWorkIsForEachStep(t *testing.T) {
 		t.Error("a step that is over the limit may go on")
 	}
 	step = step.ForStep()
-	if _, err := step.Value("x", "${reduce(1..40, [#acc, #acc], 1)}"); err == nil || step.work.used != workLimit {
-		t.Errorf("one that is refused at once leaves %d, error %v", workLimit-step.work.used, err)
+	if _, err := step.Value("x", "${reduce(1..40, [#acc, #acc], 1)}"); err == nil || step.work.used != WorkLimit {
+		t.Errorf("one that is refused at once leaves %d, error %v", WorkLimit-step.work.used, err)
 	}
 	again := step.ForStep()
 	if _, err := again.Value("x", third); err != nil || again.work.used != first {

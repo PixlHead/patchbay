@@ -46,6 +46,10 @@ type Facts struct {
 	// Steps holds the steps that are read, by their id, also those that have not ended. SetStep
 	// adds others later. StepsRead says which ones an expression needs.
 	Steps map[string]StepFacts
+	// Spent counts the work of reading these facts and of all the expressions that are
+	// evaluated with them, also by the resolvers that ForStep returns. Nil means that nobody
+	// wants to know.
+	Spent *int
 }
 
 // StepFacts are what expressions can read of one step.
@@ -70,7 +74,7 @@ func NewResolver(f Facts) (*Resolver, error) {
 	}
 	var faults []error
 	value := func(what string, b []byte) any {
-		v, err := fromStored(what, b)
+		v, err := fromStored(what, b, f.Spent)
 		faults = append(faults, err)
 		return v
 	}
@@ -89,7 +93,7 @@ func NewResolver(f Facts) (*Resolver, error) {
 	}
 	triggerType := f.TriggerType
 	or(&triggerType, "manual")
-	r := &Resolver{work: new(meter), now: f.Now.UTC(), reach: &reach{siblings: map[string]bool{}}, env: map[string]any{
+	r := &Resolver{work: &meter{total: f.Spent}, now: f.Now.UTC(), reach: &reach{siblings: map[string]bool{}}, env: map[string]any{
 		"input": value("the input", f.Input),
 		"run": map[string]any{
 			"id": f.RunID, "started_at": moment(f.StartedAt), "failed_step": text(f.FailedStep), "error": value("the error of the run", f.Error),
@@ -123,14 +127,19 @@ func (r *Resolver) SetStep(id string, s StepFacts) error {
 		delete(steps, id)
 		return nil
 	}
-	output, err := fromStored("the output of step "+id, s.Output)
-	failure, err2 := fromStored("the error of step "+id, s.Error)
+	output, err := fromStored("the output of step "+id, s.Output, r.work.total)
+	failure, err2 := fromStored("the error of step "+id, s.Error, r.work.total)
 	r.reach.siblings[id] = true
 	steps[id] = map[string]any{"status": s.Status, "output": output, "error": failure}
 	return errors.Join(err, err2)
 }
 
-func fromStored(what string, b []byte) (any, error) {
+// readPrice is for each element of a value that is read, at any depth. It was set by measuring
+// with the most expensive value that was found, 4 MiB of small objects.
+const readPrice = 50
+
+// fromStored reads what the database returned, and adds the work of that to spent.
+func fromStored(what string, b []byte, spent *int) (any, error) {
 	if b == nil {
 		return nil, nil
 	}
@@ -138,14 +147,18 @@ func fromStored(what string, b []byte) (any, error) {
 	if err := schemas.Decode(b, &v); err != nil {
 		return nil, fmt.Errorf("%s: %w", what, err)
 	}
-	return forExpr(v), nil
+	v = forExpr(v)
+	if spent != nil {
+		*spent += readPrice * deepSize(v, math.MaxInt32)
+	}
+	return v, nil
 }
 
 // ForStep returns a resolver for the same facts that may use the whole limit on work
 // again. Each step gets its own, for its if and its with together.
 func (r *Resolver) ForStep() *Resolver {
 	fresh := *r
-	fresh.work = new(meter)
+	fresh.work = &meter{total: r.work.total}
 	return &fresh
 }
 
@@ -180,26 +193,46 @@ func (r *Resolver) Timestamp(field, text string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	got := ""
-	switch v := v.(type) {
-	case string:
+	got := kindOf(v)
+	if v, ok := v.(string); ok {
 		t, err := parseTimestamp(v)
 		if err == nil {
 			return t, nil
 		}
 		got = strconv.Quote(shortened(v))
-	case nil:
-		got = "null"
-	case bool:
-		got = "true or false"
-	case json.Number:
-		got = "a number"
-	case []any:
-		got = "a list"
-	default:
-		got = "an object"
 	}
 	return time.Time{}, badExpression(field, "must give a timestamp, such as 2027-01-31T09:00:00Z, not %s, in %s", got, text)
+}
+
+// List gives the list in a field that is a list, with expressions at any depth, or one
+// expression that gives one.
+func (r *Resolver) List(field string, v any) ([]any, error) {
+	got, err := r.Value(field, v)
+	if err != nil {
+		return nil, err
+	}
+	list, ok := got.([]any)
+	if !ok {
+		return nil, badExpression(field, "must give a list, not %s, in %v", kindOf(got), v)
+	}
+	return list, nil
+}
+
+// kindOf says in words what a JSON value is.
+func kindOf(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "true or false"
+	case json.Number:
+		return "a number"
+	case string:
+		return "a text"
+	case []any:
+		return "a list"
+	}
+	return "an object"
 }
 
 // Value evaluates the expressions at any depth of a JSON value. The result is a JSON
