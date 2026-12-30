@@ -674,7 +674,9 @@ func TestHowAStepIsStored(t *testing.T) {
 
 func TestStartRefuses(t *testing.T) {
 	v := newEnv(t)
-	v.save("later", `"concurrency": {"limit": 1}, `+steps(node("a", `"require_approval": true`), `{"id": "w", "type": "wait", "for": "1s"}`)+
+	v.save("later", `"concurrency": {"limit": 1}, `+steps(node("a", `"require_approval": true`), `{"id": "w", "type": "wait", "for": "1s"}`,
+		choice("s", "", when("yes", "true", `{"id": "each", "type": "foreach", "items": [1], "steps": [`+node("x", `"require_approval": true`)+`]}`),
+			otherwise(choice("deep", "", otherwise(`{"id": "ask", "type": "approval", "message": "?", "timeout": "1h"}`), when("no", "false", node("fine", ""))))))+
 		onFailure(`{"id": "ask", "type": "approval", "message": "?", "timeout": "1h"}`, node("b", `"require_approval": true`)))
 	v.save("off", steps(node("a", "")))
 	_, err := v.conn.Exec(t.Context(), `UPDATE workflows SET enabled = false WHERE id = 'off'`)
@@ -687,7 +689,9 @@ func TestStartRefuses(t *testing.T) {
 		{"off", `{}`, `workflow off is switched off`},
 		{"later", `{}`, "workflow: concurrency: this version of the engine cannot limit how many runs there are at once\n" +
 			"a: require_approval: this version of the engine cannot ask for approval\n" +
-			"w: type: this version of the engine cannot run a step of the type \"wait\"\n" +
+			"s/yes/each: type: this version of the engine cannot run a step of the type \"foreach\"\n" +
+			"s/yes/each/x: require_approval: this version of the engine cannot ask for approval\n" +
+			"s/default/deep/default/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
 			"@on_failure/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
 			"@on_failure/b: require_approval: this version of the engine cannot ask for approval"},
 		{"typed", `{}`, `input: schema: "steps" is missing`},
@@ -851,7 +855,7 @@ func TestAdvanceTwice(t *testing.T) {
 		v.ok(id.Scan(run))
 		v.ok(v.conn.QueryRow(t.Context(), `SELECT id FROM scopes WHERE run_id = $1`, id).Scan(&scope))
 		v.ok(transact(t.Context(), v.conn, func(q *db.Queries) error {
-			m, err := v.e.open(t.Context(), q, id, q.ReadRun)
+			m, err := v.e.open(t.Context(), q, id, false)
 			if err != nil {
 				return err
 			}
@@ -1113,7 +1117,7 @@ func TestTwoReapersInACancelledRun(t *testing.T) {
 				}
 				once.Do(taken.Done)
 				taken.Wait()
-				if err := e.follow(t.Context(), db.New(tx), lost); err != nil {
+				if err := e.follow(t.Context(), db.New(tx), lost, false); err != nil {
 					return err
 				}
 				followed.Add(1)

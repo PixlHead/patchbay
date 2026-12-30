@@ -166,26 +166,40 @@ func (e *Engine) Canceled(ctx context.Context, conn Database, a Attempt) error {
 	})
 }
 
-// errCanceling ends a transaction that has to begin again with LockRun.
-var errCanceling = errors.New("the run is being cancelled")
+var (
+	// errAlone ends a transaction that has to begin again with the run to itself: the run is
+	// being cancelled, or something inside a container has to be closed.
+	errAlone = errors.New("the transaction needs the run to itself")
+	errNoRun = errors.New("the run was pruned")
+)
 
-// report runs one transaction: the run is locked, store stores what happened to the step,
-// and the rest follows from that. store returns the scope of the step.
-func (e *Engine) report(ctx context.Context, conn Database, a Attempt, alone bool, store func(*move) (pgtype.UUID, error)) error {
+// moving runs one transaction that moves a run along, and a second time with the run to
+// itself if it turns out to need that.
+func (e *Engine) moving(ctx context.Context, conn Database, run pgtype.UUID, alone bool, f func(*move) error) error {
 	try := func(q *db.Queries) error {
-		read := q.ReadRun
-		if alone {
-			read = lockRun(q)
-		}
-		m, err := e.open(ctx, q, a.Run, read)
+		m, err := e.open(ctx, q, run, alone)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotYours // the run was pruned
+			return errNoRun
 		}
 		if err != nil {
 			return err
 		}
-		if m.row.CancelRequested && !alone {
-			return errCanceling
+		return f(m)
+	}
+	err := transact(ctx, conn, try)
+	if errors.Is(err, errAlone) {
+		alone = true
+		err = transact(ctx, conn, try)
+	}
+	return err
+}
+
+// report runs one transaction: the run is locked, store stores what happened to the step,
+// and the rest follows from that. store returns the scope of the step.
+func (e *Engine) report(ctx context.Context, conn Database, a Attempt, alone bool, store func(*move) (pgtype.UUID, error)) error {
+	err := e.moving(ctx, conn, a.Run, alone, func(m *move) error {
+		if m.row.CancelRequested && !m.alone {
+			return errAlone
 		}
 		scope, err := store(m)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -199,21 +213,11 @@ func (e *Engine) report(ctx context.Context, conn Database, a Attempt, alone boo
 			return err
 		}
 		return m.work(ctx, scope)
-	}
-	err := transact(ctx, conn, try)
-	if errors.Is(err, errCanceling) {
-		alone = true
-		err = transact(ctx, conn, try)
+	})
+	if errors.Is(err, errNoRun) {
+		return ErrNotYours
 	}
 	return err
-}
-
-// lockRun is LockRun in the form of ReadRun. The two return the same.
-func lockRun(q *db.Queries) func(context.Context, pgtype.UUID) (db.ReadRunRow, error) {
-	return func(ctx context.Context, id pgtype.UUID) (db.ReadRunRow, error) {
-		row, err := q.LockRun(ctx, id)
-		return db.ReadRunRow(row), err
-	}
 }
 
 // longestMessage is how many bytes of an error's message are kept. on_failure reads it, and

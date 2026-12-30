@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,12 +19,74 @@ import (
 // no step may have two results.
 func TestStormOfCancels(t *testing.T) {
 	v := newEnv(t)
-	const runs, workers = 80, 8
-	v.save("storm", steps(
+	storm(v, weather{runs: 80, canceled: 80, broken: 3, busy: 3}, steps(
 		node("a", ""),
 		node("b1", `"needs": ["a"], "retry": {"max_attempts": 3}`), node("b2", `"needs": ["a"]`), node("b3", `"needs": ["a"], "node": "t.unsafe"`),
 		node("c", `"needs": ["b1", "b2", "b3"], "if": "${steps.b2.output.n != 1}"`), node("d", ""),
 	)+onFailure(node("e1", `"needs": []`), node("e2", `"needs": []`)))
+}
+
+// The same with containers inside each other, waits, time limits that are over soon and two
+// clocks. A step that fails closes what is open beside it while others go up.
+func TestStormOfContainers(t *testing.T) {
+	v := newEnv(t)
+	storm(v, weather{runs: 160, canceled: 25, broken: 1, busy: 2, clocks: 2}, steps(
+		node("a", ""),
+		choice("s", `"needs": ["a"], "timeout": "60ms", "on_error": "continue"`,
+			when("one", "steps.a.output.n == 2",
+				node("x1", `"needs": []`), node("x2", `"needs": [], "retry": {"max_attempts": 3}`), wait("w", `"needs": [], "for": "5ms"`),
+				choice("deep", `"needs": ["x1"]`, when("two", "true", node("d1", ""), wait("w", `"for": "3ms"`), node("d2", `"node": "t.unsafe"`)))),
+			otherwise(node("y", ""), wait("w", `"for": "2ms"`))),
+		choice("t", `"needs": ["a"]`, when("one", "true",
+			choice("deep", `"needs": []`, when("two", "true", choice("deeper", `"needs": []`, when("three", "true", node("p1", ""), node("p2", ""))), wait("w", `"needs": [], "for": "15ms"`))),
+			node("p3", `"needs": []`))),
+		node("n", `"needs": ["a"], "retry": {"max_attempts": 2}`),
+		// In a quarter of the runs, the step after this wait fails while t is still waiting.
+		wait("w", `"needs": ["a"], "for": "10ms"`),
+		node("breaks", `"needs": ["w"], "if": "${run.id matches '[0-3]$'}", "with": {"x": "${1 / 0}"}`),
+		node("z", `"needs": ["s", "t", "n", "breaks"]`),
+	)+onFailure(choice("e", `"needs": []`, when("one", "true", node("e1", ""), wait("w", `"for": "2ms"`))), node("e2", `"needs": []`)))
+
+	for what, sql := range map[string]string{
+		"steps that began while others inside a container before them still ran": `SELECT count(*) FROM events q JOIN events e ON e.run_id = q.run_id AND e.id > q.id
+			WHERE q.type IN ('step.queued', 'step.skipped') AND q.data->>'path' = 'z' AND q.data->>'reason' IS NULL
+			  AND e.type LIKE 'step.%' AND (starts_with(e.data->>'path', 's/') OR starts_with(e.data->>'path', 't/'))`,
+		"runs that went on to on_failure while others still ran": `SELECT count(*) FROM events o JOIN events e ON e.run_id = o.run_id AND e.id > o.id
+			WHERE o.type = 'scope.opened' AND o.data->>'path' = '@on_failure' AND e.type LIKE 'step.%' AND NOT starts_with(e.data->>'path', '@on_failure/')`,
+		"steps that started in a scope after its end": `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id
+			WHERE c.type IN ('scope.succeeded', 'scope.failed', 'scope.canceled') AND e.type IN ('step.queued', 'step.waiting')`,
+	} {
+		if n := v.one(`SELECT (` + sql + `)::text`); n != "0" {
+			t.Errorf("%s: %s", what, n)
+		}
+	}
+	// Otherwise the storm did not try what it is for.
+	for what, sql := range map[string]string{
+		"runs that succeeded":               `SELECT count(*) FROM runs WHERE status = 'success'`,
+		"containers past their time limit":  `SELECT count(*) FROM events WHERE type = 'step.failed' AND data->>'path' = 's' AND data->>'code' = 'timeout'`,
+		"containers closed by a failure":    `SELECT count(*) FROM events WHERE type = 'step.canceled' AND data->>'path' IN ('s', 't') AND data->>'reason' = 'scope_failed'`,
+		"results of steps in closed scopes": `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id WHERE c.type = 'scope.canceled' AND e.type IN ('step.succeeded', 'step.failed')`,
+	} {
+		n := v.one(`SELECT (` + sql + `)::text`)
+		if n == "0" {
+			t.Errorf("no %s", what)
+		}
+		t.Logf("%s: %s", what, n)
+	}
+}
+
+type weather struct {
+	runs         int
+	canceled     int // of 100 runs
+	broken, busy int // of 20 attempts: those that fail, and those that may be tried again
+	clocks       int
+}
+
+// storm runs a workflow many times and checks what is left.
+func storm(v *env, w weather, body string) {
+	t := v.t
+	const workers = 8
+	v.save("storm", body)
 
 	ctx, stop := context.WithTimeout(t.Context(), 50*time.Second)
 	defer stop()
@@ -37,10 +100,10 @@ func TestStormOfCancels(t *testing.T) {
 	}
 
 	// The workers. Each has its own engine, as in its own process.
-	for w := range workers {
+	for i := range workers {
 		conn, e := testdb.Engine(t, v.cfg), New(v.e.nodes)
-		name := string(rune('A' + w))
-		random := rand.New(rand.NewPCG(uint64(w), 1))
+		name := string(rune('A' + i))
+		random := rand.New(rand.NewPCG(uint64(i), 1))
 		others.Go(func() {
 			for ctx.Err() == nil {
 				a, path, err := claim(ctx, conn, name)
@@ -59,11 +122,11 @@ func TestStormOfCancels(t *testing.T) {
 				switch n := random.IntN(20); {
 				case canceling != nil && *canceling && n < 16:
 					err = e.Canceled(ctx, conn, a)
-				case n < 3:
+				case n < w.broken:
 					err = e.fail(ctx, conn, a, &sdk.Error{Code: "broken", Message: "no"}, after(0))
-				case n < 6:
+				case n < w.broken+w.busy:
 					err = e.fail(ctx, conn, a, &sdk.Error{Code: "busy", Message: "no", Retryable: true}, after(0))
-				case n == 6:
+				case n == w.broken+w.busy:
 					err = e.Complete(ctx, conn, a, []byte(`{"n": 1}`))
 				default:
 					err = e.Complete(ctx, conn, a, []byte(`{"n": 2}`))
@@ -83,14 +146,29 @@ func TestStormOfCancels(t *testing.T) {
 			time.Sleep(3 * time.Millisecond)
 		}
 	})
-	// After every commit, a run that is not over has a step that a worker or the reaper picks up.
+	for range w.clocks {
+		conn, e := testdb.Engine(t, v.cfg), New(v.e.nodes)
+		others.Go(func() {
+			for ctx.Err() == nil && active.Load() != 0 {
+				due, err := ListDue(ctx, conn, 100)
+				check("look at the clock", err)
+				for _, d := range due {
+					_, err := e.Wake(ctx, conn, d)
+					check("wake "+d.Path, err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	// After every commit, a run that is not over has a step that a worker, the reaper or the
+	// clock picks up.
 	watcher := testdb.Engine(t, v.cfg)
 	looks := 0
 	others.Go(func() {
 		for ; ctx.Err() == nil && active.Load() != 0; looks++ {
 			var stuck int
 			check("watch", watcher.QueryRow(ctx, `SELECT count(*) FROM runs r WHERE status = 'running'
-				AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = r.id AND s.status IN ('queued', 'running'))`).Scan(&stuck))
+				AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = r.id AND (s.status IN ('queued', 'running') OR s.waiting_for = 'timer'))`).Scan(&stuck))
 			if stuck > 0 {
 				t.Errorf("%d runs have nothing that would move them along", stuck)
 				return
@@ -104,10 +182,10 @@ func TestStormOfCancels(t *testing.T) {
 		conn := testdb.Engine(t, v.cfg)
 		random := rand.New(rand.NewPCG(uint64(s), 2))
 		starters.Go(func() {
-			for started.Add(1) <= runs && ctx.Err() == nil {
+			for started.Add(1) <= int32(w.runs) && ctx.Err() == nil {
 				id, err := v.e.Start(ctx, conn, "storm", []byte(`{}`), "wf_engine")
 				check("start", err)
-				if random.IntN(5) == 0 {
+				if random.IntN(100) >= w.canceled {
 					continue
 				}
 				time.Sleep(time.Duration(random.IntN(40)) * time.Millisecond)
@@ -159,12 +237,12 @@ func TestStormOfCancels(t *testing.T) {
 		}
 	}
 	// Otherwise the storm was none.
-	if total := v.one(`SELECT count(*)::text FROM runs`); total != "80" {
+	if total := v.one(`SELECT count(*)::text FROM runs`); total != strconv.Itoa(w.runs) {
 		t.Errorf("%s runs", total)
 	}
 	lost := v.one(`SELECT count(*)::text FROM events WHERE type = 'worker.lost'`)
-	if canceled.Load() < runs/4 || lost == "0" || looks < 10 {
+	if int(canceled.Load()) < w.runs*w.canceled/400 || lost == "0" || looks < 10 {
 		t.Errorf("only %d runs were cancelled, %s steps lost, and %d looks taken", canceled.Load(), lost, looks)
 	}
-	t.Logf("%d of %d runs cancelled, %s steps lost, %d looks", canceled.Load(), runs, lost, looks)
+	t.Logf("%d of %d runs cancelled, %s steps lost, %d looks", canceled.Load(), w.runs, lost, looks)
 }
