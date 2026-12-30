@@ -46,7 +46,9 @@ On Go 1.27.5 and an installed Postgres 16.16, in the session's own container.
 | `go mod tidy -diff` in every module | No difference |
 | `spec/checks/db_test.py` and sqlc | **Not run:** neither the SQL nor the generated code changed |
 | `make test` and `make generate-check` themselves | **Not run:** there is no Docker daemon |
-| CI | **Not run:** it runs on pull requests and `master` only |
+| CI | Passed on pull request 29, **failed on `master`** after the merge, see below |
+
+**The failure on `master`:** `TestProcesses/a_late_result` failed because a worker got no connection to Postgres. The whole suite now has up to 97 connections open at once, measured once, and had 75 before this session. The server in CI allowed 100, and 3 of those are kept for superusers. The checks above did not show it, because the server in the session's container allowed 400. `compose.yaml` now allows 300.
 
 **Tests from before that changed:** `TestStartRefuses`, because `wait` is not refused any more. `TestOutage` allows the second message, `TestIntervals` has the new interval, and the storm of cancels shares its code with the new one. A few others only call functions that take other arguments now.
 

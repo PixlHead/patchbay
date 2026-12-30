@@ -5,6 +5,8 @@ name: patchbay-db-${PATCHBAY_DB_PORT:?use make db-up}
 services:
   postgres:
     image: postgres:16.16-bookworm
+    # The tests run side by side and need about 100 connections, the default, at their peak.
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: ${PATCHBAY_DB_ADMIN_USER:?use make db-up}
       POSTGRES_PASSWORD: ${PATCHBAY_DB_ADMIN_PASSWORD:?use make db-up}
