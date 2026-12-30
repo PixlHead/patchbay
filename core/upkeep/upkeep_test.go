@@ -23,7 +23,7 @@ import (
 
 // quick takes steps from their workers from the first look on, unless a test changes that.
 var quick = timing{
-	every: 10 * time.Millisecond, calm: 0, pause: 20 * time.Second, silent: 30 * time.Second, grace: time.Minute,
+	every: 10 * time.Millisecond, tick: 10 * time.Millisecond, calm: 0, pause: 20 * time.Second, silent: 30 * time.Second, grace: time.Minute,
 	answer: 20 * time.Second, send: 20 * time.Second, once: 20 * time.Second, lease: time.Minute, again: 10 * time.Millisecond,
 }
 
@@ -128,10 +128,11 @@ func (s *started) says() string {
 	return strings.Join(s.said, "\n")
 }
 
-// hear waits until it has said something that ends like this.
+// hear waits until it has said a line that ends like this. After an outage each loop says
+// that it is over, in any order.
 func (e *env) hear(s *started, end string) {
 	e.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !strings.HasSuffix(s.says(), end); time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); !strings.Contains(s.says()+"\n", end+"\n"); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			e.Fatalf("said %q, want the end %q", s.says(), end)
 		}
@@ -221,7 +222,7 @@ func TestCalm(t *testing.T) {
 // The numbers of the design, and what they have to do with each other.
 func TestIntervals(t *testing.T) {
 	n := normal
-	if n.every != 5*time.Second || n.silent != 30*time.Second || n.grace != time.Minute || n.calm != 30*time.Second {
+	if n.every != 5*time.Second || n.silent != 30*time.Second || n.grace != time.Minute || n.calm != 30*time.Second || n.tick != time.Second {
 		t.Errorf("%+v", n)
 	}
 	// A worker's heartbeat comes every 5 seconds.
