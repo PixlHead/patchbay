@@ -327,18 +327,24 @@ func TestFailuresInScope(t *testing.T) {
 	t.Parallel()
 	scenario(t, func(e *env) {
 		r := e.run()
-		a, b, c := e.step(e.q, r.top, "a", pending), e.step(e.q, r.top, "b", pending), e.step(e.q, r.top, "c", pending)
+		var steps []pgtype.UUID
+		for i := range 8 {
+			steps = append(steps, e.step(e.q, r.top, fmt.Sprintf("s%d", i), pending))
+		}
 		item := e.scope(e.q, r, e.container(r.top, "each", "foreach"), "each[0]", nil)
 		inside := e.step(e.q, item, "a", path("each[0]/a"), pending)
 		event := func(kind string, s scope, step pgtype.UUID) {
 			done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: kind, RunID: r.id, ScopeID: s.id, StepID: step, ActorType: "engine", Data: []byte(`{}`)}))
 		}
-		event("step.failed", r.top, c)
-		event("step.requeued", r.top, b)
+		event("step.requeued", r.top, steps[0])
 		event("step.failed", item, inside)
-		event("step.failed", r.top, a)
+		var want []pgtype.UUID
+		for _, i := range []int{5, 2, 7, 1, 3, 6} {
+			event("step.failed", r.top, steps[i])
+			want = append(want, steps[i])
+		}
 		got := must(e.q.FailuresInScope(e.ctx, db.FailuresInScopeParams{RunID: r.id, ScopeID: r.top.id}))
-		e.check("1: in the order of the log and not of the steps, and of this scope only", slices.Equal(got, []pgtype.UUID{c, a}), got)
+		e.check("1: in the order of the log and not of the steps, and of this scope only", slices.Equal(got, want), got)
 	})
 }
 

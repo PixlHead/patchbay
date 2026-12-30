@@ -59,16 +59,18 @@ func TestOutputsAreReadOnlyWhenNamed(t *testing.T) {
 		node("quiet", ""),
 		node("other", `"with": {"x": "${steps.quiet.output.n}"}`),
 		node("skipped", `"if": "${steps.other.status != 'success'}", "with": {"x": "${steps.big.output.x}"}`),
+		node("between", ""),
 		node("reads", `"if": "${steps.big.output.x != ''}", "with": {"n": "${len(steps.big.output.x)}", "m": "${len(steps.big.output.x)}"}`),
 		node("last", ""),
 	) + `, "output": "${steps.quiet.output.n}"`)
 	complete("big", large, 0) // not even when it is stored
 	complete("quiet", `{"n": 1}`, 0)
-	complete("other", `{}`, 1) // skipped does not read it, because its if is false. reads does, and once is enough
+	complete("other", `{}`, 0)   // skipped names it in its with, but its if is false
+	complete("between", `{}`, 1) // reads names it three times
 	wantJSON(t, "reads", v.stepInput(run, "reads"), fmt.Sprintf(`{"with": {"n": %d, "m": %d}}`, size, size))
 	complete("reads", `{}`, 0)
 	complete("last", `{}`, 0)
-	v.wantSteps(run, "big success, quiet success, other success, skipped skipped, reads success, last success")
+	v.wantSteps(run, "big success, quiet success, other success, skipped skipped, between success, reads success, last success")
 	v.wantRun(run, "success", "1", "null")
 
 	// The same for the output of a run, and for on_failure.

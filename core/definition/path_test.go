@@ -37,7 +37,7 @@ func TestStepAt(t *testing.T) {
 	}
 	for _, path := range []string{
 		"", "nope", "@on_failure", "@on_failure/nope", "nope[0]/x", "x[0]/nope", "x/x", "x/after", "x[0]", "top/x", "top[0]/x",
-		"x[0]/x[0]/x", "x[0]/x/x", "x[0]/x/nope/x", "x[0]/x/y/x/x", "x[0]/@on_failure/top",
+		"x[0]/x[0]/x", "x[0]/x[0]/x/x", "x[0]/x/x", "x[0]/x/nope/x", "x[0]/x/y/x/x", "x[0]/@on_failure/top",
 	} {
 		if s, found := w.StepAt(path); found {
 			t.Errorf("%q: got %q", path, s.Name)
