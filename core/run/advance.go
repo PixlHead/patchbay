@@ -22,6 +22,7 @@ type move struct {
 	row     db.ReadRunRow
 	version *version
 	todo    []pgtype.UUID // the scopes that work has to move along
+	over    bool          // this transaction ends the run
 	budget  *budget
 }
 
@@ -42,6 +43,14 @@ func (e *Engine) open(ctx context.Context, q *db.Queries, run pgtype.UUID, on te
 	}
 	v, err := e.version(ctx, q, row.VersionID)
 	return &move{engine: e, q: q, run: run, alone: on.alone, row: row, version: v, budget: &budget{few: on.few}}, err
+}
+
+// openRun opens the top scope of a new run and starts its first steps.
+func (m *move) openRun(ctx context.Context) error {
+	if err := m.openScope(ctx, pgtype.UUID{}, "", nil, m.version.workflow.Steps); err != nil {
+		return err
+	}
+	return m.work(ctx)
 }
 
 func (m *move) event(ctx context.Context, kind string, about subject, who actor, d data) error {
@@ -597,14 +606,25 @@ func (m *move) topScope(ctx context.Context) (db.FindScopeRow, *failure, error) 
 }
 
 func (m *move) finishRun(ctx context.Context, status string, output []byte, why *failure) error {
-	kind := map[string]string{"success": "run.succeeded", "failed": "run.failed", "canceled": "run.canceled"}[status]
 	var stored []byte
-	d := data{}
 	if why != nil {
 		var err error
 		if stored, err = json.Marshal(why); err != nil {
 			return err
 		}
+	}
+	if _, err := m.q.FinishRun(ctx, db.FinishRunParams{ID: m.run, Status: status, Output: output, Error: stored}); err != nil {
+		return err
+	}
+	m.over = true
+	return m.tellEnd(ctx, status, why)
+}
+
+// tellEnd writes the event of a run that is over, and the ping if it has failed.
+func (m *move) tellEnd(ctx context.Context, status string, why *failure) error {
+	kind := map[string]string{"success": "run.succeeded", "failed": "run.failed", "canceled": "run.canceled"}[status]
+	d := data{}
+	if why != nil {
 		d["failed_step"], d["code"] = why.Step, why.Code
 		p := Ping{Kind: "run_failed", Code: why.Code, Message: why.Message}
 		if why.Step != nil {
@@ -613,9 +633,6 @@ func (m *move) finishRun(ctx context.Context, status string, output []byte, why 
 		if err := m.ping(ctx, p); err != nil {
 			return err
 		}
-	}
-	if _, err := m.q.FinishRun(ctx, db.FinishRunParams{ID: m.run, Status: status, Output: output, Error: stored}); err != nil {
-		return err
 	}
 	return m.event(ctx, kind, subject{}, theEngine, d)
 }

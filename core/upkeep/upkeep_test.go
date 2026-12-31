@@ -93,11 +93,11 @@ func (e *env) start(node string) (string, run.Attempt) {
 	e.Helper()
 	_, err := save.Definition(e.Context(), e.conn, []byte(`{"schema_version": "v1alpha1", "id": "flow", "steps": [{"id": "a", "type": "node", "node": "`+node+`"}]}`), e.Nodes, "tester")
 	e.ok(err)
-	id, err := e.engine.Start(e.Context(), e.conn, "flow", []byte(`{}`), "wf_engine")
+	started, err := e.engine.Start(e.Context(), e.conn, "flow", []byte(`{}`), "wf_engine")
 	e.ok(err)
 	c, err := run.Claim(e.Context(), e.conn, "w1", []string{"default"})
 	e.ok(err)
-	return id, c.Attempt
+	return started.ID, c.Attempt
 }
 
 // outbox makes this many runs fail, so that there is a ping for each.

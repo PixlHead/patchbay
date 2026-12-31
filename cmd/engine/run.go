@@ -16,7 +16,7 @@ import (
 )
 
 // runRun starts a run and prints its id. It does not wait for the run to end.
-func runRun(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
+func runRun(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out, notes io.Writer) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	input := flags.String("input", "{}", "")
 	workflow, err := oneName(flags, args)
@@ -24,11 +24,17 @@ func runRun(ctx context.Context, modules []sdk.Module, args []string, getenv fun
 		return err
 	}
 	return withEngine(ctx, modules, getenv, func(conn *pgx.Conn, e *runs.Engine) error {
-		id, err := e.Start(ctx, conn, workflow, []byte(*input), migrate.EngineUser)
+		run, err := e.Start(ctx, conn, workflow, []byte(*input), migrate.EngineUser)
 		if err != nil {
 			return notDone(out, workflow+" was not started", err)
 		}
-		fmt.Fprintln(out, id)
+		switch run.Status {
+		case "skipped", "failed":
+			return fmt.Errorf("%s was not started: its limit on runs at once, %d, is reached. Run %s is stored as %s", workflow, run.Limit, run.ID, run.Status)
+		case "queued":
+			fmt.Fprintf(notes, "%s has reached its limit on runs at once, %d, so this run waits until another one ends\n", workflow, run.Limit)
+		}
+		fmt.Fprintln(out, run.ID)
 		return nil
 	})
 }

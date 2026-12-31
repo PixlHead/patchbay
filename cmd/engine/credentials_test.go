@@ -69,7 +69,7 @@ func TestCredentialsCommand(t *testing.T) {
 	} {
 		writeKeys(tc.keys)
 		var out strings.Builder
-		err := run(t.Context(), testnodes.Examples(), append([]string{"credentials"}, strings.Fields(tc.args)...), func(k string) string { return env[k] }, strings.NewReader(tc.in), &out)
+		err := run(t.Context(), testnodes.Examples(), append([]string{"credentials"}, strings.Fields(tc.args)...), func(k string) string { return env[k] }, strings.NewReader(tc.in), &out, io.Discard)
 		message := ""
 		if err != nil {
 			message = err.Error()
@@ -111,7 +111,7 @@ func TestCredentialsUsage(t *testing.T) {
 		"rotate", "rotate x " + secret, "rotate x --key", "rotate --key x", "rotate --key=" + secret, "rotate --key=false", "rotate x --type ssh.key",
 		"delete", "delete x y", "delete --key", secret,
 	} {
-		err := run(t.Context(), testnodes.Examples(), append([]string{"credentials"}, strings.Fields(args)...), noEnv, failingReader{t}, io.Discard)
+		err := run(t.Context(), testnodes.Examples(), append([]string{"credentials"}, strings.Fields(args)...), noEnv, failingReader{t}, io.Discard, io.Discard)
 		if err == nil || err.Error() != usage {
 			t.Errorf("%s: %v", strings.ReplaceAll(args, secret, "SECRET"), err)
 		}
@@ -128,7 +128,7 @@ func TestCredentialsSettings(t *testing.T) {
 	expect := func(want string) {
 		t.Helper()
 		for _, args := range [][]string{{"add", "x", "--type", "ssh.key"}, {"rotate", "x"}, {"rotate", "--key"}} {
-			err := run(t.Context(), testnodes.Examples(), append([]string{"credentials"}, args...), func(k string) string { return env[k] }, failingReader{t}, io.Discard)
+			err := run(t.Context(), testnodes.Examples(), append([]string{"credentials"}, args...), func(k string) string { return env[k] }, failingReader{t}, io.Discard, io.Discard)
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("%v: %v", args, err)
 			}

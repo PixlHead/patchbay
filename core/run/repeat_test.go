@@ -745,7 +745,7 @@ func TestContainersInAnotherBuild(t *testing.T) {
 		var id int64
 		v.ok(v.conn.QueryRow(t.Context(), `SELECT version_id FROM runs WHERE id = $1`, run).Scan(&id))
 		v.e = New(v.e.nodes)
-		v.e.versions[id] = readVersion([]byte(`{"steps": 5}`))
+		v.e.versions[id] = readVersion("flow", 1, []byte(`{"steps": 5}`))
 	}
 	run := v.run(steps(foreach("f", `"items": [1, 2, 3], "concurrency": 2`, node("x", ""))))
 	x := v.claim("f[0]/x")

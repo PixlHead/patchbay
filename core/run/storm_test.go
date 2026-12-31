@@ -3,15 +3,21 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PixlHead/patchbay/core/migrate"
+	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/testdb"
 	"github.com/PixlHead/patchbay/sdk"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Runs are cancelled at random moments, while eight workers run their steps and a reaper
@@ -107,6 +113,35 @@ func TestStormOfAllTypes(t *testing.T) {
 	})
 }
 
+// The same with three workflows, each with a limit on runs at once that changes all the time, and
+// with a second reaper that can take steps of the same runs. Before each statement there is a
+// pause, now and then a long one, so that the transactions meet in ways they rarely do otherwise.
+func TestStormOfLimits(t *testing.T) {
+	v := newEnv(t)
+	storm(v, weather{runs: 90, canceled: 25, broken: 1, busy: 2, clocks: 2, reapers: 2, limited: 3, pause: time.Millisecond}, steps(
+		node("a", ""),
+		foreach("f", `"items": [1, 2, 3], "concurrency": 2`, node("x", `"retry": {"max_attempts": 2}`)),
+		node("z", ""),
+	)+onFailure(node("e", "")))
+
+	none(v, map[string]string{
+		"times that a workflow had more runs than its limit ever was": `SELECT count(*) FROM (
+			SELECT sum(CASE WHEN e.type = 'run.started' OR e.data->>'status' = 'running' THEN 1 WHEN e.type IN ('run.succeeded', 'run.failed', 'run.canceled') THEN -1 ELSE 0 END)
+				OVER (PARTITION BY r.workflow_id ORDER BY e.id) AS running
+			FROM events e JOIN runs r ON r.id = e.run_id WHERE e.type LIKE 'run.%' AND r.started_at IS NOT NULL) t WHERE running > 2`,
+		"runs whose events disagree on how they began": `SELECT count(*) FROM runs r WHERE (started_at IS NOT NULL) <> EXISTS (
+			SELECT 1 FROM events e WHERE e.run_id = r.id AND (e.type = 'run.started' OR e.type = 'run.created' AND e.data->>'status' = 'running'))`,
+		"runs that never started and have a scope": `SELECT count(*) FROM runs r WHERE started_at IS NULL AND EXISTS (SELECT 1 FROM scopes s WHERE s.run_id = r.id)`,
+	})
+	sawAll(v, map[string]string{
+		"runs that succeeded":              `SELECT count(*) FROM runs WHERE status = 'success'`,
+		"runs that waited and started":     `SELECT count(*) FROM events WHERE type = 'run.started'`,
+		"runs cancelled before they began": `SELECT count(*) FROM runs WHERE status = 'canceled' AND started_at IS NULL`,
+		"runs that the limit skipped":      `SELECT count(*) FROM runs WHERE status = 'skipped'`,
+		"runs that the limit failed":       `SELECT count(*) FROM runs WHERE error->>'code' = 'concurrency_limit'`,
+	})
+}
+
 const resultsInClosedScopes = `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id WHERE c.type = 'scope.canceled' AND e.type IN ('step.succeeded', 'step.failed')`
 
 // nothingAfterTheEnd checks that what comes after a container waits for everything inside it.
@@ -151,13 +186,67 @@ type weather struct {
 	canceled     int // of 100 runs
 	broken, busy int // of 20 attempts: those that fail, and those that may be tried again
 	clocks       int
+	reapers      int           // one if it is not set
+	limited      int           // workflows with a limit that changes between 1 and 2. If it is 0, there is one without
+	pause        time.Duration // before each statement, at most. One in 50 is 20 times as long
 }
+
+// slowly makes a connection wait before each statement.
+type slowly struct{ most time.Duration }
+
+func (s slowly) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	if s.most > 0 {
+		pause := rand.N(s.most)
+		if rand.IntN(50) == 0 {
+			pause *= 20
+		}
+		time.Sleep(pause)
+	}
+	return ctx
+}
+
+func (slowly) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // storm runs a workflow many times and checks what is left.
 func storm(v *env, w weather, body string) {
 	t := v.t
 	const workers = 8
-	v.save("storm", body)
+	names := []string{"storm"}
+	limits := func(name string, limit int, onLimit string) string {
+		return fmt.Sprintf(`{"schema_version": "v1alpha1", "id": %q, "concurrency": {"limit": %d, "on_limit": %q}, %s}`, name, limit, onLimit, body)
+	}
+	if w.limited == 0 {
+		v.save("storm", body)
+	} else {
+		names = nil
+		for i := range w.limited {
+			names = append(names, fmt.Sprintf("storm%d", i))
+			_, err := save.Definition(t.Context(), v.conn, []byte(limits(names[i], 1, "queue")), v.e.nodes, "tester")
+			v.ok(err)
+		}
+	}
+	// Everyone in the storm has such a connection. Deadlocks are normal, because the reaper takes
+	// steps before their runs. But none may go through the lock of a workflow.
+	var deadlocks, ofWorkflows atomic.Int32
+	connect := func() *pgx.Conn {
+		config, err := pgx.ParseConfig(v.cfg.URL(migrate.EngineUser, v.cfg.EnginePassword, v.cfg.Database))
+		v.ok(err)
+		config.Tracer = slowly{w.pause}
+		config.OnPgError = func(_ *pgconn.PgConn, err *pgconn.PgError) bool {
+			if err.Code == "40P01" {
+				deadlocks.Add(1)
+				if strings.Contains(err.Detail, "advisory") {
+					ofWorkflows.Add(1)
+					t.Logf("a deadlock with the lock of a workflow: %s", err.Detail)
+				}
+			}
+			return true
+		}
+		conn, err := pgx.ConnectConfig(t.Context(), config)
+		v.ok(err)
+		t.Cleanup(func() { conn.Close(context.Background()) })
+		return conn
+	}
 
 	// Only a storm that hangs takes this long. On a busy machine one can take a minute.
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -173,7 +262,7 @@ func storm(v *env, w weather, body string) {
 
 	// The workers. Each has its own engine, as in its own process.
 	for i := range workers {
-		conn, e := testdb.Engine(t, v.cfg), New(v.e.nodes)
+		conn, e := connect(), New(v.e.nodes)
 		name := string(rune('A' + i))
 		random := rand.New(rand.NewPCG(uint64(i), 1))
 		others.Go(func() {
@@ -210,16 +299,18 @@ func storm(v *env, w weather, body string) {
 		})
 	}
 	// The reaper takes steps from workers that are only slow.
-	reaper := testdb.Engine(t, v.cfg)
-	others.Go(func() {
-		for ctx.Err() == nil && active.Load() != 0 {
-			_, err := v.e.Reap(ctx, reaper, 2500*time.Microsecond)
-			check("reap", err)
-			time.Sleep(3 * time.Millisecond)
-		}
-	})
+	for range max(w.reapers, 1) {
+		conn, e := connect(), New(v.e.nodes)
+		others.Go(func() {
+			for ctx.Err() == nil && active.Load() != 0 {
+				_, err := e.Reap(ctx, conn, 2500*time.Microsecond)
+				check("reap", err)
+				time.Sleep(3 * time.Millisecond)
+			}
+		})
+	}
 	for range w.clocks {
-		conn, e := testdb.Engine(t, v.cfg), New(v.e.nodes)
+		conn, e := connect(), New(v.e.nodes)
 		others.Go(func() {
 			for ctx.Err() == nil && active.Load() != 0 {
 				due, err := ListDue(ctx, conn, 100)
@@ -229,6 +320,36 @@ func storm(v *env, w weather, body string) {
 					check("wake "+d.Path, err)
 				}
 				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	// Two clocks for the queues, and someone who changes the limits.
+	if w.limited > 0 {
+		for range 2 {
+			conn, e := connect(), New(v.e.nodes)
+			others.Go(func() {
+				for ctx.Err() == nil && active.Load() != 0 {
+					list, err := ListRoom(ctx, conn, 100)
+					check("look at the queues", err)
+					for _, workflow := range list {
+						_, err := e.StartNext(ctx, conn, workflow)
+						check("start the next run", err)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			})
+		}
+		conn, random := connect(), rand.New(rand.NewPCG(1, 3))
+		others.Go(func() {
+			for ctx.Err() == nil && active.Load() != 0 {
+				i := random.IntN(w.limited)
+				onLimit := "queue"
+				if i == w.limited-1 {
+					onLimit = []string{"queue", "skip", "fail"}[random.IntN(3)]
+				}
+				_, err := save.Definition(ctx, conn, []byte(limits(names[i], 1+random.IntN(2), onLimit)), v.e.nodes, "tester")
+				check("save", err)
+				time.Sleep(5 * time.Millisecond)
 			}
 		})
 	}
@@ -245,23 +366,31 @@ func storm(v *env, w weather, body string) {
 				t.Errorf("%d runs have nothing that would move them along", stuck)
 				return
 			}
+			if w.limited > 0 {
+				var most int
+				check("watch", watcher.QueryRow(ctx, `SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM runs WHERE status = 'running' GROUP BY workflow_id) t`).Scan(&most))
+				if most > 2 {
+					t.Errorf("%d runs of a workflow at once", most)
+					return
+				}
+			}
 		}
 	})
 	// And those who start the runs and cancel most of them.
 	var canceled atomic.Int32
 	var starters sync.WaitGroup
 	for s := range 4 {
-		conn := testdb.Engine(t, v.cfg)
+		conn := connect()
 		random := rand.New(rand.NewPCG(uint64(s), 2))
 		starters.Go(func() {
 			for started.Add(1) <= int32(w.runs) && ctx.Err() == nil {
-				id, err := v.e.Start(ctx, conn, "storm", []byte(`{}`), "wf_engine")
+				s, err := v.e.Start(ctx, conn, names[random.IntN(len(names))], []byte(`{}`), "wf_engine")
 				check("start", err)
 				if random.IntN(100) >= w.canceled {
 					continue
 				}
 				time.Sleep(time.Duration(random.IntN(40)) * time.Millisecond)
-				_, err = v.e.Cancel(ctx, conn, id, "wf_engine")
+				_, err = v.e.Cancel(ctx, conn, s.ID, "wf_engine")
 				if _, over := errors.AsType[*Refused](err); over {
 					continue
 				}
@@ -272,7 +401,7 @@ func storm(v *env, w weather, body string) {
 	}
 	starters.Wait()
 	// The workers go on until every run is over.
-	for ctx.Err() == nil && v.one(`SELECT count(*)::text FROM runs WHERE status = 'running'`) != "0" {
+	for ctx.Err() == nil && v.one(`SELECT count(*)::text FROM runs WHERE status IN ('queued', 'running')`) != "0" {
 		time.Sleep(5 * time.Millisecond)
 	}
 	active.Store(0)
@@ -282,14 +411,14 @@ func storm(v *env, w weather, body string) {
 	}
 
 	none(v, map[string]string{
-		"runs that are open":                  `SELECT count(*) FROM runs WHERE finished_at IS NULL OR status NOT IN ('success', 'failed', 'canceled')`,
+		"runs that are open":                  `SELECT count(*) FROM runs WHERE finished_at IS NULL OR status NOT IN ('success', 'failed', 'canceled', 'skipped')`,
 		"scopes that are open":                `SELECT count(*) FROM scopes WHERE finished_at IS NULL OR status = 'running'`,
 		"steps that are open":                 `SELECT count(*) FROM steps WHERE finished_at IS NULL OR status NOT IN ('success', 'failed', 'skipped', 'canceled')`,
 		"cancelled runs that ended otherwise": `SELECT count(*) FROM runs WHERE (cancel_requested_at IS NOT NULL) <> (status = 'canceled')`,
 		// A claim that comes just before the cancel can have the higher id of the two.
 		"steps queued after the cancel": `SELECT count(*) FROM events c JOIN events e ON e.run_id = c.run_id AND e.id > c.id
 			WHERE c.type = 'run.cancel_requested' AND e.type IN ('step.queued', 'scope.opened')`,
-		"runs without exactly one end": `SELECT count(*) FROM runs r WHERE 1 <> (SELECT count(*) FROM events e WHERE e.run_id = r.id AND e.type IN ('run.succeeded', 'run.failed', 'run.canceled'))`,
+		"runs without exactly one end": `SELECT count(*) FROM runs r WHERE 1 <> (SELECT count(*) FROM events e WHERE e.run_id = r.id AND e.type IN ('run.succeeded', 'run.failed', 'run.canceled', 'run.skipped'))`,
 		"runs whose end is not the last event": `SELECT count(*) FROM runs r WHERE (SELECT type FROM events e WHERE e.run_id = r.id ORDER BY id DESC LIMIT 1)
 			<> CASE status WHEN 'success' THEN 'run.succeeded' ELSE 'run.' || status END`,
 		"steps whose events disagree with their state": `SELECT count(*) FROM steps s
@@ -304,6 +433,9 @@ func storm(v *env, w weather, body string) {
 		"runs without the ping they should have": `SELECT count(*) FROM runs r WHERE (status = 'failed')::int <> (SELECT count(*) FROM notifications n WHERE n.kind = 'run_failed' AND n.run_id = r.id)`,
 		"unsafe steps that ran twice":            `SELECT count(*) FROM steps WHERE node = 't.unsafe' AND attempt > 1`,
 	})
+	if n := ofWorkflows.Load(); n > 0 {
+		t.Errorf("%d deadlocks with the lock of a workflow", n)
+	}
 	// Otherwise the storm was none.
 	if total := v.one(`SELECT count(*)::text FROM runs`); total != strconv.Itoa(w.runs) {
 		t.Errorf("%s runs", total)
@@ -312,5 +444,5 @@ func storm(v *env, w weather, body string) {
 	if int(canceled.Load()) < w.runs*w.canceled/400 || lost == "0" || looks < 10 {
 		t.Errorf("only %d runs were cancelled, %s steps lost, and %d looks taken", canceled.Load(), lost, looks)
 	}
-	t.Logf("%d of %d runs cancelled, %s steps lost, %d looks", canceled.Load(), w.runs, lost, looks)
+	t.Logf("%d of %d runs cancelled, %s steps lost, %d looks, %d deadlocks", canceled.Load(), w.runs, lost, looks, deadlocks.Load())
 }

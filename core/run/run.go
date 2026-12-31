@@ -46,14 +46,20 @@ func New(nodes *catalog.Catalog) *Engine {
 type version struct {
 	workflow *definition.Workflow
 	err      error // why this build cannot read it. The workflow is empty then
+	name     string
 }
 
-func readVersion(stored []byte) *version {
+func readVersion(workflow string, number int32, stored []byte) *version {
+	name := fmt.Sprintf("version %d of workflow %s", number, workflow)
 	w, err := definition.Read(stored)
 	if err != nil {
-		return &version{new(definition.Workflow), err}
+		return &version{new(definition.Workflow), err, name}
 	}
-	return &version{w, nil}
+	return &version{w, nil, name}
+}
+
+func (v *version) unreadable() string {
+	return fmt.Sprintf("%s cannot be read by this build of the engine: %v", v.name, v.err)
 }
 
 func (e *Engine) version(ctx context.Context, q *db.Queries, id int64) (*version, error) {
@@ -67,7 +73,7 @@ func (e *Engine) version(ctx context.Context, q *db.Queries, id int64) (*version
 	if err != nil {
 		return nil, err
 	}
-	v = readVersion(row.Definition)
+	v = readVersion(row.WorkflowID, row.Version, row.Definition)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.versions[id] = v
@@ -108,45 +114,87 @@ func refuse(format string, args ...any) error {
 	return &Refused{[]string{fmt.Sprintf(format, args...)}}
 }
 
-// Start creates a run of the workflow's current version and returns its id. Workers do the
-// rest. The events name operator, a database role, as the one who asked for it. The error is
-// of type *Refused when this workflow cannot be started, and definition.Problems when the
-// input is wrong.
-func (e *Engine) Start(ctx context.Context, conn Database, workflow string, input []byte, operator string) (string, error) {
+// Started is a run that Start has stored.
+type Started struct {
+	ID     string
+	Status string // running, or what the workflow's limit left it: queued, skipped or failed
+	Limit  int    // of the workflow, or 0
+}
+
+// errOtherVersion means that a workflow was saved after its input had been checked.
+var errOtherVersion = errors.New("the workflow has another version now")
+
+// Start stores a run of the workflow's current version. Workers do the rest, or whoever ends a
+// run of the workflow if this one has to wait. The events name operator, a database role, as the
+// one who asked for it. The error is of type *Refused when this workflow cannot be started, and
+// definition.Problems when the input is wrong. Then nothing is stored.
+func (e *Engine) Start(ctx context.Context, conn Database, workflow string, input []byte, operator string) (Started, error) {
+	for {
+		// The check of the input can take a while, so nobody has to wait for it.
+		var current db.GetWorkflowRow
+		if err := transact(ctx, conn, func(q *db.Queries) (err error) {
+			current, err = findWorkflow(ctx, q, workflow)
+			return err
+		}); err != nil {
+			return Started{}, err
+		}
+		v := readVersion(workflow, current.Version.Int32, current.Definition)
+		if missing := v.missing(); len(missing) > 0 {
+			return Started{}, &Refused{missing}
+		}
+		stored, err := v.workflow.RunInput(input)
+		if err != nil {
+			return Started{}, err
+		}
+		s, err := e.start(ctx, conn, workflow, current.CurrentVersionID, v.workflow, stored, by("operator", operator))
+		if !errors.Is(err, errOtherVersion) {
+			return s, err
+		}
+	}
+}
+
+// start stores a run, with an input that was checked against this version of the workflow.
+func (e *Engine) start(ctx context.Context, conn Database, workflow string, version pgtype.Int8, w *definition.Workflow, input []byte, who actor) (Started, error) {
 	id := newID()
+	s := Started{ID: id.String()}
 	alone := terms{alone: true} // nobody else can see the run yet
 	err := transactOn(ctx, conn, alone, func(q *db.Queries, on terms) error {
 		if err := q.LockWorkflow(ctx, workflow); err != nil {
 			return err
 		}
-		current, err := q.GetWorkflow(ctx, workflow)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && !current.CurrentVersionID.Valid {
-			return refuse("there is no workflow %q", workflow)
-		}
+		current, err := findWorkflow(ctx, q, workflow)
 		if err != nil {
 			return err
 		}
-		if !current.Enabled {
-			return refuse("workflow %s is switched off", workflow)
-		}
-		v := readVersion(current.Definition)
-		if v.err != nil {
-			return refuse("version %d of workflow %s cannot be read by this build of the engine: %v", current.Version.Int32, workflow, v.err)
-		}
-		if missing := unsupported(v.workflow); len(missing) > 0 {
-			return &Refused{missing}
-		}
-		stored, err := v.workflow.RunInput(input)
-		if err != nil {
-			return err
+		if current.CurrentVersionID != version {
+			return errOtherVersion
 		}
 		policy, err := currentPolicy(ctx, q)
 		if err != nil {
 			return err
 		}
+		n, err := q.CountRunningRuns(ctx, workflow)
+		if err != nil {
+			return err
+		}
+		s.Status = "running"
+		var why *failure // and the JSON of it
+		var stored []byte
+		// A run that waits has a claim to the next place, so a new one does not overtake it.
+		if c := w.Concurrency; c != nil {
+			s.Limit = c.Limit
+			if n.Running+n.Queued >= int64(c.Limit) {
+				if s.Status = statusAtLimit[c.OnLimit]; s.Status == "failed" {
+					why = &failure{Code: codeConcurrencyLimit, Message: fmt.Sprintf("the limit on runs at once, %d, is reached", c.Limit)}
+					if stored, err = json.Marshal(why); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if _, err := q.CreateRun(ctx, db.CreateRunParams{
-			ID: id, WorkflowID: workflow, VersionID: current.CurrentVersionID.Int64, PolicyVersionID: policy,
-			Status: "running", Lane: "default", Priority: int16(*v.workflow.Priority), Input: stored,
+			ID: id, WorkflowID: workflow, VersionID: version.Int64, PolicyVersionID: policy,
+			Status: s.Status, Lane: "default", Priority: int16(*w.Priority), Input: input, Error: stored,
 		}); err != nil {
 			return err
 		}
@@ -154,27 +202,50 @@ func (e *Engine) Start(ctx context.Context, conn Database, workflow string, inpu
 		if err != nil {
 			return err
 		}
-		if err := m.event(ctx, "run.created", subject{}, by("operator", operator), data{"workflow_id": workflow, "version": current.Version.Int32}); err != nil {
+		d := data{"workflow_id": workflow, "version": current.Version.Int32, "status": s.Status}
+		if err := m.event(ctx, "run.created", subject{}, who, d); err != nil {
 			return err
 		}
-		if err := m.openScope(ctx, pgtype.UUID{}, "", nil, v.workflow.Steps); err != nil {
-			return err
+		switch s.Status {
+		case "queued":
+			return nil
+		case "skipped":
+			return m.event(ctx, "run.skipped", subject{}, theEngine, data{"limit": s.Limit})
+		case "failed":
+			return m.tellEnd(ctx, s.Status, why)
 		}
-		return m.work(ctx)
+		return m.openRun(ctx)
 	})
 	if err != nil {
-		return "", err
+		return Started{}, err
 	}
-	return id.String(), nil
+	return s, nil
+}
+
+// findWorkflow reads a workflow that is about to start a run.
+func findWorkflow(ctx context.Context, q *db.Queries, workflow string) (db.GetWorkflowRow, error) {
+	current, err := q.GetWorkflow(ctx, workflow)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows) || err == nil && !current.CurrentVersionID.Valid:
+		return current, refuse("there is no workflow %q", workflow)
+	case err == nil && !current.Enabled:
+		return current, refuse("workflow %s is switched off", workflow)
+	}
+	return current, err
+}
+
+// missing says why this build cannot run a version of a workflow, or gives nothing.
+func (v *version) missing() []string {
+	if v.err != nil {
+		return []string{v.unreadable()}
+	}
+	return unsupported(v.workflow)
 }
 
 // unsupported lists what a definition uses that the engine cannot do yet. Leaving it out
 // without a word could run a step that its author wanted a person to see first (D7).
 func unsupported(w *definition.Workflow) []string {
 	var found []string
-	if w.Concurrency != nil {
-		found = append(found, "workflow: concurrency: this version of the engine cannot limit how many runs there are at once")
-	}
 	var check func(steps []definition.Step, scope string)
 	check = func(steps []definition.Step, scope string) {
 		for _, s := range steps {
@@ -217,26 +288,24 @@ func currentPolicy(ctx context.Context, q *db.Queries) (int64, error) {
 	return id, appendEvent(ctx, q, "policy.changed", pgtype.UUID{}, subject{}, theEngine, data{"version": 1, "previous_version": nil})
 }
 
-// Cancel asks for the end of a run. What has not started is closed at once. It returns how
-// many steps are still running: the worker of each one stops it at its next heartbeat, and
-// the last of them ends the run.
+// Cancel asks for the end of a run. What has not started is closed at once, and a run that still
+// waits for its turn never starts. It returns how many steps are still running: the worker of
+// each one stops it at its next heartbeat, and the last of them ends the run.
 func (e *Engine) Cancel(ctx context.Context, conn Database, run, operator string) (running int, err error) {
 	parsed, err := uuid.Parse(run)
 	if err != nil {
 		return 0, refuse("%q is not the id of a run", run)
 	}
 	id := pgtype.UUID{Bytes: parsed, Valid: true}
-	err = transact(ctx, conn, func(q *db.Queries) error {
-		m, err := e.open(ctx, q, id, terms{alone: true})
+	var m *move
+	err = transact(ctx, conn, func(q *db.Queries) (err error) {
+		m, err = e.open(ctx, q, id, terms{alone: true})
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return refuse("there is no run %s", run)
 		case err != nil:
 			return err
-		case m.row.Status == "queued":
-			// The end of such a run comes with M5, which also makes the first one.
-			return refuse("run %s has not started, and this version of the engine cannot cancel it yet", run)
-		case m.row.Status != "running":
+		case m.row.Status != "running" && m.row.Status != "queued":
 			return refuse("run %s is over already: %s", run, m.row.Status)
 		case m.row.CancelRequested:
 			return refuse("run %s is being cancelled already", run)
@@ -250,6 +319,9 @@ func (e *Engine) Cancel(ctx context.Context, conn Database, run, operator string
 		running, err = m.stop(ctx)
 		return err
 	})
+	if err == nil {
+		e.fillPlaces(ctx, conn, m)
+	}
 	return running, err
 }
 

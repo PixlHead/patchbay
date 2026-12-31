@@ -53,6 +53,7 @@ func TestProcesses(t *testing.T) {
 		"20 items":            test20Items,
 		"three deep":          testThreeDeep,
 		"waits":               testWaits,
+		"a queue":             testQueue,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -576,5 +577,49 @@ func testWaits(s *system) {
 	}
 	if got := s.one(`SELECT string_agg(type || ' ' || (data->>'for'), ', ' ORDER BY id) FROM events WHERE type = 'step.waiting' AND data->>'path' = 'l'`); got != "step.waiting children, step.waiting timer, step.waiting children" {
 		s.Errorf("events of the loop: %s", got)
+	}
+}
+
+// Ten runs of a workflow that runs one at a time. Both engines are killed again and again, so
+// some of these runs end without anyone to start the next one.
+func testQueue(s *system) {
+	flow := workflow(object{"id": "a", "type": "node", "node": "testkit.sleep", "with": object{"for": "20ms"}})
+	flow["concurrency"] = object{"limit": 1}
+	b, err := json.Marshal(flow)
+	if err != nil {
+		s.Fatal(err)
+	}
+	s.engine("apply", writeFile(s.T, s.dir, "flow.json", b))
+	const runs = 10
+	for range runs {
+		s.engine("run", "flow")
+	}
+	if got := s.one(`SELECT string_agg(DISTINCT status, ' ') || ' ' || count(*) FILTER (WHERE status = 'running') FROM runs`); got != "queued running 1" {
+		s.Fatalf("before the engines start: %s", got)
+	}
+	over := func() int {
+		n, _ := strconv.Atoi(s.one(`SELECT count(*)::text FROM runs WHERE finished_at IS NOT NULL`))
+		return n
+	}
+	for _, until := range []int{2, 5} {
+		engines := []*started{s.launch("serve"), s.launch("serve")}
+		for deadline := time.Now().Add(time.Minute); over() < until; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				s.Fatalf("only %d runs are over", over())
+			}
+		}
+		for _, p := range engines {
+			s.kill(p)
+		}
+	}
+	s.launch("serve")
+	s.launch("serve")
+	s.until(strconv.Itoa(runs)+" success", `SELECT count(*) || ' ' || string_agg(DISTINCT status, ' ') FROM runs`)
+	if got := s.one(`SELECT max(n)::text FROM (SELECT sum(CASE WHEN type IN ('run.succeeded', 'run.failed') THEN -1 WHEN type = 'run.started' OR data->>'status' = 'running' THEN 1 ELSE 0 END)
+		OVER (ORDER BY id) AS n FROM events WHERE type LIKE 'run.%') t`); got != "1" {
+		s.Errorf("%s runs at once", got)
+	}
+	if got := s.one(`SELECT CASE WHEN string_agg(run_id::text, ',' ORDER BY e.id) = (SELECT string_agg(id::text, ',' ORDER BY created_at) FROM runs) THEN 'yes' ELSE 'no' END FROM events e WHERE type = 'run.succeeded'`); got != "yes" {
+		s.Error("the runs did not come in their order")
 	}
 }

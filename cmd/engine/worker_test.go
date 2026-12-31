@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -65,7 +66,7 @@ func testNeedsItsSettings(t *testing.T, args []string) {
 		"PATCHBAY_CREDENTIAL_KEY_FILE is not set",
 		"PATCHBAY_DB_HOST is not set\nPATCHBAY_DB_NAME is not set\nPATCHBAY_DB_ENGINE_PASSWORD is not set",
 	} {
-		err := run(t.Context(), testnodes.Examples(), args, func(k string) string { return env[k] }, nil, &strings.Builder{})
+		err := run(t.Context(), testnodes.Examples(), args, func(k string) string { return env[k] }, nil, &strings.Builder{}, io.Discard)
 		if err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("error %v, want %s", err, want)
 		}

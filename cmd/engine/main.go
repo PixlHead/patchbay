@@ -23,11 +23,13 @@ commands:
   validate <file>  check a workflow definition and list everything wrong with it
   apply <file>     check a workflow definition and save it
   run <workflow> [--input <json>]
-                   start a run of a saved workflow and print its id
+                   start a run of a saved workflow and print its id. If the workflow has
+                   reached its limit on runs at once, the run waits, or is not started
   cancel <run id>  cancel a run
   serve [--lanes <list>] [--slots <n>]
                    run everything until it is stopped: a worker, the search for steps whose
-                   worker died or whose time is up, and the engine's own pings. The lanes
+                   worker died or whose time is up, the start of runs that wait for others
+                   to end, and the engine's own pings. The lanes
                    are default and timed, and it takes both unless told otherwise
   worker --lanes <list> [--slots <n>]
                    a worker only: carry out the steps of runs until it is stopped. Like
@@ -52,14 +54,15 @@ func main() {
 	// The first signal ends ctx, which a command that waits for its input does not see. So
 	// a second one ends the program.
 	context.AfterFunc(ctx, stop)
-	if err := run(ctx, modules(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout); err != nil {
+	if err := run(ctx, modules(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "engine:", err)
 		os.Exit(1)
 	}
 }
 
-// run does what the arguments say. modules are the node modules to offer.
-func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, in io.Reader, out io.Writer) error {
+// run does what the arguments say. modules are the node modules to offer. What a person should
+// know, but a script does not expect among the results, goes to notes.
+func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, in io.Reader, out, notes io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -75,7 +78,7 @@ func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(s
 	case "apply":
 		return runApply(ctx, modules, args, getenv, out)
 	case "run":
-		return runRun(ctx, modules, args, getenv, out)
+		return runRun(ctx, modules, args, getenv, out, notes)
 	case "cancel":
 		return runCancel(ctx, modules, args, getenv, out)
 	case "serve":
