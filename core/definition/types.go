@@ -5,6 +5,8 @@ package definition
 import (
 	"encoding/json/v2"
 	"errors"
+	"fmt"
+	"strconv"
 
 	"github.com/PixlHead/patchbay/sdk/manifest"
 )
@@ -92,6 +94,24 @@ type Auth struct {
 type CatchUp struct {
 	Unlimited bool
 	Max       int // the newest slots to run; 0 for "none"
+}
+
+// DefaultCatchUp is what the engine uses for a trigger without one, unless it is told otherwise.
+var DefaultCatchUp = CatchUp{Max: 10}
+
+// ParseCatchUp reads the engine's own setting: a number, none or unlimited.
+func ParseCatchUp(s string) (CatchUp, error) {
+	switch s {
+	case "none":
+		return CatchUp{}, nil
+	case "unlimited":
+		return CatchUp{Unlimited: true}, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return CatchUp{}, fmt.Errorf("%q must be a whole number above 0, none or unlimited", s)
+	}
+	return CatchUp{Max: n}, nil
 }
 
 // UnmarshalJSON reads a number, "none" or "unlimited".

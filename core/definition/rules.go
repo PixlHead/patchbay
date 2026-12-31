@@ -20,6 +20,7 @@ type checker struct {
 	nodes    *catalog.Catalog
 	problems Problems
 	inside   map[string]string // a step inside a container -> the path of that container
+	unsound  bool              // the schema of the workflow's input is not one
 }
 
 func (c *checker) add(path, field, rule, format string, args ...any) {
@@ -29,7 +30,7 @@ func (c *checker) add(path, field, rule, format string, args ...any) {
 // checkRules is the second stage: the seven rules in milestone M1 of the plan. It
 // also checks what the schema's own descriptions leave to the engine: that tool
 // names are unique within an agent, that only admin may approve, that a schedule
-// has a next slot, that no two webhooks share a route, that a wait ends at a time, and
+// has a next slot and an input that fits, that no two webhooks share a route, that a wait ends at a time, and
 // that a JSON Schema is a sound one.
 func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 	c := &checker{nodes: nodes, inside: map[string]string{}}
@@ -37,6 +38,7 @@ func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 	c.findNested(w.OnFailure, "")
 
 	c.checkJSONSchema(workflowPath, "input", w.Input)
+	c.unsound = len(c.problems) > 0
 	seen := map[string]bool{}
 	routes := map[string]string{} // method and path -> the first trigger that has them
 	for _, t := range w.Triggers {
@@ -48,6 +50,7 @@ func checkRules(w *Workflow, nodes *catalog.Catalog) Problems {
 		c.noMarker("trigger "+t.ID, "input", t.Input)
 		if t.Type == Schedule {
 			c.checkSchedule("trigger "+t.ID, t)
+			c.checkInput("trigger "+t.ID, w, t)
 			continue
 		}
 		// A trigger that is not enabled holds its route all the same.

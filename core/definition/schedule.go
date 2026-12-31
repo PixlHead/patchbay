@@ -2,6 +2,7 @@ package definition
 
 import (
 	_ "embed"
+	"errors"
 	"slices"
 	"strings"
 
@@ -15,6 +16,23 @@ import (
 //go:embed zones.txt
 var zoneList string
 var zones = strings.Fields(zoneList)
+
+// checkInput checks what a schedule starts its runs with. Its input and the defaults are all there
+// is, so nobody could correct it later.
+func (c *checker) checkInput(path string, w *Workflow, t Trigger) {
+	if c.unsound {
+		return
+	}
+	_, err := w.TriggerInput(t)
+	problems, ok := errors.AsType[Problems](err)
+	if err != nil && !ok {
+		c.add(path, "input", RuleSchema, "%v", err)
+	}
+	for _, p := range problems {
+		p.Path, p.Field = path, strings.TrimSuffix("input."+p.Field, ".")
+		c.problems = append(c.problems, p)
+	}
+}
 
 func (c *checker) checkSchedule(path string, t Trigger) {
 	_, problems := cron.Parse(t.Cron)

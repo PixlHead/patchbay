@@ -14,8 +14,11 @@ func or[T comparable](v *T, fallback T) {
 	}
 }
 
+// DefaultPriority is that of a workflow that names none.
+const DefaultPriority = 50
+
 func (w *Workflow) setDefaults() {
-	or(&w.Priority, new(50))
+	or(&w.Priority, new(DefaultPriority))
 	if w.Concurrency != nil {
 		or(&w.Concurrency.OnLimit, "queue")
 	}
