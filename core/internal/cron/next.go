@@ -17,11 +17,7 @@ const around = 26 * time.Hour
 
 // Next returns the first slot of a line strictly after an instant, in UTC.
 func Next(line, timezone string, after time.Time) (time.Time, error) {
-	s, problems := Parse(line)
-	if len(problems) > 0 {
-		return time.Time{}, errors.Join(problems...)
-	}
-	zone, err := time.LoadLocation(timezone)
+	s, zone, err := read(line, timezone)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -32,10 +28,18 @@ func Next(line, timezone string, after time.Time) (time.Time, error) {
 	return next, nil
 }
 
+func read(line, timezone string) (*Schedule, *time.Location, error) {
+	s, problems := Parse(line)
+	if len(problems) > 0 {
+		return nil, nil, errors.Join(problems...)
+	}
+	zone, err := time.LoadLocation(timezone)
+	return s, zone, err
+}
+
 func (s *Schedule) next(zone *time.Location, after time.Time) (time.Time, bool) {
-	y, m, d := after.In(zone).Date()
 	// The day before too: when clocks go back over midnight, its last hour is still to come.
-	day := time.Date(y, m, d-1, 0, 0, 0, 0, time.UTC)
+	day := dayOf(after, zone).AddDate(0, 0, -1)
 	for end := day.AddDate(searchYears, 0, 0); day.Before(end); day = day.AddDate(0, 0, 1) {
 		if next, found := s.firstOf(day, zone, after); found {
 			// For the same reason the day after can start before this one is over.
@@ -48,24 +52,36 @@ func (s *Schedule) next(zone *time.Location, after time.Time) (time.Time, bool) 
 	return time.Time{}, false
 }
 
-// firstOf returns the earliest slot of one day that comes after an instant. The day is
-// written as if it were in UTC.
+// firstOf returns the earliest slot of one day that comes after an instant.
 func (s *Schedule) firstOf(day time.Time, zone *time.Location, after time.Time) (first time.Time, found bool) {
-	if !s.matches(day) {
-		return first, false
+	slots := s.slotsOf(day, zone)
+	if i := slices.IndexFunc(slots, func(slot time.Time) bool { return slot.After(after) }); i >= 0 {
+		return slots[i], true
 	}
+	return first, false
+}
+
+// slotsOf returns every slot of one day, the oldest first. The day is written as if it were
+// in UTC.
+func (s *Schedule) slotsOf(day time.Time, zone *time.Location) []time.Time {
+	if !s.matches(day) {
+		return nil
+	}
+	var slots []time.Time
 	periods := periodsOf(day, zone)
 	for _, h := range s.values[hour] {
 		for _, m := range s.values[minute] {
 			wall := day.Add(time.Duration(h)*time.Hour + time.Duration(m)*time.Minute)
-			for _, slot := range s.slots(wall, periods) {
-				if slot.After(after) && (!found || slot.Before(first)) {
-					first, found = slot, true
-				}
-			}
+			slots = append(slots, s.slots(wall, periods)...)
 		}
 	}
-	return first, found
+	return inOrder(slots)
+}
+
+// inOrder sorts slots, and leaves one of those that are the same instant.
+func inOrder(slots []time.Time) []time.Time {
+	slices.SortFunc(slots, time.Time.Compare)
+	return slices.CompactFunc(slots, time.Time.Equal)
 }
 
 func (s *Schedule) matches(day time.Time) bool {
