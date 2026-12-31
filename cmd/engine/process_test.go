@@ -4,9 +4,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,6 +64,8 @@ func TestProcesses(t *testing.T) {
 		"a schedule":          testSchedule,
 		"a catch-up":          testCatchUp,
 		"the usual catch-up":  testUsualCatchUp,
+		"a webhook":           testWebhook,
+		"a flood of calls":    testFloodOfCalls,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -433,7 +441,7 @@ func testStopAndStart(s *system) {
 	if got := s.one(`SELECT string_agg(path || ' ' || status, ', ' ORDER BY seq) FROM steps`); got != "a success, b queued" {
 		s.Errorf("after the stop: %s", got)
 	}
-	if out := first.out.String(); !strings.Contains(out, ": lanes default, timed, 10 slots\nPATCHBAY_PING_CREDENTIAL is not set, so no pings are sent. They wait until it is\n") {
+	if out := first.out.String(); !strings.Contains(out, ": lanes default, timed, 10 slots\nPATCHBAY_PING_CREDENTIAL is not set, so no pings are sent. They wait until it is\nPATCHBAY_LISTEN is not set, so no webhooks are received\n") {
 		s.Errorf("printed %s", out)
 	}
 	second := s.launch("serve")
@@ -723,4 +731,190 @@ func testUsualCatchUp(s *system) {
 	first = first.Add(-time.Hour)
 	s.schedule(strconv.Itoa(first.Hour()), first, nil)
 	again("with it", "12 78")
+}
+
+// receiver starts an engine that receives webhooks, and returns where.
+func (s *system) receiver() (*started, string) {
+	s.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		s.Fatal(err)
+	}
+	address := l.Addr().String()
+	l.Close()
+	before := s.env
+	s.env = append(slices.Clone(before), "PATCHBAY_LISTEN="+address)
+	p := s.launch("serve")
+	s.env = before
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if c, err := net.Dial("tcp", address); err == nil {
+			c.Close()
+			return p, "http://" + address + "/webhooks"
+		}
+		if time.Now().After(deadline) {
+			s.Fatalf("nobody listens on %s", address)
+		}
+	}
+}
+
+// post sends a call, and returns the status and the body of the answer, or 0 if there was none.
+func post(client *http.Client, url, body string, headers ...string) (int, string) {
+	req, err := http.NewRequest("POST", url, strings.NewReader(body))
+	if err != nil {
+		return 0, err.Error()
+	}
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		return 0, err.Error()
+	}
+	return res.StatusCode, strings.TrimSpace(string(b))
+}
+
+func (s *system) apply(definition object) {
+	s.Helper()
+	b, err := json.Marshal(definition)
+	if err != nil {
+		s.Fatal(err)
+	}
+	s.engine("apply", writeFile(s.T, s.dir, "flow.json", b))
+}
+
+// Two engines receive the same delivery, several times at once. It starts one run, and the caller
+// gets its output. A wrong signature gets nobody in, and is in the log. The secret is nowhere.
+func testWebhook(s *system) {
+	secret := rand.Text()
+	s.engineWith(`{"secret": "`+secret+`"}`, "credentials", "add", "hook_secret", "--type", "engine.webhook_secret")
+	flow := workflow(object{"id": "a", "type": "node", "node": "testkit.echo", "with": object{"n": "${input.n}", "type": "${trigger.type}"}})
+	flow["output"] = object{"n": "${steps.a.output.n}", "type": "${steps.a.output.type}"}
+	flow["triggers"] = []object{{"id": "alert", "type": "webhook", "path": "/alert", "respond": "wait", "dedupe_header": "X-Id",
+		"auth": object{"type": "hmac_sha256", "credential": "hook_secret"}}}
+	s.apply(flow)
+	first, one := s.receiver()
+	second, two := s.receiver()
+
+	const body = `{"n": 5}`
+	h := hmac.New(sha256.New, []byte(secret))
+	h.Write([]byte(body))
+	signature := "sha256=" + hex.EncodeToString(h.Sum(nil))
+	if status, got := post(http.DefaultClient, one+"/alert", body, "X-Hub-Signature-256", "sha256="+strings.Repeat("0", 64), "X-Id", "1"); status != 401 || got != `{"error":"bad_signature"}` {
+		s.Errorf("a wrong signature: %d %s", status, got)
+	}
+	var mu sync.Mutex
+	var outputs, repeats int
+	var all sync.WaitGroup
+	for i := range 20 {
+		all.Go(func() {
+			status, got := post(http.DefaultClient, []string{one, two}[i%2]+"/alert", body, "X-Hub-Signature-256", signature, "X-Id", "1")
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case status == 200 && got == `{"n":5,"type":"webhook"}`:
+				outputs++
+			case status == 200 && strings.HasPrefix(got, `{"run":"`):
+				repeats++
+			default:
+				s.Errorf("a call: %d %s", status, got)
+			}
+		})
+	}
+	all.Wait()
+	if outputs != 1 || repeats != 19 {
+		s.Errorf("%d calls got the output and %d the run, want 1 and 19", outputs, repeats)
+	}
+	if got := s.one(`SELECT string_agg(concat_ws(' ', status, trigger_id, dedupe_key), ', ') FROM runs`); got != "success alert hook:flow:alert:1" {
+		s.Errorf("runs: %s", got)
+	}
+	s.stop(first)
+	s.stop(second)
+	if got := s.one(`SELECT string_agg(data::text, ', ') FROM events WHERE type = 'webhook.rejected'`); got != `{"count": 1, "reason": "bad_signature", "trigger_id": "alert", "workflow_id": "flow"}` {
+		s.Errorf("events about refused calls: %s", got)
+	}
+	out := first.out.String()
+	for _, line := range []string{"webhooks are received on " + one + "\n", "webhook alert of workflow flow: refused 1 call: bad_signature\n"} {
+		if !strings.Contains(out, line) {
+			s.Errorf("the engine did not print %q", line)
+		}
+	}
+	for _, table := range []string{"steps", "step_logs", "events", "runs", "workflow_versions", "notifications", "credentials"} {
+		if n := s.one(`SELECT count(*)::text FROM `+table+` x WHERE strpos(x::text, $1) > 0`, secret); n != "0" {
+			s.Errorf("%s rows of %s have the secret", n, table)
+		}
+	}
+	if strings.Contains(out+second.out.String(), secret) {
+		s.Error("an engine printed the secret")
+	}
+}
+
+// For 20 seconds, 200 callers send as fast as they can: some with a wrong token, some with a body
+// that is a lot of work to check. Meanwhile the engine runs steps. None of them may lose its
+// worker, and their heartbeats may not come late. The limit for them is 30 seconds.
+func testFloodOfCalls(s *system) {
+	secret := rand.Text()
+	s.engineWith(`{"secret": "`+secret+`"}`, "credentials", "add", "hook_secret", "--type", "engine.webhook_secret")
+	flow := workflow(object{"id": "a", "type": "node", "node": "testkit.sleep", "with": object{"for": "22s"}})
+	flow["input"] = object{"type": "object", "properties": object{"list": object{"items": object{"type": "integer"}}}}
+	flow["concurrency"] = object{"limit": 5, "on_limit": "skip"}
+	flow["triggers"] = []object{{"id": "h", "type": "webhook", "path": "/h", "auth": object{"type": "bearer", "credential": "hook_secret"}}}
+	s.apply(flow)
+	p, url := s.receiver()
+	for range 5 {
+		s.engine("run", "flow")
+	}
+	s.until("5", `SELECT count(*)::text FROM steps WHERE status = 'running'`)
+
+	heavy := `{"list": [` + strings.TrimSuffix(strings.Repeat("123456,", 1<<20/7-3), ",") + `]}`
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 200}, Timeout: time.Minute}
+	var mu sync.Mutex
+	answers := map[int]int{}
+	var all sync.WaitGroup
+	flood := time.Now().Add(20 * time.Second)
+	for i := range 200 {
+		all.Go(func() {
+			for time.Now().Before(flood) {
+				body, token := `{}`, secret
+				switch i % 4 {
+				case 0:
+					token = "wrong"
+				case 1:
+					body = heavy
+				}
+				status, _ := post(client, url+"/h", body, "Authorization", "Bearer "+token)
+				mu.Lock()
+				answers[status]++
+				mu.Unlock()
+			}
+		})
+	}
+	latest := 0.0
+	for time.Now().Before(flood) {
+		age, _ := strconv.ParseFloat(s.one(`SELECT COALESCE(max(extract(epoch FROM now() - last_ping)), 0)::text FROM steps WHERE status = 'running'`), 64)
+		latest = max(latest, age)
+		time.Sleep(200 * time.Millisecond)
+	}
+	all.Wait()
+	s.Logf("answers: %v. The oldest heartbeat was %.1f seconds old", answers, latest)
+	if latest > 12 { // they come every 5
+		s.Errorf("a heartbeat was %.1f seconds late", latest-5)
+	}
+	if answers[202] == 0 || answers[401] == 0 || answers[503] == 0 {
+		s.Errorf("the flood was none: %v", answers)
+	}
+	// A call can start another run, once one of these five is over.
+	s.until("5", `SELECT count(*)::text FROM runs WHERE trigger_id IS NULL AND finished_at IS NOT NULL`)
+	if got := s.one(`SELECT string_agg(DISTINCT status || ' ' || attempt, ', ') || ' ' || (SELECT count(*) FROM events WHERE type = 'worker.lost')
+		FROM steps WHERE run_id IN (SELECT id FROM runs WHERE trigger_id IS NULL)`); got != "success 1 0" {
+		s.Errorf("the steps with their attempts, and lost workers: %s, want success 1 0", got)
+	}
+	if got := s.one(`SELECT (count(*) <= 2)::text FROM events WHERE type = 'webhook.rejected'`); got != "true" { // it takes under two minutes
+		s.Error("too many events about refused calls")
+	}
+	s.stop(p)
 }

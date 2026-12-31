@@ -57,6 +57,30 @@ func TestCatchUpFrom(t *testing.T) {
 	}
 }
 
+func TestListenFrom(t *testing.T) {
+	at := func(address string) func(string) string {
+		return func(name string) string { return map[string]string{"PATCHBAY_LISTEN": address}[name] }
+	}
+	if l, err := listenFrom(t.Context(), noEnv); err != nil || l != nil {
+		t.Errorf("without an address: %v, %v", l, err)
+	}
+	l, err := listenFrom(t.Context(), at("127.0.0.1:0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	// A wrong address, or one that is taken, stops the engine before it does anything.
+	for address, want := range map[string]string{
+		"8080":              "PATCHBAY_LISTEN: listen tcp: address 8080: missing port in address",
+		l.Addr().String():   "PATCHBAY_LISTEN: listen tcp " + l.Addr().String() + ": bind: address already in use",
+		"127.0.0.1:nowhere": "PATCHBAY_LISTEN: listen tcp: lookup tcp/nowhere: unknown port",
+	} {
+		if err := run(t.Context(), nil, []string{"serve"}, at(address), nil, &strings.Builder{}, io.Discard); err == nil || err.Error() != want {
+			t.Errorf("%s: error %v, want %s", address, err, want)
+		}
+	}
+}
+
 // The credential is read again each time. What is wrong with it is said, and never its value.
 func TestPingSender(t *testing.T) {
 	cfg := testdb.New(t)

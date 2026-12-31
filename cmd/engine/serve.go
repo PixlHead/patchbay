@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 
@@ -15,8 +16,10 @@ import (
 	runs "github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/upkeep"
+	"github.com/PixlHead/patchbay/core/webhook"
 	"github.com/PixlHead/patchbay/nodes/discord"
 	"github.com/PixlHead/patchbay/sdk"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // pingVariable names the credential of the type discord.webhook that the pings go to.
@@ -24,6 +27,23 @@ const pingVariable = "PATCHBAY_PING_CREDENTIAL"
 
 // catchUpVariable says how many missed slots are run for a schedule that has no catch_up.
 const catchUpVariable = "PATCHBAY_CATCH_UP"
+
+// listenVariable is the address that webhooks are received on, such as 127.0.0.1:8080.
+const listenVariable = "PATCHBAY_LISTEN"
+
+// listenFrom opens it, or returns nil if there is none. Calls that come before the engine is ready
+// wait.
+func listenFrom(ctx context.Context, getenv func(string) string) (net.Listener, error) {
+	address := getenv(listenVariable)
+	if address == "" {
+		return nil, nil
+	}
+	l, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", listenVariable, err)
+	}
+	return l, nil
+}
 
 // catchUpFrom reads it (D16).
 func catchUpFrom(getenv func(string) string) (definition.CatchUp, error) {
@@ -38,11 +58,18 @@ func catchUpFrom(getenv func(string) string) (definition.CatchUp, error) {
 	return c, nil
 }
 
-// runServe is a worker and the upkeep, until ctx ends.
+// runServe is a worker, the upkeep and the receiver of webhooks, until ctx ends.
 func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
 	catchUp, err := catchUpFrom(getenv)
 	if err != nil {
 		return err
+	}
+	listener, err := listenFrom(ctx, getenv)
+	if err != nil {
+		return err
+	}
+	if listener != nil {
+		defer listener.Close()
 	}
 	p, err := newProcess(ctx, modules, args, strings.Join(lanes, ","), getenv, out)
 	if err != nil {
@@ -55,13 +82,28 @@ func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv f
 	} else {
 		p.say("%s is not set, so no pings are sent. They wait until it is", pingVariable)
 	}
-	// The upkeep writes events too, maybe before the worker has prepared their table.
+	var receiver *webhook.Receiver
+	if listener != nil {
+		pool, err := pgxpool.NewWithConfig(ctx, p.pool.Config())
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		receiver = webhook.New(webhook.Config{Pool: pool, Nodes: p.nodes, Keys: p.keys, Say: p.say})
+	} else {
+		p.say("%s is not set, so no webhooks are received", listenVariable)
+	}
+	// These two write events too, maybe before the worker has prepared their table.
 	if err := save.Prepare(ctx, p.pool); err != nil {
 		return err
 	}
 	ctx, stop := context.WithCancel(ctx)
 	var beside sync.WaitGroup
 	beside.Go(func() { upkeep.New(c).Run(ctx) })
+	if receiver != nil {
+		p.say("webhooks are received on http://%s%s", listener.Addr(), webhook.Prefix)
+		beside.Go(func() { receiver.Run(ctx, listener) })
+	}
 	err = p.worker.Run(ctx)
 	stop() // the worker may not have been able to start
 	beside.Wait()
