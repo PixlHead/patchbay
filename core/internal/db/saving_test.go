@@ -2,7 +2,6 @@ package db_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -16,7 +15,6 @@ import (
 // definition guarantee. The numbers are those of the plan.
 
 const (
-	deadlock   = "40P01"
 	foreignKey = "23503"
 )
 
@@ -183,12 +181,19 @@ func TestListTriggers(t *testing.T) {
 		during := must(db.New(clock).DueSchedules(e.soon(), 10))
 		done(tx.Commit(e.ctx))
 		after := must(db.New(clock).DueSchedules(e.ctx, 10))
-		e.check("2: the clock passes over rows a save holds, then sees the new slot",
-			len(during) == 0 && len(after) == 1 && after[0].NextFireAt.Time.Equal(newer), during, after)
+		e.check("2: the clock sees the old slot of a row a save holds, then the new one",
+			len(during) == 1 && during[0].NextFireAt.Time.Equal(past) && len(after) == 1 && after[0].NextFireAt.Time.Equal(newer), during, after)
 
+		// Both take the workflow first, so there is no deadlock.
 		tx, q = e.begin(clock)
-		must(q.DueSchedules(e.ctx, 10))
-		listed := start(func() ([]db.ListTriggersRow, error) { return db.New(saver).ListTriggers(e.ctx, workflow) })
+		done(q.LockWorkflow(e.ctx, workflow))
+		must(q.LockSchedule(e.ctx, db.LockScheduleParams{WorkflowID: workflow, TriggerID: "nightly"}))
+		listed := start(func() ([]db.ListTriggersRow, error) {
+			if err := db.New(saver).LockWorkflow(e.ctx, workflow); err != nil {
+				return nil, err
+			}
+			return db.New(saver).ListTriggers(e.ctx, workflow)
+		})
 		waited := waiting(listed)
 		advanced := time.Now().Add(-time.Minute).Truncate(time.Second)
 		done(q.AdvanceSchedule(e.ctx, db.AdvanceScheduleParams{WorkflowID: workflow, TriggerID: "nightly", NextFireAt: at(advanced), LastFireAt: at(newer)}))
@@ -196,28 +201,6 @@ func TestListTriggers(t *testing.T) {
 		rows, err := finish(listed)
 		e.check("3: a save waits for the clock, then sees the slot it set",
 			waited && err == nil && len(rows) == 2 && rows[1].NextFireAt.Time.Equal(advanced), waited, rows, err)
-
-		// The clock holds the trigger and wants the workflow; the save the other way around.
-		clockTx, clockQ := e.begin(clock)
-		if due := must(clockQ.DueSchedules(e.ctx, 10)); len(due) != 1 {
-			e.t.Fatalf("due: %+v", due)
-		}
-		saveTx, saveQ := e.begin(saver)
-		done(saveQ.LockWorkflow(e.ctx, workflow))
-		listed = start(func() ([]db.ListTriggersRow, error) { return saveQ.ListTriggers(e.ctx, workflow) })
-		waited = waiting(listed)
-		clockErr := clockQ.LockWorkflow(e.ctx, workflow)
-		clockDone := clockTx.Rollback(e.ctx)
-		_, saveErr := finish(listed)
-		done(errors.Join(clockDone, saveTx.Rollback(e.ctx)))
-		stopped := []string{code(clockErr), code(saveErr)}
-		slices.Sort(stopped)
-		saveTx, saveQ = e.begin(saver)
-		againErr := saveQ.LockWorkflow(e.ctx, workflow)
-		again := must(saveQ.ListTriggers(e.ctx, workflow))
-		done(saveTx.Commit(e.ctx))
-		e.check("4: in a deadlock one side is stopped, and the save works when run again",
-			waited && slices.Equal(stopped, []string{"", deadlock}) && againErr == nil && len(again) == 2, waited, stopped, againErr)
 	})
 }
 

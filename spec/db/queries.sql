@@ -15,9 +15,16 @@
 --                      One AppendEvent per change, except the layout.
 --   First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
 --                      then CurrentPolicy
---   Start a run        LockWorkflow, GetWorkflow, CurrentPolicy, CountRunningRuns, CreateRun,
---                      ReadRun, CreateScope (the top scope), InsertStep (once per step of the
---                      scope), QueueStep (the steps with nothing to wait for), AppendEvent
+--   Start a run        GetWorkflow, and the check of the input, before the transaction. Then
+--                      LockWorkflow, GetWorkflow again, CurrentPolicy, CountRunningRuns and
+--                      CreateRun with the status that the limit leaves it. If it runs: ReadRun,
+--                      CreateScope (the top scope), InsertStep (once per step of the scope),
+--                      QueueStep (the steps with nothing to wait for). One AppendEvent per
+--                      change. If CreateRun returns no row, FindRun says which run it was.
+--   Start a queued     In a transaction of its own, after the one that ended a run, and whenever
+--   run                QueuesWithRoom names the workflow: LockWorkflow, GetWorkflow,
+--                      CountRunningRuns, NextQueuedRun, StartQueuedRun, ReadRun, CreateScope,
+--                      and so on as above
 --   Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
 --                      runs outside any transaction, with Heartbeat every few seconds.
 --   Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
@@ -39,14 +46,20 @@
 --                      named it. The step after it waits until ListRunningInside is empty.
 --   Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
 --                      CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
+--                      The same for a queued run, which has no scope and no step.
 --                      A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
 --                      FinishRun if it was the last. One AppendEvent per change.
 --   Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
 --                      InsertNotification, AppendEvent
 --   Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
 --                      and the same follow-up as "Report a result"
---   Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
---                      and AdvanceSchedule
+--   Clock              DueSchedules on its own. Then one transaction for each slot that is run:
+--                      LockWorkflow, LockSchedule, "Start a run" without its first lines, and
+--                      AdvanceSchedule. One for each batch of slots that are skipped:
+--                      LockWorkflow, LockSchedule, AppendEvent and AdvanceSchedule
+--   Webhook            FindWebhook, GetWorkflow and GetCredential, each on its own. Then "Start a
+--                      run", which begins again if another version is current by then.
+--                      FinishedRuns, on its own, for the callers that wait
 --   Timers and limits  DueTimers and OverdueContainers, each on its own. Then one transaction for
 --                      each row. A timer: ReadRun, LockScope for the scope of the step,
 --                      FinishWaitingStep for a wait, or StartContainer and the next scope for a
@@ -58,6 +71,9 @@
 --                      UpdateCredential and AppendEvent for each, all in one transaction
 --
 -- Rules for the code that calls these
+--   * LockWorkflow comes before every other lock: before the triggers of the workflow, and before
+--     a run. So a transaction that has locked a run never calls it. What a run leaves to do for
+--     its workflow when it ends, which is to start the next one, has its own transaction.
 --   * A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
 --     row means the worker no longer owns the step. Throw the result away and move on.
 --   * Lock the run first: with ReadRun, which any number of transactions can hold at once, or
@@ -84,7 +100,8 @@
 
 -- name: GetWorkflow :one
 -- The workflow and its current version. No row: it has never been saved.
--- Call after LockWorkflow.
+-- Call after LockWorkflow. A start also calls it before, to check the input without the lock, and
+-- begins again if the version is another one by then.
 -- $1 workflow id
 SELECT w.current_version_id, w.enabled, v.version, v.definition
 FROM workflows w
@@ -259,25 +276,39 @@ RETURNING id, type, key_id;
 SELECT pg_advisory_xact_lock(hashtextextended('workflow:' || $1::text, 0));
 
 -- name: CountRunningRuns :one
+-- A run that waits has a claim to the next free slot. So a new run finds the limit reached when
+-- both together reach it, and does not overtake.
 -- $1 workflow id
-SELECT count(*) AS running
+SELECT count(*) FILTER (WHERE status = 'running') AS running,
+       count(*) FILTER (WHERE status = 'queued')  AS queued
 FROM runs
-WHERE workflow_id = $1 AND status = 'running';
+WHERE workflow_id = $1 AND status IN ('queued', 'running');
 
 -- name: CreateRun :one
 -- Returns no row when a run with the same dedupe key already exists: this schedule slot
 -- or webhook delivery has been handled, so do nothing.
--- $1 id, $2 workflow id, $3 version id, $4 policy version id, $5 status, $6 lane,
--- $7 priority, $8 trigger id, $9 dedupe key, $10 scheduled for, $11 input, $12 user id
+-- A run that is over from the start, because of the limit or because a schedule could not start
+-- it, never gets a started_at.
+-- $1 id, $2 workflow id, $3 version id, $4 policy version id,
+-- $5 status (queued | running | skipped | failed), $6 lane, $7 priority, $8 trigger id,
+-- $9 dedupe key, $10 scheduled for, $11 input, $12 user id, $13 error, for failed
 INSERT INTO runs (id, workflow_id, version_id, policy_version_id, status, lane,
                   priority, trigger_id, dedupe_key, scheduled_for, input, created_by,
-                  started_at, finished_at)
+                  error, started_at, finished_at)
 VALUES ($1, $2, $3, $4, $5, $6,
         $7, $8, $9, $10, $11, $12,
+        $13,
         CASE WHEN $5 = 'running' THEN now() END,
-        CASE WHEN $5 = 'skipped' THEN now() END)
+        CASE WHEN $5 IN ('skipped', 'failed') THEN now() END)
 ON CONFLICT (dedupe_key) DO NOTHING
 RETURNING id;
+
+-- name: FindRun :one
+-- The run that already has a dedupe key, for a webhook that is delivered again.
+-- $1 dedupe key
+SELECT id, status
+FROM runs
+WHERE dedupe_key = $1;
 
 -- name: ReadRun :one
 -- What a run's expressions and its next steps depend on. The first statement of every
@@ -302,8 +333,29 @@ FROM runs
 WHERE id = $1
 FOR UPDATE;
 
+-- name: QueuesWithRoom :many
+-- Workflows that have a queued run and a free slot. Whoever ends a run starts the next one right
+-- after. This finds what is left: that process died in between, the limit was raised or taken
+-- away, or a cancel held the run and did not go through. The limit is that of the current
+-- version. Takes no lock: whoever starts the run counts again after LockWorkflow.
+-- $1 batch size
+SELECT w.id
+FROM (SELECT workflow_id,
+             count(*) FILTER (WHERE status = 'running') AS running,
+             count(*) FILTER (WHERE status = 'queued')  AS queued
+      FROM runs
+      WHERE status IN ('queued', 'running')
+      GROUP BY workflow_id) r
+JOIN workflows w ON w.id = r.workflow_id
+JOIN workflow_versions v ON v.id = w.current_version_id
+WHERE r.queued > 0 AND w.enabled
+  AND r.running < COALESCE((v.definition->'concurrency'->>'limit')::numeric, 'Infinity')
+ORDER BY w.id
+LIMIT $1;
+
 -- name: NextQueuedRun :one
--- After a run finishes and frees a concurrency slot. Call after LockWorkflow.
+-- Call after LockWorkflow, when CountRunningRuns leaves a free slot. A run that is being
+-- cancelled at this moment is passed over.
 -- $1 workflow id
 SELECT id
 FROM runs
@@ -319,12 +371,20 @@ WHERE id = $1 AND status = 'queued'
 RETURNING id;
 
 -- name: FinishRun :one
--- Called when the run's top scope (and its on_failure scope, if one ran) has finished.
+-- Called when the run's top scope (and its on_failure scope, if one ran) has finished. A run that
+-- is still queued can only be cancelled, in one transaction with RequestCancel.
 -- $1 run id, $2 status (success | failed | canceled), $3 output, $4 error
 UPDATE runs
 SET status = $2, output = $3, error = $4, finished_at = now()
-WHERE id = $1 AND status = 'running'
+WHERE id = $1 AND (status = 'running' OR (status = 'queued' AND $2 = 'canceled'))
 RETURNING workflow_id;
+
+-- name: FinishedRuns :many
+-- Those of these runs that are over, for the webhooks that wait for the output.
+-- $1 run ids
+SELECT id, status, output, error
+FROM runs
+WHERE id = ANY($1::uuid[]) AND finished_at IS NOT NULL;
 
 -- name: IsCancelRequested :one
 -- $1 run id
@@ -812,24 +872,37 @@ RETURNING a.id, a.step_id, a.run_id;
 
 -- name: TryClockLock :one
 -- Optional. With it, one engine instance at a time does the clock's work.
--- Without it the row locks in DueSchedules and the dedupe key still prevent double starts.
+-- Without it LockSchedule and the dedupe key still prevent double starts.
 SELECT pg_try_advisory_xact_lock(hashtextextended('engine.clock', 0)) AS locked;
 
 -- name: DueSchedules :many
+-- Takes no lock, because the workflow has to be locked first, as a save does. So two clocks can
+-- see the same schedule: LockSchedule says who was first.
 -- db_now is returned so the engine works out missed slots against the database clock.
 -- $1 batch size
-SELECT t.workflow_id, t.trigger_id, t.next_fire_at, now() AS db_now
+SELECT t.workflow_id, t.trigger_id, t.next_fire_at, now()::timestamptz AS db_now
 FROM trigger_state t
 JOIN workflows w ON w.id = t.workflow_id
 WHERE t.type = 'schedule' AND t.enabled AND w.enabled AND t.next_fire_at <= now()
 ORDER BY t.next_fire_at
-LIMIT $1
-FOR UPDATE OF t SKIP LOCKED;
+LIMIT $1;
+
+-- name: LockSchedule :one
+-- Call after LockWorkflow. No row: another clock was faster, or the trigger was changed, removed
+-- or switched off. next_fire_at can differ from what DueSchedules gave.
+-- $1 workflow id, $2 trigger id
+SELECT t.next_fire_at
+FROM trigger_state t
+JOIN workflows w ON w.id = t.workflow_id
+WHERE t.workflow_id = $1 AND t.trigger_id = $2
+  AND t.type = 'schedule' AND t.enabled AND w.enabled AND t.next_fire_at <= now()
+FOR UPDATE OF t;
 
 -- name: AdvanceSchedule :exec
--- $1 workflow id, $2 trigger id, $3 next slot, $4 the slot just handled
+-- $1 workflow id, $2 trigger id, $3 next slot, $4 the slot that a run was made for, or NULL when
+-- slots were only skipped
 UPDATE trigger_state
-SET next_fire_at = $3, last_fire_at = $4
+SET next_fire_at = $3, last_fire_at = COALESCE($4, last_fire_at)
 WHERE workflow_id = $1 AND trigger_id = $2;
 
 

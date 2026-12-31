@@ -164,7 +164,10 @@ func TestEveryStatement(t *testing.T) {
 	equal("the same dedupe key again", err, pgx.ErrNoRows)
 	running, err := q.CountRunningRuns(ctx, wf)
 	ok(err)
-	equal("running runs", running, int64(1))
+	equal("running runs", running, db.CountRunningRunsRow{Running: 1})
+	keyed, err := q.FindRun(ctx, text("slot-1"))
+	ok(err)
+	equal("run by its key", keyed, db.FindRunRow{ID: run, Status: "running"})
 	started, err := q.ReadRun(ctx, run)
 	ok(err)
 	if !started.StartedAt.Valid || !started.DbNow.Valid || !started.ScheduledFor.Time.Equal(slot) {
@@ -402,11 +405,17 @@ func TestEveryStatement(t *testing.T) {
 	if len(due) != 1 || !due[0].NextFireAt.Time.Equal(slot) || !due[0].DbNow.Valid {
 		t.Errorf("due schedules: %+v", due)
 	}
+	taken, err := q.LockSchedule(ctx, db.LockScheduleParams{WorkflowID: wf, TriggerID: "nightly"})
+	ok(err)
+	equal("locked schedule", taken.Time.Equal(slot), true)
 	ok(q.AdvanceSchedule(ctx, db.AdvanceScheduleParams{WorkflowID: wf, TriggerID: "nightly", NextFireAt: at(next), LastFireAt: at(slot)}))
 
 	// Cancelling, on a run that waited for its turn
 	second, err := newRun("queued", "slot-2")
 	ok(err)
+	withRoom, err := q.QueuesWithRoom(ctx, 10)
+	ok(err)
+	equal("queues with room", withRoom, []string{wf})
 	nextRun, err := q.NextQueuedRun(ctx, wf)
 	ok(err)
 	equal("next queued run", nextRun, second)
@@ -451,6 +460,19 @@ func TestEveryStatement(t *testing.T) {
 	ok(conn.QueryRow(ctx, `SELECT output, error FROM runs WHERE id = $1`, second).Scan(&output, &failure))
 	sameJSON("run output", output, `"out"`)
 	sameJSON("run error", failure, `"err"`)
+	over, err := q.FinishedRuns(ctx, []pgtype.UUID{run, second})
+	ok(err)
+	if len(over) != 1 || over[0].ID != second || over[0].Status != "canceled" {
+		t.Fatalf("finished runs: %+v", over)
+	}
+	sameJSON("output of a finished run", over[0].Output, `"out"`)
+	sameJSON("error of a finished run", over[0].Error, `"err"`)
+	broken, err := q.CreateRun(ctx, db.CreateRunParams{
+		ID: newID(), WorkflowID: wf, VersionID: version.ID, PolicyVersionID: policy, Status: "failed", Lane: "default", Priority: 50, Input: []byte(`{}`), Error: []byte(`{"code": "x"}`),
+	})
+	ok(err)
+	ok(conn.QueryRow(ctx, `SELECT error FROM runs WHERE id = $1`, broken).Scan(&failure))
+	sameJSON("error of a run that failed from the start", failure, `{"code": "x"}`)
 
 	// Events, workers, retention
 	ok(q.AppendEvent(ctx, db.AppendEventParams{Type: "run.created", RunID: second, ActorType: "user", ActorID: text("admin"), Data: []byte(`{"n": 1}`)}))
