@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PixlHead/patchbay/core/definition"
 	"github.com/PixlHead/patchbay/core/migrate"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/testdb"
@@ -113,12 +114,12 @@ func TestStormOfAllTypes(t *testing.T) {
 	})
 }
 
-// The same with three workflows, each with a limit on runs at once that changes all the time, and
-// with a second reaper that can take steps of the same runs. Before each statement there is a
+// The same with three workflows, each with a limit on runs at once that changes all the time and a
+// schedule that has to catch up, and with a second reaper that can take steps of the same runs. Before each statement there is a
 // pause, now and then a long one, so that the transactions meet in ways they rarely do otherwise.
 func TestStormOfLimits(t *testing.T) {
 	v := newEnv(t)
-	storm(v, weather{runs: 90, canceled: 25, broken: 1, busy: 2, clocks: 2, reapers: 2, limited: 3, pause: time.Millisecond}, steps(
+	storm(v, weather{runs: 90, canceled: 25, broken: 1, busy: 2, clocks: 2, reapers: 2, limited: 3, slots: 20, pause: time.Millisecond}, steps(
 		node("a", ""),
 		foreach("f", `"items": [1, 2, 3], "concurrency": 2`, node("x", `"retry": {"max_attempts": 2}`)),
 		node("z", ""),
@@ -187,6 +188,7 @@ type weather struct {
 	broken, busy int // of 20 attempts: those that fail, and those that may be tried again
 	clocks       int
 	reapers      int           // one if it is not set
+	slots        int           // that the schedule of each of these workflows has missed. All are caught up
 	limited      int           // workflows with a limit that changes between 1 and 2. If it is 0, there is one without
 	pause        time.Duration // before each statement, at most. One in 50 is 20 times as long
 }
@@ -212,7 +214,13 @@ func storm(v *env, w weather, body string) {
 	t := v.t
 	const workers = 8
 	names := []string{"storm"}
+	// Every minute of an hour that is over, so that no new slot comes during the storm.
+	missed := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
 	limits := func(name string, limit int, onLimit string) string {
+		body := body
+		if w.slots > 0 {
+			body = fmt.Sprintf(`"triggers": [{"id": "often", "type": "schedule", "cron": "* %d * * *", "catch_up": "unlimited"}], `, missed.Hour()) + body
+		}
 		return fmt.Sprintf(`{"schema_version": "v1alpha1", "id": %q, "concurrency": {"limit": %d, "on_limit": %q}, %s}`, name, limit, onLimit, body)
 	}
 	if w.limited == 0 {
@@ -224,6 +232,8 @@ func storm(v *env, w weather, body string) {
 			_, err := save.Definition(t.Context(), v.conn, []byte(limits(names[i], 1, "queue")), v.e.nodes, "tester")
 			v.ok(err)
 		}
+		_, err := v.conn.Exec(t.Context(), `UPDATE trigger_state SET next_fire_at = $1`, missed.Add(time.Duration(60-w.slots)*time.Minute))
+		v.ok(err)
 	}
 	// Everyone in the storm has such a connection. Deadlocks are normal, because the reaper takes
 	// steps before their runs. But none may go through the lock of a workflow.
@@ -323,8 +333,22 @@ func storm(v *env, w weather, body string) {
 			}
 		})
 	}
-	// Two clocks for the queues, and someone who changes the limits.
+	// Two clocks for the queues and the schedules, and someone who changes the limits.
 	if w.limited > 0 {
+		for range 2 {
+			conn, e := connect(), New(v.e.nodes)
+			others.Go(func() {
+				for ctx.Err() == nil && active.Load() != 0 {
+					due, err := ListSchedules(ctx, conn, 100)
+					check("look at the schedules", err)
+					for _, d := range due {
+						_, err := e.Fire(ctx, conn, d, definition.CatchUp{})
+						check("fire", err)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			})
+		}
 		for range 2 {
 			conn, e := connect(), New(v.e.nodes)
 			others.Go(func() {
@@ -401,7 +425,7 @@ func storm(v *env, w weather, body string) {
 	}
 	starters.Wait()
 	// The workers go on until every run is over.
-	for ctx.Err() == nil && v.one(`SELECT count(*)::text FROM runs WHERE status IN ('queued', 'running')`) != "0" {
+	for ctx.Err() == nil && v.one(`SELECT ((SELECT count(*) FROM runs WHERE status IN ('queued', 'running')) + (SELECT count(*) FROM trigger_state WHERE next_fire_at <= now()))::text`) != "0" {
 		time.Sleep(5 * time.Millisecond)
 	}
 	active.Store(0)
@@ -437,8 +461,11 @@ func storm(v *env, w weather, body string) {
 		t.Errorf("%d deadlocks with the lock of a workflow", n)
 	}
 	// Otherwise the storm was none.
-	if total := v.one(`SELECT count(*)::text FROM runs`); total != strconv.Itoa(w.runs) {
+	if total := v.one(`SELECT count(*)::text FROM runs WHERE trigger_id IS NULL`); total != strconv.Itoa(w.runs) {
 		t.Errorf("%s runs", total)
+	}
+	if got, want := v.one(`SELECT count(*) || ' ' || count(DISTINCT (workflow_id, scheduled_for)) FROM runs WHERE trigger_id = 'often'`), fmt.Sprint(w.limited*w.slots, w.limited*w.slots); got != want {
+		t.Errorf("runs of schedules, and their slots: %s, want %s", got, want)
 	}
 	lost := v.one(`SELECT count(*)::text FROM events WHERE type = 'worker.lost'`)
 	if int(canceled.Load()) < w.runs*w.canceled/400 || lost == "0" || looks < 10 {

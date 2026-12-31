@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PixlHead/patchbay/core/credentials"
+	"github.com/PixlHead/patchbay/core/definition"
 	runs "github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/testdb"
 )
@@ -39,6 +41,19 @@ func TestPingText(t *testing.T) {
 	got := pingText(runs.Ping{Kind: "run_failed", Workflow: long[:63], Run: long[:36], Step: long[:76], Code: long, Message: long[:300]})
 	if n := len([]rune(got)); n > 2000 {
 		t.Errorf("%d characters", n)
+	}
+}
+
+func TestCatchUpFrom(t *testing.T) {
+	for value, want := range map[string]definition.CatchUp{"": {Max: 10}, "3": {Max: 3}, "none": {}, "unlimited": {Unlimited: true}} {
+		if got, err := catchUpFrom(func(string) string { return value }); err != nil || got != want {
+			t.Errorf("%q: %v, %v", value, got, err)
+		}
+	}
+	// It is looked at before anything else, so that a mistake cannot drop a run.
+	err := run(t.Context(), nil, []string{"serve"}, func(name string) string { return map[string]string{"PATCHBAY_CATCH_UP": "0"}[name] }, nil, &strings.Builder{}, io.Discard)
+	if want := `PATCHBAY_CATCH_UP: "0" must be a whole number above 0, none or unlimited`; err == nil || err.Error() != want {
+		t.Errorf("error %v, want %s", err, want)
 	}
 }
 

@@ -257,7 +257,7 @@ func (m *move) resolver(ctx context.Context, s *scope) (*definition.Resolver, er
 	}
 	facts := definition.Facts{
 		Now: m.row.DbNow.Time, Input: m.row.Input, RunID: m.run.String(), StartedAt: m.row.StartedAt.Time,
-		TriggerID: m.row.TriggerID.String, ScheduledFor: m.row.ScheduledFor.Time, Spent: &m.budget.spent,
+		TriggerID: m.row.TriggerID.String, TriggerType: m.triggerType(), ScheduledFor: m.row.ScheduledFor.Time, Spent: &m.budget.spent,
 	}
 	scopes, err := m.q.EnclosingScopes(ctx, s.id)
 	if err != nil {
@@ -284,6 +284,16 @@ func (m *move) resolver(ctx context.Context, s *scope) (*definition.Resolver, er
 	}
 	s.resolver, s.around, s.read = r, around, map[string]bool{}
 	return r.ForStep(), nil
+}
+
+// triggerType returns nothing for a run that a person started.
+func (m *move) triggerType() string {
+	for _, t := range m.version.workflow.Triggers {
+		if m.row.TriggerID.Valid && t.ID == m.row.TriggerID.String {
+			return t.Type
+		}
+	}
+	return ""
 }
 
 // readSteps reads the steps that the expressions in a value name, for every resolver of the

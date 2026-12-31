@@ -28,9 +28,9 @@ commands:
   cancel <run id>  cancel a run
   serve [--lanes <list>] [--slots <n>]
                    run everything until it is stopped: a worker, the search for steps whose
-                   worker died or whose time is up, the start of runs that wait for others
-                   to end, and the engine's own pings. The lanes
-                   are default and timed, and it takes both unless told otherwise
+                   worker died or whose time is up, the runs of schedules, the start of runs
+                   that wait for others to end, and the engine's own pings. The lanes are
+                   default and timed, and it takes both unless told otherwise
   worker --lanes <list> [--slots <n>]
                    a worker only: carry out the steps of runs until it is stopped. Like
                    serve it runs 10 steps at once unless told otherwise

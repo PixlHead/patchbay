@@ -100,7 +100,7 @@ func (v *env) claim(path string) Attempt {
 
 // claim returns an empty path when there is nothing to do.
 func claim(ctx context.Context, conn Database, worker string) (a Attempt, path string, err error) {
-	c, err := Claim(ctx, conn, worker, []string{"default"})
+	c, err := Claim(ctx, conn, worker, []string{"default", "timed"})
 	if err != nil || c == nil {
 		return Attempt{}, "", err
 	}

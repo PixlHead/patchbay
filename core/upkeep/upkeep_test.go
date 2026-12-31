@@ -172,7 +172,7 @@ func (e *env) upkeep(sender func(context.Context) (Send, error), change func(*ti
 	c.MaxConns, c.ConnConfig.DialFunc = 3, s.dial
 	pool, err := pgxpool.NewWithConfig(e.Context(), c)
 	e.ok(err)
-	u := New(Config{Pool: pool, Nodes: e.Nodes, Sender: sender, Say: func(format string, args ...any) {
+	u := New(Config{Pool: pool, Nodes: e.Nodes, CatchUp: e.CatchUp, Sender: sender, Say: func(format string, args ...any) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.said = append(s.said, fmt.Sprintf(format, args...))

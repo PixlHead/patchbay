@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +55,9 @@ func TestProcesses(t *testing.T) {
 		"three deep":          testThreeDeep,
 		"waits":               testWaits,
 		"a queue":             testQueue,
+		"a schedule":          testSchedule,
+		"a catch-up":          testCatchUp,
+		"the usual catch-up":  testUsualCatchUp,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -622,4 +626,101 @@ func testQueue(s *system) {
 	if got := s.one(`SELECT CASE WHEN string_agg(run_id::text, ',' ORDER BY e.id) = (SELECT string_agg(id::text, ',' ORDER BY created_at) FROM runs) THEN 'yes' ELSE 'no' END FROM events e WHERE type = 'run.succeeded'`); got != "yes" {
 		s.Error("the runs did not come in their order")
 	}
+}
+
+// schedule saves a workflow with a schedule for every minute of these hours, in UTC, and makes a
+// slot the next one.
+func (s *system) schedule(hours string, next time.Time, more object) {
+	s.Helper()
+	flow := workflow(object{"id": "a", "type": "node", "node": "testkit.echo", "with": object{"slot": "${trigger.scheduled_for}", "type": "${trigger.type}"}})
+	trigger := object{"id": "often", "type": "schedule", "cron": "* " + hours + " * * *"}
+	maps.Copy(trigger, more)
+	flow["triggers"] = []object{trigger}
+	b, err := json.Marshal(flow)
+	if err != nil {
+		s.Fatal(err)
+	}
+	s.engine("apply", writeFile(s.T, s.dir, "flow.json", b))
+	if _, err := s.conn.Exec(s.Context(), `UPDATE trigger_state SET next_fire_at = $1`, next); err != nil {
+		s.Fatal(err)
+	}
+}
+
+// Two engines wait for the same slot, in real time. It starts one run, when it comes.
+func testSchedule(s *system) {
+	engines := []*started{s.launch("serve"), s.launch("serve")}
+	s.until("2", `SELECT count(*)::text FROM events WHERE type = 'worker.started'`)
+	slot := time.Now().Add(3 * time.Second).Truncate(time.Second)
+	// The hour is over, so that no other slot follows.
+	s.schedule(strconv.Itoa(slot.UTC().Add(-2*time.Hour).Hour()), slot, nil)
+	s.until("success", `SELECT max(status) FROM runs`)
+	for _, p := range engines {
+		s.stop(p)
+	}
+	if got := s.one(`SELECT count(*) || ' ' || bool_and(scheduled_for = $1 AND started_at >= scheduled_for AND started_at < scheduled_for + interval '10 seconds') FROM runs`, slot); got != "1 true" {
+		s.Errorf("runs, and whether they have the slot and started on time: %s", got)
+	}
+	if got, want := s.one(`SELECT output::text FROM steps`), `{"slot": "`+slot.UTC().Format(time.RFC3339)+`", "type": "schedule"}`; got != want {
+		s.Errorf("the step got %s, want %s", got, want)
+	}
+}
+
+// 300 slots were missed. Both engines are killed twice while they catch up, and still each slot has
+// one run.
+func testCatchUp(s *system) {
+	const slots = 300
+	first := time.Now().UTC().Truncate(time.Hour).Add(-6 * time.Hour)
+	var hours []string
+	for i := range slots / 60 {
+		hours = append(hours, strconv.Itoa(first.Add(time.Duration(i)*time.Hour).Hour()))
+	}
+	s.schedule(strings.Join(hours, ","), first, object{"catch_up": "unlimited"})
+	made := func() int {
+		n, _ := strconv.Atoi(s.one(`SELECT count(*)::text FROM runs`))
+		return n
+	}
+	for _, until := range []int{30, 120} {
+		engines := []*started{s.launch("serve"), s.launch("serve")}
+		for deadline := time.Now().Add(time.Minute); made() < until; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				s.Fatalf("only %d runs were made", made())
+			}
+		}
+		for _, p := range engines {
+			s.kill(p)
+		}
+		if n := made(); n >= slots {
+			s.Fatalf("all %d slots were done before the kill", n)
+		}
+	}
+	s.launch("serve")
+	s.launch("serve")
+	s.until("300 300 success", `SELECT count(*) || ' ' || count(DISTINCT scheduled_for) || ' ' || string_agg(DISTINCT status, ' ') FROM runs`)
+	if got := s.one(`SELECT (min(scheduled_for) = $1 AND max(scheduled_for) = $2)::text FROM runs`, first, first.Add((slots-1)*time.Minute)); got != "true" {
+		s.Error("the runs are for other slots")
+	}
+	if got := s.one(`SELECT (next_fire_at > now())::text || (SELECT count(*) FROM events WHERE type = 'trigger.slots_skipped') FROM trigger_state`); got != "true0" {
+		s.Errorf("the next slot is still to come, and events about skipped ones: %s", got)
+	}
+}
+
+// A schedule that says nothing about it: 10 runs, unless the engine is told otherwise.
+func testUsualCatchUp(s *system) {
+	first := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
+	again := func(when, want string) {
+		s.Helper()
+		p := s.launch("serve")
+		s.until("true", `SELECT (next_fire_at > now())::text FROM trigger_state`)
+		s.stop(p)
+		if got := s.one(`SELECT count(*)::text || (SELECT ' ' || sum((data->>'count')::int) FROM events WHERE type = 'trigger.slots_skipped') FROM runs`); got != want {
+			s.Errorf("%s: runs, and slots skipped: %s, want %s", when, got, want)
+		}
+	}
+	s.schedule(strconv.Itoa(first.Hour()), first.Add(30*time.Minute), nil)
+	again("without the setting", "10 20")
+	// Another hour, and all its 60 slots.
+	s.env = append(s.env, "PATCHBAY_CATCH_UP=2")
+	first = first.Add(-time.Hour)
+	s.schedule(strconv.Itoa(first.Hour()), first, nil)
+	again("with it", "12 78")
 }

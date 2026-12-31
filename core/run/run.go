@@ -45,7 +45,7 @@ func New(nodes *catalog.Catalog) *Engine {
 // version is a definition that runs were started with.
 type version struct {
 	workflow *definition.Workflow
-	err      error // why this build cannot read it. The workflow is empty then
+	err      error // why this build cannot read it. The workflow has no more than a priority then
 	name     string
 }
 
@@ -53,7 +53,7 @@ func readVersion(workflow string, number int32, stored []byte) *version {
 	name := fmt.Sprintf("version %d of workflow %s", number, workflow)
 	w, err := definition.Read(stored)
 	if err != nil {
-		return &version{new(definition.Workflow), err, name}
+		return &version{&definition.Workflow{Priority: new(definition.DefaultPriority)}, err, name}
 	}
 	return &version{w, nil, name}
 }
@@ -146,80 +146,115 @@ func (e *Engine) Start(ctx context.Context, conn Database, workflow string, inpu
 		if err != nil {
 			return Started{}, err
 		}
-		s, err := e.start(ctx, conn, workflow, current.CurrentVersionID, v.workflow, stored, by("operator", operator))
-		if !errors.Is(err, errOtherVersion) {
-			return s, err
+		b := beginning{workflow: workflow, version: current, definition: v.workflow, input: stored, who: by("operator", operator), lane: "default"}
+		var s Started
+		alone := terms{alone: true} // nobody else can see the run yet
+		err = transactOn(ctx, conn, alone, func(q *db.Queries, on terms) (err error) {
+			if err := lockVersion(ctx, q, workflow, current.CurrentVersionID); err != nil {
+				return err
+			}
+			s, _, err = e.create(ctx, q, on, b)
+			return err
+		})
+		switch {
+		case err == nil:
+			return s, nil
+		case !errors.Is(err, errOtherVersion):
+			return Started{}, err
 		}
 	}
 }
 
-// start stores a run, with an input that was checked against this version of the workflow.
-func (e *Engine) start(ctx context.Context, conn Database, workflow string, version pgtype.Int8, w *definition.Workflow, input []byte, who actor) (Started, error) {
-	id := newID()
-	s := Started{ID: id.String()}
-	alone := terms{alone: true} // nobody else can see the run yet
-	err := transactOn(ctx, conn, alone, func(q *db.Queries, on terms) error {
-		if err := q.LockWorkflow(ctx, workflow); err != nil {
-			return err
-		}
-		current, err := findWorkflow(ctx, q, workflow)
-		if err != nil {
-			return err
-		}
-		if current.CurrentVersionID != version {
-			return errOtherVersion
-		}
-		policy, err := currentPolicy(ctx, q)
-		if err != nil {
-			return err
-		}
-		n, err := q.CountRunningRuns(ctx, workflow)
-		if err != nil {
-			return err
-		}
-		s.Status = "running"
-		var why *failure // and the JSON of it
-		var stored []byte
-		// A run that waits has a claim to the next place, so a new one does not overtake it.
-		if c := w.Concurrency; c != nil {
-			s.Limit = c.Limit
-			if n.Running+n.Queued >= int64(c.Limit) {
-				if s.Status = statusAtLimit[c.OnLimit]; s.Status == "failed" {
-					why = &failure{Code: codeConcurrencyLimit, Message: fmt.Sprintf("the limit on runs at once, %d, is reached", c.Limit)}
-					if stored, err = json.Marshal(why); err != nil {
-						return err
-					}
-				}
+// beginning is a run that is about to be stored.
+type beginning struct {
+	workflow   string
+	version    db.GetWorkflowRow    // the current one, as it was when the input was checked
+	definition *definition.Workflow // of this version
+	input      []byte
+	who        actor // who asked for it
+	lane       string
+
+	// For a trigger.
+	trigger string
+	key     string    // there is at most one run with it
+	slot    time.Time // of a schedule
+	broken  *failure  // why the run fails before it begins, or nil
+}
+
+// lockVersion locks a workflow, and gives errOtherVersion if this is not its current version.
+func lockVersion(ctx context.Context, q *db.Queries, workflow string, version pgtype.Int8) error {
+	if err := q.LockWorkflow(ctx, workflow); err != nil {
+		return err
+	}
+	current, err := findWorkflow(ctx, q, workflow)
+	if err == nil && current.CurrentVersionID != version {
+		return errOtherVersion
+	}
+	return err
+}
+
+// create stores a run, and starts it if the limit leaves a place. The transaction must have the
+// workflow locked, with the version of the run as the current one. It returns false if there is a
+// run with the same key already.
+func (e *Engine) create(ctx context.Context, q *db.Queries, on terms, b beginning) (s Started, created bool, err error) {
+	policy, err := currentPolicy(ctx, q)
+	if err != nil {
+		return s, false, err
+	}
+	n, err := q.CountRunningRuns(ctx, b.workflow)
+	if err != nil {
+		return s, false, err
+	}
+	s.Status = "running"
+	why := b.broken
+	// A run that waits has a claim to the next place, so a new one does not overtake it.
+	if c := b.definition.Concurrency; c != nil {
+		s.Limit = c.Limit
+		if why == nil && n.Running+n.Queued >= int64(c.Limit) {
+			if s.Status = statusAtLimit[c.OnLimit]; s.Status == "failed" {
+				why = &failure{Code: codeConcurrencyLimit, Message: fmt.Sprintf("the limit on runs at once, %d, is reached", c.Limit)}
 			}
 		}
-		if _, err := q.CreateRun(ctx, db.CreateRunParams{
-			ID: id, WorkflowID: workflow, VersionID: version.Int64, PolicyVersionID: policy,
-			Status: s.Status, Lane: "default", Priority: int16(*w.Priority), Input: input, Error: stored,
-		}); err != nil {
-			return err
-		}
-		m, err := e.open(ctx, q, id, on)
-		if err != nil {
-			return err
-		}
-		d := data{"workflow_id": workflow, "version": current.Version.Int32, "status": s.Status}
-		if err := m.event(ctx, "run.created", subject{}, who, d); err != nil {
-			return err
-		}
-		switch s.Status {
-		case "queued":
-			return nil
-		case "skipped":
-			return m.event(ctx, "run.skipped", subject{}, theEngine, data{"limit": s.Limit})
-		case "failed":
-			return m.tellEnd(ctx, s.Status, why)
-		}
-		return m.openRun(ctx)
-	})
-	if err != nil {
-		return Started{}, err
 	}
-	return s, nil
+	var stored []byte
+	if why != nil {
+		s.Status = "failed"
+		if stored, err = json.Marshal(why); err != nil {
+			return s, false, err
+		}
+	}
+	id := newID()
+	s.ID = id.String()
+	if _, err := q.CreateRun(ctx, db.CreateRunParams{
+		ID: id, WorkflowID: b.workflow, VersionID: b.version.CurrentVersionID.Int64, PolicyVersionID: policy,
+		Status: s.Status, Lane: b.lane, Priority: int16(*b.definition.Priority), Input: b.input, Error: stored,
+		TriggerID: text(b.trigger), DedupeKey: text(b.key), ScheduledFor: pgtype.Timestamptz{Time: b.slot, Valid: !b.slot.IsZero()},
+	}); errors.Is(err, pgx.ErrNoRows) {
+		return s, false, nil
+	} else if err != nil {
+		return s, false, err
+	}
+	m, err := e.open(ctx, q, id, on)
+	if err != nil {
+		return s, false, err
+	}
+	d := data{"workflow_id": b.workflow, "version": b.version.Version.Int32, "status": s.Status}
+	if !b.slot.IsZero() {
+		d["scheduled_for"] = b.slot.UTC().Format(time.RFC3339)
+	}
+	if err := m.event(ctx, "run.created", subject{}, b.who, d); err != nil {
+		return s, false, err
+	}
+	switch s.Status {
+	case "queued":
+	case "skipped":
+		err = m.event(ctx, "run.skipped", subject{}, theEngine, data{"limit": s.Limit})
+	case "failed":
+		err = m.tellEnd(ctx, s.Status, why)
+	default:
+		err = m.openRun(ctx)
+	}
+	return s, true, err
 }
 
 // findWorkflow reads a workflow that is about to start a run.
