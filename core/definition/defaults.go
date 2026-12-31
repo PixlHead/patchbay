@@ -37,6 +37,14 @@ func (t *Trigger) setDefaults() {
 	} else {
 		or(&t.Method, "POST")
 		or(&t.Respond, "ack")
+		if a := t.Auth; a != nil {
+			switch a.Type {
+			case HMAC:
+				or(&a.Header, signatureHeader)
+			case Bearer:
+				or(&a.Header, BearerHeader)
+			}
+		}
 	}
 }
 

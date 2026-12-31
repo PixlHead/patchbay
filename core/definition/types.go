@@ -85,10 +85,23 @@ type Trigger struct {
 
 // Auth says how a webhook proves who sent it.
 type Auth struct {
-	Type       string `json:"type"` // hmac_sha256, bearer or none
+	Type       string `json:"type"`
 	Credential string `json:"credential"`
 	Header     string `json:"header"`
 }
+
+// Types of Auth.
+const (
+	HMAC   = "hmac_sha256"
+	Bearer = "bearer"
+	NoAuth = "none"
+)
+
+// The headers that Auth reads when it names none.
+const (
+	signatureHeader = "X-Hub-Signature-256"
+	BearerHeader    = "Authorization" // with the word Bearer before the token, however it is written here
+)
 
 // CatchUp says how many missed slots of a schedule are run (D16).
 type CatchUp struct {
