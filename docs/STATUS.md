@@ -1,6 +1,6 @@
 # Status
 
-As of 30 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 31 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
 **Where things stand:** M0 to M4 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too.
 
@@ -31,6 +31,7 @@ As of 30 December 2026. Each session writes its own report in `docs/status/` and
 | M4 | [m4-groundwork.md](status/m4-groundwork.md) | Session 1: the SQL for containers, finding a step by its path, and reading outputs only when they are named |
 | M4 | [m4-switch-wait.md](status/m4-switch-wait.md) | Session 2: `switch`, `wait`, closing what is open inside a container, and the clock |
 | M4 | [m4-foreach-loop.md](status/m4-foreach-loop.md) | Session 3: `foreach`, `loop`, the limits on one transaction, and M4's whole "Done when" list |
+| M5 | [m5-design.md](status/m5-design.md) | The design of triggers, and a patch for the SQL. Both approved |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
@@ -40,7 +41,7 @@ As of 30 December 2026. Each session writes its own report in `docs/status/` and
 - **`TestAReaperBetweenTwoReports`, at `5605d04`: the engine.** Two workers that report on steps the reaper has just taken could keep it from the run until their retries were used up. The random pause from session 3 of M4 helped only if both workers paused at the same moment. With a second between them, the reaper waited 23 seconds, 4 times out of 4. Now a report that was stopped to end a deadlock asks for the run alone the next time. It waits in line and holds nothing, so each worker loses once at most. The test now has that second between them.
 - **`TestStormOfAllTypes`: a time limit that was too short.** It had 50 seconds, and did not end in time when three suites ran at once. It has 3 minutes now.
 
-**Next:** M5, triggers. It is no design gate, but it begins with a design note, because the spec leaves some points open. M8, the HTTP API, could also start: it begins with a design note too.
+**Next:** session 1 of the build of M5: the limit on runs at once, and the patch for `spec/`, which is approved and not applied yet. [The design](design/m5-triggers.md#the-sessions) has all three sessions. M8, the HTTP API, could also start: it begins with a design note.
 
 **Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 
@@ -48,4 +49,4 @@ As of 30 December 2026. Each session writes its own report in `docs/status/` and
 
 **Review of session 2 of M3:** [2026-12-27-m3-session-2.md](reviews/2026-12-27-m3-session-2.md). Four findings, all fixed. The owner has also decided that a failed run names the step that caused the failure, and that is built.
 
-**Review and stress test of everything so far:** [2026-12-28.md](reviews/2026-12-28.md). Three new errors, and all need unusual input. Number 1 (one run can stop the reaper) is fixed. Number 2 (no limit on error messages) is fixed in session 3. Number 3 (the limit on work does not cover the input schema) is open and matters more from M5 on.
+**Review and stress test of everything so far:** [2026-12-28.md](reviews/2026-12-28.md). Three new errors, and all need unusual input. Number 1 (one run can stop the reaper) is fixed. Number 2 (no limit on error messages) is fixed in session 3. Number 3 (the limit on work does not cover the input schema) is open. It is worse than reported, because ordinary schemas are enough, and [the design of M5](design/m5-triggers.md#finding-3-the-check-of-the-input) has a fix.
