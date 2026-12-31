@@ -24,6 +24,7 @@ const (
 	RuleWait        = "wait"
 	RuleJSONSchema  = "json-schema"
 	RuleRoute       = "route"
+	RuleWebhook     = "webhook"
 	RuleStorable    = "storable"
 )
 

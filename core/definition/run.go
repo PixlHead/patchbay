@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/PixlHead/patchbay/core/internal/schemas"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -29,7 +32,11 @@ const inputPath = "input"
 // RunInput gives the input that a run is stored with: the defaults of the top-level fields
 // filled in, and the result checked against the workflow's schema for it. An input that is
 // wrong gives an error of type Problems. So does one whose check would take too much work.
-func (w *Workflow) RunInput(b []byte) ([]byte, error) {
+func (w *Workflow) RunInput(b []byte) ([]byte, error) { return w.WebhookInput(Trigger{}, b) }
+
+// WebhookInput gives the input of a run that a webhook starts, in the same way. A field of the
+// trigger's own input wins over the same field of the call.
+func (w *Workflow) WebhookInput(t Trigger, b []byte) ([]byte, error) {
 	var doc any
 	if err := schemas.Decode(b, &doc); err != nil {
 		p := decodeProblem(b, nil, err)
@@ -40,7 +47,31 @@ func (w *Workflow) RunInput(b []byte) ([]byte, error) {
 	if !ok {
 		return nil, Problems{{Path: inputPath, Rule: RuleSchema, Message: "must be a JSON object"}}
 	}
+	maps.Copy(input, t.Input)
 	return w.runInput(input)
+}
+
+// QueryInput writes the query of a call without a body as JSON, with every value as a text. A
+// name may not come twice, as in a body. An error is of type Problems.
+func QueryInput(query string) ([]byte, error) {
+	wrong := func(format string, args ...any) ([]byte, error) {
+		return nil, Problems{{Path: inputPath, Rule: RuleSchema, Message: "the query " + fmt.Sprintf(format, args...)}}
+	}
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return wrong("cannot be read: %v", err)
+	}
+	input := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		if len(values[name]) > 1 {
+			return wrong("has %q more than once", name)
+		}
+		input[name] = values[name][0]
+		if !utf8.ValidString(name) || !utf8.ValidString(input[name]) {
+			return wrong("has a text that is not UTF-8: %q", name)
+		}
+	}
+	return json.Marshal(input)
 }
 
 // TriggerInput gives the input of a run that a schedule starts, in the same way.

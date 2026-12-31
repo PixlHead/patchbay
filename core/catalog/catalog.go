@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/PixlHead/patchbay/core/internal/schemas"
 	"github.com/PixlHead/patchbay/sdk"
@@ -59,7 +60,8 @@ func (c *Catalog) Nodes() []Node {
 	return all
 }
 
-// CredentialType finds a type of credential by its reference, such as ssh.key.
+// CredentialType finds a type of credential by its reference, such as ssh.key. WebhookSecret is
+// always there.
 func (c *Catalog) CredentialType(ref string) (CredentialType, bool) {
 	t, ok := c.types[ref]
 	return t, ok
@@ -71,10 +73,26 @@ func (c *Catalog) Modules() map[string]string { return c.modules }
 // reserved is kept for secrets that belong to no node.
 const reserved = "engine"
 
+// WebhookSecret is the engine's own type of credential. It says who may call a webhook.
+const WebhookSecret = reserved + ".webhook_secret"
+
+// webhookSecret refuses space at either end. A header cannot carry it, and a newline that slipped
+// in from a file would make every signature look wrong.
+var webhookSecret = sync.OnceValue(func() CredentialType {
+	schema, err := schemas.Compile(map[string]any{
+		"type": "object", "required": []any{"secret"},
+		"properties": map[string]any{"secret": map[string]any{"type": "string", "minLength": 16, "pattern": `^\S[\s\S]*\S$`}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return CredentialType{Ref: WebhookSecret, Fields: []string{"secret"}, Schema: schema}
+})
+
 // New checks the modules and makes a catalog of them. The error lists everything that is
 // wrong, one line each, with the module and the node.
 func New(modules ...sdk.Module) (*Catalog, error) {
-	c := &Catalog{nodes: map[string]Node{}, modules: map[string]string{}, types: map[string]CredentialType{}}
+	c := &Catalog{nodes: map[string]Node{}, modules: map[string]string{}, types: map[string]CredentialType{WebhookSecret: webhookSecret()}}
 	var faults []error
 	for i, m := range modules {
 		name, found := c.add(m)

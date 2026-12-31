@@ -55,7 +55,7 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | --- | --- |
 | `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
 | `engine cancel <run id>` | Cancels the run, also one that waits for its turn. A step that is running stops at its worker's next heartbeat, within 5 seconds |
-| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts the runs of schedules and those that wait for their turn, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
+| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts the runs of schedules and those that wait for their turn, sends the engine's own pings, and receives [webhooks](#webhooks) if it has an address for them. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
 They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no schedule starts a run, no `wait` ends and no `loop` goes on after its `delay`.
@@ -109,6 +109,49 @@ The other slots are named in the event log, as `trigger.slots_skipped`.
 - **With a `concurrency` of 1 and `on_limit: skip`,** the oldest slot that is caught up runs and the others are skipped. `catch_up: 1` runs the newest one instead.
 - **A workflow that cannot run yet,** because it uses `agent`, `approval` or `require_approval`, gives a failed run and a ping for each slot. Set `enabled` to `false` on its trigger until then. This is also true of the disk-cleanup example.
 
+### Webhooks
+
+```json
+"triggers": [{"id": "alert", "type": "webhook", "path": "/disk-alert", "auth": {"type": "bearer", "credential": "alert_secret"}, "dedupe_header": "X-Delivery-Id"}]
+```
+
+`engine serve` receives them if `PATCHBAY_LISTEN` has an address. Every path begins with `/webhooks`:
+
+```bash
+(umask 077 && jq -n --arg secret "$(openssl rand -hex 32)" '{$secret}' > secret.json) && < secret.json engine credentials add alert_secret --type engine.webhook_secret
+```
+
+```bash
+PATCHBAY_LISTEN=127.0.0.1:8080 engine serve
+```
+
+```bash
+curl http://127.0.0.1:8080/webhooks/disk-alert -H "Authorization: Bearer $(jq -r .secret secret.json)" -H "X-Delivery-Id: 1" -d '{"host": "app-1.internal"}'
+```
+
+**It speaks HTTP only.** Put a proxy with TLS in front before anyone else can reach it. There is no limit on calls per minute either: that is for the proxy, or for the workflow's `concurrency`.
+
+| `auth` | Who may call |
+| --- | --- |
+| `bearer` | Whoever sends the secret in `Authorization`, after the word `Bearer`. If `header` names another header, the secret stands there alone |
+| `hmac_sha256` | Whoever signs the body with the secret: the HMAC-SHA256 in hex in `X-Hub-Signature-256`, or in the header that `header` names. GitHub does it this way. Not for `GET`, which has no body |
+| `none` | Anyone who reaches the address |
+
+- **The input** is the body, a JSON object of up to 1 MiB. For a `GET` it is the query, with every value as a text. The trigger's own `input` wins over both.
+- **`dedupe_header`** names the header with the sender's delivery id. An id that comes again starts no second run. A call without one is refused.
+- **`respond: wait`** answers with the run's output. After 30 seconds it answers as usual, and the run goes on.
+
+| Answer | When |
+| --- | --- |
+| 202 with `run` and `status` | The run is stored. It can also be `queued`, `skipped` or `failed` because of the limit on runs at once |
+| 200 with `run` and `status` | This delivery id has a run already |
+| 200 with the output, 500 with `run`, `status` and `error` | `wait`: the run has succeeded, or it has failed or was cancelled |
+| 400, 401, 413 | The input or the delivery id is wrong, the token or the signature is, or the body is too large |
+| 404 | There is no such webhook, or it is switched off |
+| 503 | More than 50 calls at once, or a fault on our side, such as a missing credential. `engine serve` prints which |
+
+Refused calls are in the event log as `webhook.rejected`, with the reason and a count: at most one event a minute from each `engine serve` for each trigger and reason. Nothing from the call itself is kept.
+
 ### The input of a run
 
 The input of a run is checked before the run is stored. A number in it can have 400 characters and must fit in 64 bits. The check may do a limited amount of work, which is enough for 1 MiB of ordinary data. An input that needs more is refused with `checking it takes too much work`.
@@ -148,13 +191,13 @@ They need the settings that `apply` needs, and all but `delete` need `PATCHBAY_C
 jq -n --rawfile private_key ~/.ssh/ops --rawfile known_hosts hosts '{$private_key, $known_hosts}' | engine credentials add ops_ssh --type ssh.key
 ```
 
-The credential types come with the nodes: `ssh.key` and `discord.webhook`. A value with a field that its type does not list, or with anything but strings, is refused.
+The credential types come with the nodes: `ssh.key` and `discord.webhook`. The engine has one of its own, `engine.webhook_secret`, for [webhooks](#webhooks). Its field `secret` needs at least 16 characters, without a space or a new line at either end. A value with a field that its type does not list, or with anything but strings, is refused.
 
 To change the key, put a new line above the old one, restart every `serve` and `worker`, run `rotate --key`, and then delete the old line. They read the file only when they start, and fail the steps whose credentials need a key they do not have.
 
 ### Settings
 
-The Makefile gives each of these but the last three a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last four a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -168,6 +211,7 @@ The Makefile gives each of these but the last three a default for development. T
 | `PATCHBAY_CREDENTIAL_KEY_FILE` | | The file with the keys that encrypt the credentials |
 | `PATCHBAY_PING_CREDENTIAL` | | The credential of the type `discord.webhook` that `engine serve` sends its pings to. It can be left out |
 | `PATCHBAY_CATCH_UP` | | How many missed slots `engine serve` runs for a schedule without `catch_up`: a number, `none` or `unlimited`. 10 if it is left out. Give every `engine serve` the same |
+| `PATCHBAY_LISTEN` | | Where `engine serve` receives webhooks, such as `127.0.0.1:8080`. Without it, nowhere |
 
 ### Several sessions side by side
 

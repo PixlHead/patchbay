@@ -56,7 +56,7 @@ func ListSchedules(ctx context.Context, conn Database, most int32) (list []DueSc
 func (e *Engine) Fire(ctx context.Context, conn Database, due DueSchedule, usual definition.CatchUp) (bool, error) {
 	for {
 		fired, err := e.fire(ctx, conn, due, usual)
-		if !errors.Is(err, errOtherVersion) {
+		if !errors.Is(err, ErrOtherVersion) {
 			return fired && err == nil, err
 		}
 	}
@@ -76,11 +76,9 @@ func (e *Engine) fire(ctx context.Context, conn Database, due DueSchedule, usual
 		return false, err
 	}
 	v := readVersion(due.Workflow, current.Version.Int32, current.Definition)
-	triggers := v.workflow.Triggers
-	if v.err != nil { // but maybe only the steps are the trouble
-		if triggers, err = definition.TriggersOf(current.Definition); err != nil {
-			return false, errors.New(v.unreadable())
-		}
+	triggers, err := v.triggers(current.Definition)
+	if err != nil {
+		return false, err
 	}
 	i := slices.IndexFunc(triggers, func(t definition.Trigger) bool { return t.ID == due.Trigger && t.Type == definition.Schedule })
 	if i < 0 { // a save has removed it since
@@ -137,6 +135,18 @@ func (e *Engine) fire(ctx context.Context, conn Database, due DueSchedule, usual
 		return q.AdvanceSchedule(ctx, db.AdvanceScheduleParams{WorkflowID: due.Workflow, TriggerID: t.ID, NextFireAt: instant(p.next), LastFireAt: last})
 	})
 	return fired, err
+}
+
+// triggers returns those of a version, which stored is, also if this build cannot read its steps.
+func (v *version) triggers(stored []byte) ([]definition.Trigger, error) {
+	if v.err == nil {
+		return v.workflow.Triggers, nil
+	}
+	triggers, err := definition.TriggersOf(stored)
+	if err != nil {
+		return nil, &Refused{[]string{v.unreadable()}}
+	}
+	return triggers, nil
 }
 
 // scheduledInput gives what a schedule starts a run with. If that cannot work, there is a run all

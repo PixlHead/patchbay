@@ -448,3 +448,57 @@ func TestStoredValueNoLongerFits(t *testing.T) {
 	badCredential(t, "a field was added", read(two, "small"), `the credential "small" `+start+`the field "b" is missing`)
 	badCredential(t, "a field was removed", read(one, "large"), `the credential "large" `+start+`it has a field that the type m.key does not list. The type has: a`)
 }
+
+// The secret of a webhook has a type of its own, which every build has.
+func TestWebhookSecret(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	secret := rand.Text()
+	add := func(name, value string) error {
+		_, err := e.store.Add(ctx, name, catalog.WebhookSecret, fmt.Appendf(nil, `{"secret": %q}`, value))
+		return err
+	}
+	if err := add("hook", secret); err != nil {
+		t.Fatal(err)
+	}
+	got, filter, err := e.store.WebhookSecret(ctx, "hook")
+	if err != nil || got.Reveal() != secret || filter.Text("a "+secret) != "a [secret]" {
+		t.Errorf("got another secret, or %v", err)
+	}
+	next := rand.Text()
+	must[Credential](t)(e.store.Rotate(ctx, "hook", fmt.Appendf(nil, `{"secret": %q}`, next)))
+	if got, _, err := e.store.WebhookSecret(ctx, "hook"); err != nil || got.Reveal() != next {
+		t.Errorf("after rotate: another secret, or %v", err)
+	}
+
+	if err := add("just_enough", "sixteen letters!"); err != nil {
+		t.Error(err)
+	}
+	const refused = `the value was not accepted: the field "secret" breaks the rule "%s" of the type engine.webhook_secret`
+	for value, rule := range map[string]string{
+		"fifteen letters": "minLength", secret + "\n": "pattern", " " + secret: "pattern",
+	} {
+		if err := add("bad", value); err == nil || err.Error() != fmt.Sprintf(refused, rule) {
+			t.Errorf("%d characters: %v, want the rule %s", len(value), err, rule)
+		}
+	}
+	_, err = e.store.Add(ctx, "bad", catalog.WebhookSecret, []byte(`{}`))
+	if want := `the value was not accepted: the field "secret" is missing`; err == nil || err.Error() != want {
+		t.Errorf("no secret: %v", err)
+	}
+
+	must[Credential](t)(e.store.Add(ctx, "ops", "discord.webhook", hook(rand.Text())))
+	_, _, err = e.store.WebhookSecret(ctx, "none")
+	badCredential(t, "missing", err, `there is no credential "none"`)
+	_, _, err = e.store.WebhookSecret(ctx, "ops")
+	badCredential(t, "the wrong type", err, `the credential "ops" has the type discord.webhook, and a webhook takes engine.webhook_secret`)
+	_, _, err = e.with("k1 "+newKey()).WebhookSecret(ctx, "hook")
+	badCredential(t, "another key", err, `the credential "hook": it cannot be decrypted: the stored row was changed, or the key "k1" is another one now`)
+
+	e.conn.Close(ctx)
+	if _, _, err := e.store.WebhookSecret(ctx, "hook"); err == nil {
+		t.Error("read it without a database")
+	} else if _, ours := errors.AsType[*sdk.Error](err); ours {
+		t.Errorf("without a database the credential is to blame: %v", err)
+	}
+}

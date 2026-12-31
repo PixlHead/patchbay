@@ -41,6 +41,10 @@ func TestNoModules(t *testing.T) {
 	if err != nil || len(c.Nodes()) != 0 || len(c.Modules()) != 0 {
 		t.Errorf("%+v, %v", c, err)
 	}
+	// The engine's own type of credential needs no module.
+	if own, ok := c.CredentialType("engine.webhook_secret"); !ok || !slices.Equal(own.Fields, []string{"secret"}) {
+		t.Errorf("the secret of webhooks: %+v, %v", own, ok)
+	}
 }
 
 // The catalog keeps the function of each node, not only its manifest.
