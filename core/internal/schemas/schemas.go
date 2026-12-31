@@ -8,6 +8,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	neturl "net/url"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/PixlHead/patchbay/spec"
@@ -67,14 +70,45 @@ func Decode(b []byte, v any) error {
 // Compile checks a schema against draft 2020-12 and gets it ready for use. The
 // schema can refer to its own parts only, never to a file or an address.
 func Compile(doc map[string]any) (*jsonschema.Schema, error) {
+	s, _, err := CompileParts(doc)
+	return s, err
+}
+
+// CompileParts also returns the parts with a $dynamicAnchor. A $dynamicRef can lead to one of
+// them even if nothing else in the compiled schema does.
+func CompileParts(doc map[string]any) (whole *jsonschema.Schema, anchored []*jsonschema.Schema, err error) {
 	c := jsonschema.NewCompiler()
 	c.DefaultDraft(jsonschema.Draft2020)
 	c.UseLoader(noLoader{})
 	const url = base + "schema.json"
 	if err := c.AddResource(url, doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return c.Compile(url)
+	if whole, err = c.Compile(url); err != nil {
+		return nil, nil, err
+	}
+	var walk func(v any, at string)
+	walk = func(v any, at string) {
+		switch v := v.(type) {
+		case map[string]any:
+			if _, ok := v["$dynamicAnchor"].(string); ok {
+				// The compiler knows each such part by now and returns the one it has. An error
+				// means that this is no part of the schema, but for example a default.
+				if part, err := c.Compile(url + "#" + at); err == nil {
+					anchored = append(anchored, part)
+				}
+			}
+			for name, x := range v {
+				walk(x, at+"/"+neturl.PathEscape(strings.NewReplacer("~", "~0", "/", "~1").Replace(name)))
+			}
+		case []any:
+			for i, x := range v {
+				walk(x, at+"/"+strconv.Itoa(i))
+			}
+		}
+	}
+	walk(doc, "")
+	return whole, anchored, nil
 }
 
 type noLoader struct{}
