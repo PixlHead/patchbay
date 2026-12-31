@@ -171,31 +171,69 @@ func (s *Store) Read(ctx context.Context, node catalog.Node, names map[string]st
 		bad := func(format string, args ...any) error {
 			return sdk.Fail("bad_credential", "the credential %q for the slot %q: %s", name, slot, fmt.Sprintf(format, args...))
 		}
-		row, err := db.New(s.Conn).GetCredential(ctx, name)
+		row, err := s.get(ctx, name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, bad("it does not exist")
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("read the credential %q: %w", name, err)
+			return nil, nil, err
 		}
 		want := node.CredentialType(slot)
 		if row.Type != want {
 			return nil, nil, bad("it has the type %s, and the slot takes %s", row.Type, want)
 		}
-		plain, err := s.Keys.open(row.Name, row.Type, row.KeyID, row.Ciphertext)
+		plain, fields, err := s.decode(row)
 		if err != nil {
 			return nil, nil, bad("%v", err)
-		}
-		// Again, because the module may have changed since the value was stored.
-		t, _ := s.Nodes.CredentialType(want)
-		fields, err := check(t, plain)
-		if err != nil {
-			return nil, nil, bad("the stored value does not fit the type any more: %v", err)
 		}
 		slots[slot] = plain
 		values = slices.AppendSeq(values, maps.Values(fields))
 	}
 	return slots, newFilter(values), nil
+}
+
+// WebhookSecret returns the secret of a webhook, and the filter for what the caller sent. Its
+// errors are like those of Read. Read it again for each call.
+func (s *Store) WebhookSecret(ctx context.Context, name string) (secret sdk.Secret, filter *Filter, err error) {
+	bad := func(err error) error { return sdk.Fail("bad_credential", "%w", err) }
+	row, err := s.get(ctx, name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return secret, nil, bad(missing(name))
+	}
+	if err != nil {
+		return secret, nil, err
+	}
+	if row.Type != catalog.WebhookSecret {
+		return secret, nil, bad(fmt.Errorf("the credential %q has the type %s, and a webhook takes %s", name, row.Type, catalog.WebhookSecret))
+	}
+	_, fields, err := s.decode(row)
+	if err != nil {
+		return secret, nil, bad(fmt.Errorf("the credential %q: %w", name, err))
+	}
+	if err := secret.UnmarshalText([]byte(fields["secret"])); err != nil {
+		return secret, nil, err
+	}
+	return secret, newFilter([]string{fields["secret"]}), nil
+}
+
+func (s *Store) get(ctx context.Context, name string) (db.GetCredentialRow, error) {
+	row, err := db.New(s.Conn).GetCredential(ctx, name)
+	if err != nil {
+		err = fmt.Errorf("read the credential %q: %w", name, err)
+	}
+	return row, err
+}
+
+// decode decrypts a stored value and checks it again, because its type may have changed since.
+func (s *Store) decode(row db.GetCredentialRow) (plain []byte, fields map[string]string, err error) {
+	if plain, err = s.Keys.open(row.Name, row.Type, row.KeyID, row.Ciphertext); err != nil {
+		return nil, nil, err
+	}
+	t, _ := s.Nodes.CredentialType(row.Type)
+	if fields, err = check(t, plain); err != nil {
+		return nil, nil, fmt.Errorf("the stored value does not fit the type any more: %w", err)
+	}
+	return plain, fields, nil
 }
 
 // encode checks a value and returns what to encrypt, and the fields that are too short.
