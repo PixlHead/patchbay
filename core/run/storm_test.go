@@ -132,7 +132,8 @@ func TestStormOfLimits(t *testing.T) {
 			FROM events e JOIN runs r ON r.id = e.run_id WHERE e.type LIKE 'run.%' AND r.started_at IS NOT NULL) t WHERE running > 2`,
 		"runs whose events disagree on how they began": `SELECT count(*) FROM runs r WHERE (started_at IS NOT NULL) <> EXISTS (
 			SELECT 1 FROM events e WHERE e.run_id = r.id AND (e.type = 'run.started' OR e.type = 'run.created' AND e.data->>'status' = 'running'))`,
-		"runs that never started and have a scope": `SELECT count(*) FROM runs r WHERE started_at IS NULL AND EXISTS (SELECT 1 FROM scopes s WHERE s.run_id = r.id)`,
+		"slots that a clock wanted to handle again": `SELECT count(*) FROM events WHERE type = 'trigger.slots_skipped'`,
+		"runs that never started and have a scope":  `SELECT count(*) FROM runs r WHERE started_at IS NULL AND EXISTS (SELECT 1 FROM scopes s WHERE s.run_id = r.id)`,
 	})
 	sawAll(v, map[string]string{
 		"runs that succeeded":              `SELECT count(*) FROM runs WHERE status = 'success'`,

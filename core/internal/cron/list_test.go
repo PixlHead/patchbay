@@ -31,10 +31,24 @@ func TestListsAgreeWithNext(t *testing.T) {
 					}
 					all, at = append(all, next), next
 				}
+				zone, err := time.LoadLocation(tc.zone)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, change := from.In(zone).ZoneBounds()
 				random := rand.New(rand.NewPCG(1, 2))
-				for range 60 {
-					after := from.Add(time.Duration(random.IntN(96*60)) * time.Minute)
-					until := after.Add(time.Duration(random.IntN(int(end.Sub(after)/time.Minute)+1)) * time.Minute)
+				// Half of the moments are close to the change of the clocks, where it is difficult.
+				moment := func() time.Time {
+					if random.IntN(2) == 0 && !change.IsZero() && change.Before(end) {
+						return change.Add(time.Duration(random.IntN(240)-120) * 30 * time.Second)
+					}
+					return from.Add(time.Duration(random.IntN(96*60)) * time.Minute)
+				}
+				for range 400 {
+					after, until := moment(), moment()
+					if until.Before(after) {
+						after, until = until, after
+					}
 					want := slices.DeleteFunc(slices.Clone(all), func(s time.Time) bool { return !s.After(after) || s.After(until) })
 					most := 1 + random.IntN(len(want)+2)
 					first, err := First(line, tc.zone, after, until, most)

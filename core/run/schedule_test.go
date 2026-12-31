@@ -192,6 +192,8 @@ func TestPlanSlots(t *testing.T) {
 		{"none, only the newest is on time", "*/5 * * * *", day("10:00:00"), day("10:10:30"), definition.CatchUp{}, 2, "10:10", "10:15", "10:05"},
 		{"1, however late", "0 * * * *", day("10:00:00"), day("10:59:00"), definition.CatchUp{Max: 1}, 0, "10:00", "11:00", ""},
 		{"1 of 3", "0 * * * *", day("08:00:00"), day("10:59:00"), definition.CatchUp{Max: 1}, 2, "10:00", "11:00", "09:00"},
+		{"one more than are run", "* * * * *", day("10:00:00"), day("10:02:30"), definition.CatchUp{Max: 2}, 1, "10:01", "10:02", "10:00"},
+		{"as many as are run", "* * * * *", day("10:00:00"), day("10:02:30"), definition.CatchUp{Max: 3}, 0, "10:00", "10:01", ""},
 		{"the first of all", "* * * * *", day("08:00:00"), day("10:59:00"), unlimited, 0, "08:00", "08:01", ""},
 		{"as many as one transaction skips", "* * * * *", day("00:00:00"), day("16:49:00"), definition.CatchUp{Max: 10}, 1000, "16:40", "16:41", "16:39"},
 		{"one more", "* * * * *", day("00:00:00"), day("16:50:00"), definition.CatchUp{Max: 10}, 1000, "", "16:40", "16:39"},
@@ -334,7 +336,7 @@ func TestSlotThatCannotStart(t *testing.T) {
 			"cannot_start", "a: require_approval: this version of the engine cannot ask for approval", `{}`},
 		"this build cannot read it": {schedule(line) + `"steps": 5`, "cannot_start", "version 2 of workflow flow cannot be read by this build of the engine: ", `{}`},
 		// It never starts, so it needs no place.
-		"with a limit": {`"concurrency": {"limit": 1, "on_limit": "skip"}, ` + needsHost + schedule(line) + steps(node("a", "")), "bad_input", `input: schema: "host" is missing`, `{}`},
+		"with a limit": {`"concurrency": {"limit": 1, "on_limit": "fail"}, ` + needsHost + schedule(line) + steps(node("a", "")), "bad_input", `input: schema: "host" is missing`, `{}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newEnv(t)
@@ -445,6 +447,32 @@ func TestAClockThatIsLate(t *testing.T) {
 	}
 	if got := v.one(`SELECT (next_fire_at > now())::text FROM trigger_state`); got != "true" {
 		t.Error("the slot is still due")
+	}
+}
+
+// The same when more slots are due, so the schedule still is. What the late clock has planned is
+// for a slot that is handled, and would set the schedule back.
+func TestAClockThatIsLateForOneOfManySlots(t *testing.T) {
+	v := newEnv(t)
+	line, last := hourly()
+	v.save("flow", schedule(line)+steps(node("a", "")))
+	v.dueAt(last.Add(-2 * time.Hour))
+	seen, err := ListSchedules(t.Context(), v.conn, 10)
+	v.ok(err)
+	for i, want := range []bool{true, false} {
+		if fired, err := v.e.Fire(t.Context(), v.conn, seen[0], definition.DefaultCatchUp); fired != want || err != nil {
+			t.Errorf("clock %d: %v, %v", i+1, fired, err)
+		}
+	}
+	v.tick(definition.DefaultCatchUp)
+	if fired, err := v.e.Fire(t.Context(), v.conn, seen[0], definition.DefaultCatchUp); fired || err != nil {
+		t.Errorf("a clock that is two slots late: %v, %v", fired, err)
+	}
+	if got := v.one(`SELECT (next_fire_at = $1)::text FROM trigger_state`, last); got != "true" {
+		t.Error("the schedule does not go on with the third slot")
+	}
+	if got := v.one(`SELECT count(*) || ' ' || (SELECT count(*) FROM events WHERE type = 'trigger.slots_skipped') FROM runs`); got != "2 0" {
+		t.Errorf("runs, and events about skipped slots: %s", got)
 	}
 }
 
