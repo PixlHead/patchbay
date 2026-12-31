@@ -33,7 +33,12 @@ func Load(b []byte, nodes *catalog.Catalog) (*Workflow, error) {
 		return nil, problems
 	}
 	w.setDefaults()
-	if problems = append(problems, checkRules(w, nodes)...); len(problems) > 0 {
+	for _, p := range checkRules(w, nodes) {
+		if p.Rule != RuleStorable || !slices.Contains(problems, p) { // the input of a schedule is looked at twice
+			problems = append(problems, p)
+		}
+	}
+	if len(problems) > 0 {
 		return nil, problems
 	}
 	return w, nil

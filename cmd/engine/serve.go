@@ -11,6 +11,7 @@ import (
 
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/credentials"
+	"github.com/PixlHead/patchbay/core/definition"
 	runs "github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/upkeep"
@@ -21,14 +22,34 @@ import (
 // pingVariable names the credential of the type discord.webhook that the pings go to.
 const pingVariable = "PATCHBAY_PING_CREDENTIAL"
 
+// catchUpVariable says how many missed slots are run for a schedule that has no catch_up.
+const catchUpVariable = "PATCHBAY_CATCH_UP"
+
+// catchUpFrom reads it (D16).
+func catchUpFrom(getenv func(string) string) (definition.CatchUp, error) {
+	value := getenv(catchUpVariable)
+	if value == "" {
+		return definition.DefaultCatchUp, nil
+	}
+	c, err := definition.ParseCatchUp(value)
+	if err != nil {
+		return c, fmt.Errorf("%s: %w", catchUpVariable, err)
+	}
+	return c, nil
+}
+
 // runServe is a worker and the upkeep, until ctx ends.
 func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
+	catchUp, err := catchUpFrom(getenv)
+	if err != nil {
+		return err
+	}
 	p, err := newProcess(ctx, modules, args, strings.Join(lanes, ","), getenv, out)
 	if err != nil {
 		return err
 	}
 	defer p.pool.Close()
-	c := upkeep.Config{Pool: p.pool, Nodes: p.nodes, Say: p.say}
+	c := upkeep.Config{Pool: p.pool, Nodes: p.nodes, CatchUp: catchUp, Say: p.say}
 	if name := getenv(pingVariable); name != "" {
 		c.Sender = pingSender(&credentials.Store{Conn: p.pool, Nodes: p.nodes, Keys: p.keys}, p.nodes, name)
 	} else {

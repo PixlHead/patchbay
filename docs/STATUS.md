@@ -2,7 +2,7 @@
 
 As of 31 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0 to M4 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too. Session 1 of M5 is done as well: a workflow can limit how many of its runs there are at once.
+**Where things stand:** M0 to M4 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too. Sessions 1 and 2 of M5 are done as well: a workflow can limit how many of its runs there are at once, and schedules start runs by themselves.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -33,6 +33,7 @@ As of 31 December 2026. Each session writes its own report in `docs/status/` and
 | M4 | [m4-foreach-loop.md](status/m4-foreach-loop.md) | Session 3: `foreach`, `loop`, the limits on one transaction, and M4's whole "Done when" list |
 | M5 | [m5-design.md](status/m5-design.md) | The design of triggers, and a patch for the SQL. Both approved |
 | M5 | [m5-limit.md](status/m5-limit.md) | Session 1: the SQL for triggers, the limit on runs at once with its queue, and the limit on checking an input |
+| M5 | [m5-schedules.md](status/m5-schedules.md) | Session 2: schedules, catching up missed slots, and the check of a schedule's input on saving |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
@@ -42,7 +43,7 @@ As of 31 December 2026. Each session writes its own report in `docs/status/` and
 - **`TestAReaperBetweenTwoReports`, at `5605d04`: the engine.** Two workers that report on steps the reaper has just taken could keep it from the run until their retries were used up. The random pause from session 3 of M4 helped only if both workers paused at the same moment. With a second between them, the reaper waited 23 seconds, 4 times out of 4. Now a report that was stopped to end a deadlock asks for the run alone the next time. It waits in line and holds nothing, so each worker loses once at most. The test now has that second between them.
 - **`TestStormOfAllTypes`: a time limit that was too short.** It had 50 seconds, and did not end in time when three suites ran at once. It has 3 minutes now.
 
-**Next:** session 2 of the build of M5: schedules. [The design](design/m5-triggers.md#the-sessions) has all three sessions. M8, the HTTP API, could also start: it begins with a design note.
+**Next:** session 3 of the build of M5: webhooks, and then M5's whole "Done when" list. [The design](design/m5-triggers.md#the-sessions) has all three sessions. M8, the HTTP API, could also start: it begins with a design note.
 
 **Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 

@@ -1,9 +1,9 @@
 // Package upkeep is what "engine serve" does besides carrying out steps, as
 // docs/design/m3-running.md and m4-containers.md describe: it finds the steps of workers that
 // died and those past their time limit, sends the engine's own pings, and is the clock for
-// timers and for the time limits of containers. It also starts runs that wait for a place, if
-// whoever made that place did not. docs/design/m5-triggers.md has the reasons. Any number of
-// processes can do so at once.
+// timers and for the time limits of containers. It also starts the runs of schedules, and runs
+// that wait for a place, if whoever made that place did not. docs/design/m5-triggers.md has the
+// reasons. Any number of processes can do so at once.
 package upkeep
 
 import (
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PixlHead/patchbay/core/catalog"
+	"github.com/PixlHead/patchbay/core/definition"
 	"github.com/PixlHead/patchbay/core/internal/db"
 	"github.com/PixlHead/patchbay/core/run"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,6 +32,9 @@ type Config struct {
 	// credential is used from then on. While it returns an error the pings wait, and none of
 	// their attempts is used up. They also wait when there is no Sender.
 	Sender func(context.Context) (Send, error)
+
+	// CatchUp is how many missed slots are run for a schedule that does not say so itself.
+	CatchUp definition.CatchUp
 
 	// Say takes one line at a time for the operator, from any goroutine.
 	Say func(format string, args ...any)
@@ -75,49 +79,63 @@ func (u *Upkeep) Run(ctx context.Context) {
 	var all sync.WaitGroup
 	all.Go(func() {
 		calm := unknown
-		u.repeat(ctx, u.times.every, "could not look for lost steps", func() (bool, error) {
+		u.repeat(ctx, u.times.every, look{failed: "could not look for lost steps", at: func() (bool, error) {
 			err := u.takeSteps(ctx, &calm)
 			if err != nil {
 				calm = unknown
 			}
 			return false, err
-		})
+		}})
 	})
 	// Apart, because it looks more often. And it need not wait after the database was away: a
 	// timer that is due stays due.
 	all.Go(func() {
-		u.repeat(ctx, u.times.tick, "could not move on what waits for a time", func() (bool, error) { return u.lookAtClock(ctx) })
+		u.repeat(ctx, u.times.tick, look{failed: "could not move on what waits for a time", at: func() (bool, error) { return u.lookAtClock(ctx) }})
 	})
-	// Apart, so that a long queue does not hold up the timers, nor the other way round.
+	// Apart, so that a long queue or a long catch-up does not hold up the timers, nor the other
+	// way round.
 	all.Go(func() {
-		u.repeat(ctx, u.times.tick, "could not start the runs that wait", func() (bool, error) { return u.lookAtQueues(ctx) })
+		u.repeat(ctx, u.times.tick,
+			look{failed: "could not start the runs that wait", at: func() (bool, error) { return u.lookAtQueues(ctx) }},
+			look{failed: "could not start the runs of schedules", at: func() (bool, error) { return u.lookAtSchedules(ctx) }})
 	})
 	// Apart, because Discord can be slow.
 	if u.Sender != nil {
 		all.Go(func() {
-			u.repeat(ctx, u.times.every, "no pings are sent", func() (bool, error) { return false, u.sendPings(ctx) })
+			u.repeat(ctx, u.times.every, look{failed: "no pings are sent", at: func() (bool, error) { return false, u.sendPings(ctx) }})
 		})
 	}
 	all.Wait()
 }
 
-// repeat calls f again and again until ctx ends, at once while it returns true. It says what
-// goes wrong once, and not every few seconds.
-func (u *Upkeep) repeat(ctx context.Context, pause time.Duration, failed string, f func() (more bool, err error)) {
-	trouble := ""
+// look is something that is done again and again.
+type look struct {
+	at      func() (more bool, err error)
+	failed  string // what to say before an error
+	trouble string // the error of the last time
+}
+
+// repeat takes these looks in turn until ctx ends, and again at once while one of them returns
+// true. It says what goes wrong once, and not every few seconds.
+func (u *Upkeep) repeat(ctx context.Context, pause time.Duration, looks ...look) {
 	for {
-		more, err := f()
-		switch {
-		case ctx.Err() != nil:
-			return
-		case err == nil && trouble != "":
-			u.Say("%s: this is over", failed)
-			trouble = ""
-		case err != nil && err.Error() != trouble:
-			u.Say("%s: %v", failed, err)
-			trouble = err.Error()
+		again := false
+		for i := range looks {
+			l := &looks[i]
+			more, err := l.at()
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err == nil && l.trouble != "":
+				u.Say("%s: this is over", l.failed)
+				l.trouble = ""
+			case err != nil && err.Error() != l.trouble:
+				u.Say("%s: %v", l.failed, err)
+				l.trouble = err.Error()
+			}
+			again = again || more
 		}
-		if !more && !sleep(ctx, pause) {
+		if !again && !sleep(ctx, pause) {
 			return
 		}
 	}
@@ -192,6 +210,40 @@ func (u *Upkeep) startNext(ctx context.Context, workflow string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, u.times.answer)
 	defer cancel()
 	return u.engine.StartNext(ctx, u.Pool, workflow)
+}
+
+// mostSchedules is how many schedules one look takes. The longest overdue come first, and one that
+// cannot go on stays there. So it takes this many of those to keep the others waiting.
+const mostSchedules = 1000
+
+// lookAtSchedules starts the runs of the slots that have come. Each schedule gets one transaction
+// and then the next one has its turn, so that a long catch-up holds up no other. It returns true
+// if there may be more to do at once.
+func (u *Upkeep) lookAtSchedules(ctx context.Context) (more bool, err error) {
+	asking, cancel := context.WithTimeout(ctx, u.times.answer)
+	defer cancel()
+	due, err := run.ListSchedules(asking, u.Pool, mostSchedules)
+	if err != nil {
+		return false, err
+	}
+	var first error
+	for _, d := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		fired, err := u.fire(ctx, d)
+		if err != nil && first == nil {
+			first = fmt.Errorf("trigger %s of workflow %s: %w", d.Trigger, d.Workflow, err)
+		}
+		more = more || fired
+	}
+	return more, first
+}
+
+func (u *Upkeep) fire(ctx context.Context, d run.DueSchedule) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, u.times.answer)
+	defer cancel()
+	return u.engine.Fire(ctx, u.Pool, d, u.CatchUp)
 }
 
 // calm knows for how long the database has been there without a break. It uses the clock of

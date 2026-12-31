@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
@@ -39,6 +40,20 @@ func (w *Workflow) RunInput(b []byte) ([]byte, error) {
 	if !ok {
 		return nil, Problems{{Path: inputPath, Rule: RuleSchema, Message: "must be a JSON object"}}
 	}
+	return w.runInput(input)
+}
+
+// TriggerInput gives the input of a run that a schedule starts, in the same way.
+func (w *Workflow) TriggerInput(t Trigger) ([]byte, error) {
+	input := maps.Clone(t.Input)
+	if input == nil {
+		input = map[string]any{}
+	}
+	return w.runInput(input)
+}
+
+// runInput fills in the defaults in input itself.
+func (w *Workflow) runInput(input map[string]any) ([]byte, error) {
 	properties, _ := w.Input["properties"].(map[string]any)
 	for name, p := range properties {
 		p, _ := p.(map[string]any)

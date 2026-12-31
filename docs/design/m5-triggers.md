@@ -1,6 +1,6 @@
 # Triggers
 
-Design note for M5, as of 30 December 2026: schedules, webhooks and the limit on runs at once. The owner approved it on 31 December 2026, together with the changes to `spec/` in [m5-triggers.patch](m5-triggers.patch). The patch is applied and session 1 of the build is done, see [the report](../status/m5-limit.md). Schedules and webhooks are not built yet.
+Design note for M5, as of 30 December 2026: schedules, webhooks and the limit on runs at once. The owner approved it on 31 December 2026, together with the changes to `spec/` in [m5-triggers.patch](m5-triggers.patch). The patch is applied, and sessions 1 and 2 of the build are done: see the reports on [the limit](../status/m5-limit.md) and on [schedules](../status/m5-schedules.md). Webhooks are not built yet.
 
 ## In short
 

@@ -55,10 +55,10 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | --- | --- |
 | `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
 | `engine cancel <run id>` | Cancels the run, also one that waits for its turn. A step that is running stops at its worker's next heartbeat, within 5 seconds |
-| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts runs that wait for their turn, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
+| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts the runs of schedules and those that wait for their turn, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
-They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no `wait` ends and no `loop` goes on after its `delay`.
+They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no schedule starts a run, no `wait` ends and no `loop` goes on after its `delay`.
 
 On the first Ctrl-C or SIGTERM, `serve` and `worker` take no more steps and wait up to 30 seconds for those that are running. A second one ends them at once. `docker stop` waits only 10 seconds unless told otherwise, so raise its limit above 30.
 
@@ -85,7 +85,35 @@ The `concurrency` of a workflow limits how many runs of it there are at once. `o
 
 The limit of the current version counts, for the runs of all versions. A new run never overtakes one that waits.
 
+### Schedules
+
+```json
+"triggers": [{"id": "nightly", "type": "schedule", "cron": "0 2 * * *", "timezone": "Europe/Berlin", "input": {"host": "app-1.internal"}, "catch_up": 1}]
+```
+
+Once the workflow is saved, `engine serve` starts a run for each slot. Any number of them can run: each slot has one run. Its steps are in the lane `timed`. Expressions read the slot as `trigger.scheduled_for`, and `trigger.type` is `schedule`.
+
+`catch_up` says what happens to slots that came while no `engine serve` was running:
+
+| `catch_up` | What is run |
+| --- | --- |
+| A number | That many of the newest slots, the oldest of them first |
+| `none` | None. A slot counts as missed when it is more than a minute late |
+| `unlimited` | All of them. A year of minutes gives 525,600 runs |
+| Not given | What `PATCHBAY_CATCH_UP` says: also a number, `none` or `unlimited`. Without it, 10 |
+
+The other slots are named in the event log, as `trigger.slots_skipped`.
+
+- **When the clocks change,** a nightly job runs once every night, and an hourly one every real hour. [The table](docs/design/m1-saving.md#when-the-clocks-change) has the details.
+- **The `input` must fit** the workflow's schema together with the defaults, or the definition is refused.
+- **With a `concurrency` of 1 and `on_limit: skip`,** the oldest slot that is caught up runs and the others are skipped. `catch_up: 1` runs the newest one instead.
+- **A workflow that cannot run yet,** because it uses `agent`, `approval` or `require_approval`, gives a failed run and a ping for each slot. Set `enabled` to `false` on its trigger until then. This is also true of the disk-cleanup example.
+
+### The input of a run
+
 The input of a run is checked before the run is stored. A number in it can have 400 characters and must fit in 64 bits. The check may do a limited amount of work, which is enough for 1 MiB of ordinary data. An input that needs more is refused with `checking it takes too much work`.
+
+### Containers and expressions
 
 `switch`, `foreach`, `loop` and `wait` can be inside each other at any depth. [The design note](docs/design/m4-containers.md#the-four-types) says how each one works. What is easy to miss:
 
@@ -126,7 +154,7 @@ To change the key, put a new line above the old one, restart every `serve` and `
 
 ### Settings
 
-The Makefile gives each of these but the last two a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last three a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -139,6 +167,7 @@ The Makefile gives each of these but the last two a default for development. The
 | `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created and by every command that signs in as that role |
 | `PATCHBAY_CREDENTIAL_KEY_FILE` | | The file with the keys that encrypt the credentials |
 | `PATCHBAY_PING_CREDENTIAL` | | The credential of the type `discord.webhook` that `engine serve` sends its pings to. It can be left out |
+| `PATCHBAY_CATCH_UP` | | How many missed slots `engine serve` runs for a schedule without `catch_up`: a number, `none` or `unlimited`. 10 if it is left out. Give every `engine serve` the same |
 
 ### Several sessions side by side
 
