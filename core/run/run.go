@@ -121,8 +121,8 @@ type Started struct {
 	Limit  int    // of the workflow, or 0
 }
 
-// errOtherVersion means that a workflow was saved after its input had been checked.
-var errOtherVersion = errors.New("the workflow has another version now")
+// ErrOtherVersion means that a workflow was saved after its definition had been read.
+var ErrOtherVersion = errors.New("the workflow has another version now")
 
 // Start stores a run of the workflow's current version. Workers do the rest, or whoever ends a
 // run of the workflow if this one has to wait. The events name operator, a database role, as the
@@ -159,7 +159,7 @@ func (e *Engine) Start(ctx context.Context, conn Database, workflow string, inpu
 		switch {
 		case err == nil:
 			return s, nil
-		case !errors.Is(err, errOtherVersion):
+		case !errors.Is(err, ErrOtherVersion):
 			return Started{}, err
 		}
 	}
@@ -181,14 +181,14 @@ type beginning struct {
 	broken  *failure  // why the run fails before it begins, or nil
 }
 
-// lockVersion locks a workflow, and gives errOtherVersion if this is not its current version.
+// lockVersion locks a workflow, and gives ErrOtherVersion if this is not its current version.
 func lockVersion(ctx context.Context, q *db.Queries, workflow string, version pgtype.Int8) error {
 	if err := q.LockWorkflow(ctx, workflow); err != nil {
 		return err
 	}
 	current, err := findWorkflow(ctx, q, workflow)
 	if err == nil && current.CurrentVersionID != version {
-		return errOtherVersion
+		return ErrOtherVersion
 	}
 	return err
 }
