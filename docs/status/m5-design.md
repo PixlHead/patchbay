@@ -1,10 +1,12 @@
 # M5 session 1: the design of triggers
 
-As of 30 December 2026, on branch `claude/affectionate-albattani-62ncdk`, from `master` at `fd17b4c`. This is a design only. **It waits for the owner's approval.**
+As of 30 December 2026, on branch `claude/affectionate-albattani-62ncdk`, from `master` at `fd17b4c`. This is a design only.
+
+**Since then:** the owner has approved the note and the patch, with all 17 answers as proposed.
 
 ## What was written
 
-- [m5-triggers.md](../design/m5-triggers.md): schedules, webhooks and the limit on runs at once, what the SQL cannot do yet, the locks, the events, and three sessions to build it in. [One table](../design/m5-triggers.md#questions-for-the-owner) has all 17 questions for the owner, each with a proposal.
+- [m5-triggers.md](../design/m5-triggers.md): schedules, webhooks and the limit on runs at once, what the SQL cannot do yet, the locks, the events, and three sessions to build it in. [One table](../design/m5-triggers.md#the-owners-decisions) has all 17 questions for the owner.
 - [m5-triggers.patch](../design/m5-triggers.patch): four new statements and five changed ones for `spec/db/queries.sql`, four descriptions in `spec/schema/workflow.schema.json`, the checks in `spec/checks/db_test.py` that follow, and a test plan. **It is not applied.** Session 1 of the build does that.
 
 No engine code was written, and nothing under `spec/` was changed.
@@ -70,6 +72,10 @@ The tests and the throwaway engine are not in the repository. The test plan is i
 
 There is no new dependency.
 
+## Decided by the owner
+
+On 31 December 2026, [all 17 questions](../design/m5-triggers.md#the-owners-decisions) in the note, as proposed. Number 1 is the approval to change `spec/db/queries.sql`, `spec/checks/db_test.py` and four descriptions in `spec/schema/workflow.schema.json` as in the patch, and nothing else under `spec/`.
+
 ## Open questions
 
-[The 17 in the note](../design/m5-triggers.md#questions-for-the-owner). Number 1 is the approval to change `spec/`.
+None.

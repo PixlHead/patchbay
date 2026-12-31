@@ -1,6 +1,6 @@
 # Triggers
 
-Design note for M5, as of 30 December 2026: schedules, webhooks and the limit on runs at once. **It waits for the owner's approval**, together with the SQL in [m5-triggers.patch](m5-triggers.patch). Nothing is built yet.
+Design note for M5, as of 30 December 2026: schedules, webhooks and the limit on runs at once. The owner approved it on 31 December 2026, together with the changes to `spec/` in [m5-triggers.patch](m5-triggers.patch). Nothing is built yet, and the patch is not applied: session 1 of the build does that.
 
 ## In short
 
@@ -12,14 +12,14 @@ Design note for M5, as of 30 December 2026: schedules, webhooks and the limit on
 - The SQL needs four new statements and five changed ones. No table changes, so there is no migration.
 - I tried it with a throwaway engine on Postgres 16.16. Every item on M5's "Done when" list worked, also with `kill -9`.
 
-## Questions for the owner
+## The owner's decisions
 
-All of them are here, with my proposal. The links lead to the reasons.
+On 31 December 2026 the owner approved all 17 as proposed. The links lead to the reasons.
 
-| # | Question | Proposal |
+| # | Question | Approved |
 | --- | --- | --- |
 | 1 | May `queries.sql`, `db_test.py` and four descriptions in the workflow schema change as in the patch? | Yes. See [the SQL](#what-the-sql-cannot-do-yet) |
-| 2 | Your task says that the next run starts when one ends. In the same transaction? | No, in its own, right after. If the process dies in between, the clock does it within a second. See [locks](#locks) |
+| 2 | The task says that the next run starts when one ends. In the same transaction? | No, in its own, right after. If the process dies in between, the clock does it within a second. See [locks](#locks) |
 | 3 | Which limit counts, and may a new run overtake those that wait? | The limit of the current version, for the runs of all versions. No overtaking: a waiting run counts as if it had its place already. The queue of a workflow that is switched off waits until it is on again |
 | 4 | `on_limit: fail`: does it ping, and does `on_failure` run? | It pings like any failed run. `on_failure` does not run, because no step has. `skip` is the quiet choice |
 | 5 | Where does the engine's own `catch_up` come from before M6? | `PATCHBAY_CATCH_UP`, read by `engine serve`: a number, `none` or `unlimited`. 10 if not set |

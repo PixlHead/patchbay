@@ -2,7 +2,8 @@ Statements for spec/db/queries.sql, for the limit on runs, schedules and webhook
 checks in spec/checks/db_test.py that follow from them, and four descriptions in
 spec/schema/workflow.schema.json.
 
-NOT APPLIED. It waits for the owner's approval. The reasons are in docs/design/m5-triggers.md.
+APPROVED by the owner on 31 December 2026, and NOT APPLIED yet. Session 1 of the build does that.
+The reasons are in docs/design/m5-triggers.md.
 
 Four new statements: FindRun, FinishedRuns, QueuesWithRoom, LockSchedule.
 
