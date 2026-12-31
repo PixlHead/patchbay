@@ -54,8 +54,8 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | Command | What it does |
 | --- | --- |
 | `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
-| `engine cancel <run id>` | Cancels the run. A step that is running stops at its worker's next heartbeat, within 5 seconds |
-| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
+| `engine cancel <run id>` | Cancels the run, also one that waits for its turn. A step that is running stops at its worker's next heartbeat, within 5 seconds |
+| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts runs that wait for their turn, and sends the engine's own pings. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
 They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no `wait` ends and no `loop` goes on after its `delay`.
@@ -73,7 +73,19 @@ PATCHBAY_PING_CREDENTIAL=ops_pings engine serve
 
 Without it the pings wait in the database, and all go out once it is set.
 
-A workflow that uses `concurrency` for the whole workflow, `require_approval`, or a step of the type `agent` or `approval` can be saved but not started.
+A workflow that uses `require_approval`, or a step of the type `agent` or `approval` can be saved but not started.
+
+The `concurrency` of a workflow limits how many runs of it there are at once. `on_limit` says what happens to a new run when the limit is reached:
+
+| `on_limit` | The new run | `engine run` |
+| --- | --- | --- |
+| `queue`, unless given | Waits, and starts when another one ends: by priority, then by age | Prints the id, and says on standard error that the run waits |
+| `skip` | Is stored as `skipped` | Fails and names the limit |
+| `fail` | Is stored as `failed` with the code `concurrency_limit`, and sends a ping. `on_failure` does not run | Fails and names the limit |
+
+The limit of the current version counts, for the runs of all versions. A new run never overtakes one that waits.
+
+The input of a run is checked before the run is stored. A number in it can have 400 characters and must fit in 64 bits. The check may do a limited amount of work, which is enough for 1 MiB of ordinary data. An input that needs more is refused with `checking it takes too much work`.
 
 `switch`, `foreach`, `loop` and `wait` can be inside each other at any depth. [The design note](docs/design/m4-containers.md#the-four-types) says how each one works. What is easy to miss:
 

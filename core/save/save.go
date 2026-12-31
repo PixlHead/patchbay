@@ -84,9 +84,8 @@ func Definition(ctx context.Context, conn Database, b []byte, nodes *catalog.Cat
 // and free when it asked by whom.
 var errRouteFreed = errors.New("a webhook route changed hands during the save")
 
-// lostRace says whether running the whole transaction again may help. The clock locks a
-// trigger row and then the workflow, and a save the other way around, so Postgres may
-// have to stop one of them.
+// lostRace says whether running the whole transaction again may help. Two saves that swap their
+// webhook routes can each wait for the other, so Postgres may have to stop one of them.
 func lostRace(err error) bool {
 	pg, ok := errors.AsType[*pgconn.PgError](err)
 	return ok && pg.Code == "40P01" || errors.Is(err, errRouteFreed)

@@ -171,7 +171,7 @@
         "enabled": { "type": "boolean", "default": true },
         "input": {
           "type": "object",
-          "description": "Static values merged into the run input."
+          "description": "Static values merged into the run input. A field given here wins over the same field of a webhook call. For a schedule it is the whole input, so together with the defaults it must match the workflow's input schema."
         }
       },
       "$comment": "One if/then per type, so a validator reports the precise problem inside the matching type.",
@@ -234,7 +234,7 @@
             },
             "header": {
               "type": "string",
-              "description": "Header carrying the signature or token."
+              "description": "Header carrying the signature or token. Left out: X-Hub-Signature-256 for hmac_sha256, and Authorization with a token after the word Bearer for bearer. A signature is the HMAC-SHA256 of the body in hex, with or without sha256= in front. hmac_sha256 cannot be used with GET, which has no body."
             }
           },
           "if": {
@@ -245,11 +245,11 @@
         "respond": {
           "enum": ["ack", "wait"],
           "default": "ack",
-          "description": "ack answers 202 with the run id at once. wait holds the connection and returns the run's output."
+          "description": "ack answers 202 with the run id at once. wait holds the connection and returns the run's output. If the run takes longer than 30 seconds, it answers as ack does and the run goes on."
         },
         "dedupe_header": {
           "type": "string",
-          "description": "Header carrying the sender's delivery id. A repeated id creates no second run."
+          "description": "Header carrying the sender's delivery id. A repeated id creates no second run. A call without the header is refused."
         }
       }
     },

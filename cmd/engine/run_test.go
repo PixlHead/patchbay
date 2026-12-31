@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,10 +20,12 @@ func TestRunAndCancelCommands(t *testing.T) {
 		"PATCHBAY_DB_NAME":            cfg.Database,
 		"PATCHBAY_DB_ENGINE_PASSWORD": cfg.EnginePassword,
 	}
+	var notes strings.Builder
 	engine := func(args ...string) (string, error) {
 		t.Helper()
 		var out strings.Builder
-		err := run(t.Context(), testnodes.Examples(), args, func(k string) string { return env[k] }, nil, &out)
+		notes.Reset()
+		err := run(t.Context(), testnodes.Examples(), args, func(k string) string { return env[k] }, nil, &out, &notes)
 		return out.String(), err
 	}
 	dir := t.TempDir()
@@ -36,8 +39,8 @@ func TestRunAndCancelCommands(t *testing.T) {
 	conn := testdb.Engine(t, cfg)
 	for _, args := range [][]string{{"run", "hello"}, {"run", "hello", "--input", `{"a": 1}`}, {"run", "--input", `{"a": 1}`, "hello"}} {
 		out, err := engine(args...)
-		if err != nil || !id.MatchString(out) {
-			t.Fatalf("%v printed %q, error %v", args, out, err)
+		if err != nil || !id.MatchString(out) || notes.Len() > 0 {
+			t.Fatalf("%v printed %q and %q, error %v", args, out, &notes, err)
 		}
 		started := strings.TrimSpace(out)
 		var got string
@@ -87,13 +90,45 @@ func TestRunAndCancelCommands(t *testing.T) {
 	}
 	// It names each step and field that this version cannot do.
 	out, err = engine("run", "disk_cleanup", "--input", `{"hosts": ["a"]}`)
-	for _, want := range []string{"workflow: concurrency: ", "triage: type: "} {
+	for _, want := range []string{"triage: type: ", "confirm_report: type: "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is missing in %q", want, out)
 		}
 	}
 	if err == nil || !strings.HasPrefix(err.Error(), "disk_cleanup was not started: ") {
 		t.Errorf("error %v", err)
+	}
+
+	// A limit on runs at once. Only the id goes to standard output, also of a run that waits.
+	limited := func(onLimit string) {
+		t.Helper()
+		definition := strings.Replace(string(specFile(t, "minimal.workflow.json")), `"steps"`, `"concurrency": {"limit": 1, "on_limit": "`+onLimit+`"}, "steps"`, 1)
+		if _, err := engine("apply", writeFile(t, dir, "limited.json", []byte(strings.Replace(definition, `"hello"`, `"limited"`, 1)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limited("queue")
+	if out, err := engine("run", "limited"); err != nil || !id.MatchString(out) || notes.Len() > 0 {
+		t.Fatalf("printed %q and %q, error %v", out, &notes, err)
+	}
+	out, err = engine("run", "limited")
+	if err != nil || !id.MatchString(out) || notes.String() != "limited has reached its limit on runs at once, 1, so this run waits until another one ends\n" {
+		t.Errorf("a run that waits: printed %q and %q, error %v", out, &notes, err)
+	}
+	queued := strings.TrimSpace(out)
+	if out, err := engine("cancel", queued); err != nil || out != queued+": cancelled\n" {
+		t.Errorf("cancel printed %q, error %v", out, err)
+	}
+	for onLimit, status := range map[string]string{"skip": "skipped", "fail": "failed"} {
+		limited(onLimit)
+		out, err := engine("run", "limited")
+		var stored string
+		if err := conn.QueryRow(t.Context(), `SELECT id::text FROM runs WHERE status = $1`, status).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if want := "limited was not started: its limit on runs at once, 1, is reached. Run " + stored + " is stored as " + status; out != "" || err == nil || err.Error() != want {
+			t.Errorf("%s: printed %q, error %v, want %s", onLimit, out, err, want)
+		}
 	}
 
 	env["PATCHBAY_DB_ENGINE_PASSWORD"] = "wrong-password"
@@ -110,7 +145,7 @@ func TestRunAndCancelCommands(t *testing.T) {
 
 func TestRunAndCancelUsage(t *testing.T) {
 	for _, args := range [][]string{{"run"}, {"run", ""}, {"run", "a", "b"}, {"run", "a", "--input"}, {"run", "a", "--what", "b"}, {"cancel"}, {"cancel", "a", "b"}, {"cancel", "a", "--input", "{}"}} {
-		if err := run(t.Context(), testnodes.Examples(), args, noEnv, nil, &strings.Builder{}); err == nil || !strings.Contains(err.Error(), "usage: engine") {
+		if err := run(t.Context(), testnodes.Examples(), args, noEnv, nil, &strings.Builder{}, io.Discard); err == nil || !strings.Contains(err.Error(), "usage: engine") {
 			t.Errorf("%v: %v", args, err)
 		}
 	}

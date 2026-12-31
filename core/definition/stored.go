@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
@@ -174,12 +175,23 @@ func (w *Workflow) Modules() []string {
 	return slices.Sorted(maps.Keys(used))
 }
 
+// mostUnstorable is how many problems checkStorable reports. A document can have a hundred
+// thousand of them, each a thousand lists deep.
+const mostUnstorable = 1000
+
 // checkStorable finds what Postgres or the fixed form cannot hold, anywhere in the
 // document: \u0000 in a text or a name, and a number that does not fit in 64 bits.
-func checkStorable(doc any) Problems {
+func checkStorable(doc any) Problems { return checkValues(doc, outOfRange) }
+
+// checkValues is checkStorable with another check of the numbers. wrong says what is wrong with
+// one, or gives nothing.
+func checkValues(doc any, wrong func(string) string) Problems {
 	var problems Problems
-	var visit func(v any, at []string)
+	var visit func(v any, at []string) // at is only good until it returns
 	visit = func(v any, at []string) {
+		if len(problems) >= mostUnstorable {
+			return
+		}
 		add := func(at []string, format string, args ...any) {
 			p := Problem{Rule: RuleStorable, Message: fmt.Sprintf(format, args...)}
 			p.Path, p.Field = locate(doc, at)
@@ -191,12 +203,12 @@ func checkStorable(doc any) Problems {
 				add(at, `contains \u0000, which the database cannot store`)
 			}
 		case json.Number:
-			if tooLarge(string(v)) {
-				add(at, "%s is too large: a number must fit in 64 bits", shortened(string(v)))
+			if why := wrong(string(v)); why != "" {
+				add(at, "%s %s", shortened(string(v)), why)
 			}
 		case []any:
 			for i, x := range v {
-				visit(x, append(slices.Clip(at), fmt.Sprint(i)))
+				visit(x, append(at, strconv.Itoa(i)))
 			}
 		case map[string]any:
 			for _, k := range slices.Sorted(maps.Keys(v)) {
@@ -204,7 +216,7 @@ func checkStorable(doc any) Problems {
 					add(at, `the name %q contains \u0000, which the database cannot store`, k)
 					continue
 				}
-				visit(v[k], append(slices.Clip(at), k))
+				visit(v[k], append(at, k))
 			}
 		}
 	}

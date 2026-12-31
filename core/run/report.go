@@ -206,11 +206,13 @@ var errNoRun = errors.New("the run was pruned")
 // moving runs one transaction that moves a run along. After a deadlock it asks for the run
 // alone. Then it waits in line and holds nothing that the others need. If it shared the run
 // again, two such transactions could take turns to hold it, and a reaper that wants it alone
-// would wait until they give up.
+// would wait until they give up. If the run is over now, the next one that waits for its turn
+// starts.
 func (e *Engine) moving(ctx context.Context, conn Database, run pgtype.UUID, alone bool, f func(*move) error) error {
-	return transactOn(ctx, conn, terms{alone: alone}, func(q *db.Queries, on terms) error {
+	var m *move
+	err := transactOn(ctx, conn, terms{alone: alone}, func(q *db.Queries, on terms) (err error) {
 		on.alone = on.alone || on.again
-		m, err := e.open(ctx, q, run, on)
+		m, err = e.open(ctx, q, run, on)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errNoRun
 		}
@@ -219,6 +221,10 @@ func (e *Engine) moving(ctx context.Context, conn Database, run pgtype.UUID, alo
 		}
 		return f(m)
 	})
+	if err == nil {
+		e.fillPlaces(ctx, conn, m)
+	}
+	return err
 }
 
 // report runs one transaction: the run is locked, store stores what happened to the step,

@@ -17,7 +17,7 @@ func (e *env) run(id, steps string) string {
 	e.ok(err)
 	run, err := e.engine.Start(e.Context(), e.conn, id, []byte(`{}`), "wf_engine")
 	e.ok(err)
-	return run
+	return run.ID
 }
 
 const (

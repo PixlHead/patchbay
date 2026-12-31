@@ -2,8 +2,9 @@ Statements for spec/db/queries.sql, for the limit on runs, schedules and webhook
 checks in spec/checks/db_test.py that follow from them, and four descriptions in
 spec/schema/workflow.schema.json.
 
-APPROVED by the owner on 31 December 2026, and NOT APPLIED yet. Session 1 of the build does that.
-The reasons are in docs/design/m5-triggers.md.
+APPLIED on 31 December 2026, in session 1 of M5. The owner approved it as written. It is kept for
+the test plan, which is now core/internal/db/triggers_test.go, with TestSchedules and
+TestConcurrencySlot in checks_flow_test.go. The reasons are in docs/design/m5-triggers.md.
 
 Four new statements: FindRun, FinishedRuns, QueuesWithRoom, LockSchedule.
 

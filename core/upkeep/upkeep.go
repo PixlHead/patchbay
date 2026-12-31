@@ -1,7 +1,9 @@
 // Package upkeep is what "engine serve" does besides carrying out steps, as
 // docs/design/m3-running.md and m4-containers.md describe: it finds the steps of workers that
 // died and those past their time limit, sends the engine's own pings, and is the clock for
-// timers and for the time limits of containers. Any number of processes can do so at once.
+// timers and for the time limits of containers. It also starts runs that wait for a place, if
+// whoever made that place did not. docs/design/m5-triggers.md has the reasons. Any number of
+// processes can do so at once.
 package upkeep
 
 import (
@@ -86,6 +88,10 @@ func (u *Upkeep) Run(ctx context.Context) {
 	all.Go(func() {
 		u.repeat(ctx, u.times.tick, "could not move on what waits for a time", func() (bool, error) { return u.lookAtClock(ctx) })
 	})
+	// Apart, so that a long queue does not hold up the timers, nor the other way round.
+	all.Go(func() {
+		u.repeat(ctx, u.times.tick, "could not start the runs that wait", func() (bool, error) { return u.lookAtQueues(ctx) })
+	})
 	// Apart, because Discord can be slow.
 	if u.Sender != nil {
 		all.Go(func() {
@@ -152,6 +158,40 @@ func (u *Upkeep) wake(ctx context.Context, d run.Due) (bool, error) {
 		u.Say("step %s/%s: its time limit was reached, and the step failed", d.Run, d.Path)
 	}
 	return woken, err
+}
+
+// mostQueues is how many workflows one look at the queues takes.
+const mostQueues = 100
+
+// lookAtQueues starts the next run of each workflow that has both one that waits and a place for
+// it. Usually whoever ends a run has done so. This is for a process that died in between, and for
+// a limit that was raised. It returns true if there may be more to do at once. Each run has its
+// own transaction, and each workflow its turn.
+func (u *Upkeep) lookAtQueues(ctx context.Context) (more bool, err error) {
+	asking, cancel := context.WithTimeout(ctx, u.times.answer)
+	defer cancel()
+	workflows, err := run.ListRoom(asking, u.Pool, mostQueues)
+	if err != nil {
+		return false, err
+	}
+	var first error
+	for _, workflow := range workflows {
+		if ctx.Err() != nil {
+			break
+		}
+		started, err := u.startNext(ctx, workflow)
+		if err != nil && first == nil {
+			first = fmt.Errorf("workflow %s: %w", workflow, err)
+		}
+		more = more || started
+	}
+	return more, first
+}
+
+func (u *Upkeep) startNext(ctx context.Context, workflow string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, u.times.answer)
+	defer cancel()
+	return u.engine.StartNext(ctx, u.Pool, workflow)
 }
 
 // calm knows for how long the database has been there without a break. It uses the clock of

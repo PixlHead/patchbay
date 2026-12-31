@@ -196,9 +196,9 @@ func (e *env) start(body string) string {
 	e.Helper()
 	_, err := save.Definition(e.Context(), e.conn, []byte(`{"schema_version": "v1alpha1", "id": "flow", `+body+`}`), e.nodes, "tester")
 	e.ok(err)
-	id, err := e.engine.Start(e.Context(), e.conn, "flow", []byte(`{}`), "wf_engine")
+	run, err := e.engine.Start(e.Context(), e.conn, "flow", []byte(`{}`), "wf_engine")
 	e.ok(err)
-	return id
+	return run.ID
 }
 
 // one reads a single text.
@@ -304,7 +304,10 @@ func TestRunOfTwoSteps(t *testing.T) {
 	w.stop()
 	e.ok(<-w.end)
 	e.until("worker.started, worker.stopped", `SELECT string_agg(type, ', ' ORDER BY id) FROM events WHERE actor_id = $1 AND type LIKE 'worker.%'`, w.ID())
-	if got := e.one(`SELECT (stopped_at IS NOT NULL)::text FROM workers`); got != "true" || w.says() != "" {
+	// The run is over a moment before the worker is done with its last step: it still looks for
+	// a run that waits. A stop within that moment waits for it, and says so.
+	said := strings.TrimPrefix(w.says(), "stopping: waiting up to 20s for 1 running steps")
+	if got := e.one(`SELECT (stopped_at IS NOT NULL)::text FROM workers`); got != "true" || said != "" {
 		t.Errorf("stopped: %s, said %q", got, w.says())
 	}
 }

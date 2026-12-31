@@ -371,7 +371,17 @@ func TestSchedules(t *testing.T) {
 		dueB := must(qb.DueSchedules(e.soon(), 10))
 		e.check("first clock gets the lock, second does not", lockA && !lockB)
 		e.check("first clock sees the one due, enabled schedule", len(dueA) == 1 && dueA[0].TriggerID == "nightly", dueA)
-		e.check("second clock sees nothing even if it ignores the lock", len(dueB) == 0, dueB)
+		e.check("a second clock sees it too, because this takes no lock", len(dueB) == 1 && dueB[0].TriggerID == "nightly", dueB)
+		nightly := db.LockScheduleParams{WorkflowID: workflow, TriggerID: "nightly"}
+		done(qa.LockWorkflow(e.ctx, workflow))
+		e.check("the first clock takes the schedule", must(qa.LockSchedule(e.ctx, nightly)).Time.Equal(slot))
+		late := start(func() (pgtype.Timestamptz, error) {
+			if err := qb.LockWorkflow(e.ctx, workflow); err != nil {
+				return pgtype.Timestamptz{}, err
+			}
+			return qb.LockSchedule(e.ctx, nightly)
+		})
+		waited := waiting(late)
 		fire := func(p *db.CreateRunParams) {
 			p.DedupeKey = text("sched:" + workflow + ":nightly:" + slot.UTC().Format(time.RFC3339))
 			p.Lane, p.TriggerID, p.ScheduledFor = "timed", text("nightly"), at(slot)
@@ -379,16 +389,23 @@ func TestSchedules(t *testing.T) {
 		r1 := must(e.tryRun(qa, fire))
 		done(qa.AdvanceSchedule(e.ctx, db.AdvanceScheduleParams{WorkflowID: workflow, TriggerID: "nightly", NextFireAt: at(slot.AddDate(0, 0, 1)), LastFireAt: at(slot)}))
 		done(ta.Commit(e.ctx))
+		e.check("the second waits for the first, and then finds nothing due", waited && maybe(finish(late)) == nil, waited)
 		done(tb.Commit(e.ctx))
 		r2 := must(e.tryRun(b, fire))
 		e.check("the slot starts one run", r1 != nil && r2 == nil)
+		found := must(e.q.FindRun(e.ctx, text("sched:"+workflow+":nightly:"+slot.UTC().Format(time.RFC3339))))
+		e.check("and its key gives that run", found.ID == r1.id && found.Status == "running", found)
 		e.check("after advancing, nothing is due", len(must(b.DueSchedules(e.ctx, 10))) == 0)
+		done(e.q.AdvanceSchedule(e.ctx, db.AdvanceScheduleParams{WorkflowID: workflow, TriggerID: "nightly", NextFireAt: at(slot.AddDate(0, 0, 2))}))
+		e.check("skipping slots leaves the last one that was run", val[bool](e, e.conn,
+			`SELECT last_fire_at = $1 AND next_fire_at = $2 FROM trigger_state WHERE trigger_id = 'nightly'`, slot, slot.AddDate(0, 0, 2)))
 		e.check("the run records its slot and its actual start, in the timed lane", val[bool](e, e.conn,
 			`SELECT scheduled_for = $2 AND started_at IS NOT NULL AND lane = 'timed' FROM runs WHERE id = $1`, r1.id, slot))
 		e.exec(e.conn, `UPDATE trigger_state SET next_fire_at = now() - interval '1 minute' WHERE trigger_id = 'nightly'`)
 		dueBefore := len(must(b.DueSchedules(e.ctx, 10)))
 		e.exec(e.conn, `UPDATE workflows SET enabled = false WHERE id = $1`, workflow)
-		e.check("a disabled workflow's schedules do not fire", dueBefore == 1 && len(must(b.DueSchedules(e.ctx, 10))) == 0, dueBefore)
+		e.check("a disabled workflow's schedules do not fire", dueBefore == 1 && len(must(b.DueSchedules(e.ctx, 10))) == 0 &&
+			maybe(b.LockSchedule(e.ctx, nightly)) == nil, dueBefore)
 		e.check("two webhooks cannot share a route",
 			e.raises(e.conn, `INSERT INTO trigger_state (workflow_id, trigger_id, type, webhook_method, webhook_path)
 				VALUES ($1, 'h1', 'webhook', 'POST', '/hooks/disk'), ($1, 'h2', 'webhook', 'POST', '/hooks/disk')`, workflow) == uniqueViolation)
@@ -427,7 +444,7 @@ func TestConcurrencySlot(t *testing.T) {
 					return s, err
 				}
 				s.status = "running"
-				if n > 0 {
+				if n.Running > 0 {
 					s.status = "queued"
 				}
 				r, err := e.tryRun(q, as(s.status))
@@ -444,10 +461,26 @@ func TestConcurrencySlot(t *testing.T) {
 			s1, s2 = s2, s1
 		}
 		e.check("one runs, the other queues", s1.status == "running" && s2.status == "queued", s1, s2)
+		limited := must(e.q.InsertWorkflowVersion(e.ctx, db.InsertWorkflowVersionParams{
+			WorkflowID: single, Column2: []byte(`{"concurrency": {"limit": 1}}`), Sha256: "sha-l", Column4: []byte(`{}`), Column5: e.user,
+		}))
+		done(e.q.SetCurrentVersion(e.ctx, db.SetCurrentVersionParams{ID: single, CurrentVersionID: int8(limited.ID)}))
+		both := []pgtype.UUID{s1.id, s2.id}
+		n := must(e.q.CountRunningRuns(e.ctx, single))
+		e.check("a queued run is counted apart", n == db.CountRunningRunsRow{Running: 1, Queued: 1}, n)
+		e.check("no queue has room while the limit is reached", len(must(e.q.QueuesWithRoom(e.ctx, 10))) == 0)
+		e.check("only a run that is over is returned to those that wait", len(must(e.q.FinishedRuns(e.ctx, both))) == 0)
+		end := func(id pgtype.UUID, status string) *string {
+			return maybe(e.q.FinishRun(e.ctx, db.FinishRunParams{ID: id, Status: status, Output: []byte(`{"n": 1}`)}))
+		}
+		e.check("a queued run cannot succeed or fail", end(s2.id, "success") == nil && end(s2.id, "failed") == nil)
+		end(s1.id, "success")
+		room := must(e.q.QueuesWithRoom(e.ctx, 10))
+		e.check("the end of a run makes room", slices.Equal(room, []string{single}), room)
+		over := must(e.q.FinishedRuns(e.ctx, both))
+		e.check("and its output can be read", len(over) == 1 && over[0].ID == s1.id && over[0].Status == "success" && sameJSON(over[0].Output, `{"n": 1}`), over)
 		tx, q := e.begin(a)
 		done(q.LockWorkflow(e.ctx, single))
-		must(q.FinishRun(e.ctx, db.FinishRunParams{ID: s1.id, Status: "success"}))
-		e.check("neither a finished run nor a queued one takes a slot", must(q.CountRunningRuns(e.ctx, single)) == 0)
 		next := must(q.NextQueuedRun(e.ctx, single))
 		moved := maybe(q.StartQueuedRun(e.ctx, next))
 		done(tx.Commit(e.ctx))
@@ -456,6 +489,17 @@ func TestConcurrencySlot(t *testing.T) {
 		skipped := must(e.tryRun(e.q, as("skipped")))
 		e.check("a skipped run is recorded as finished",
 			val[bool](e, e.conn, `SELECT finished_at IS NOT NULL FROM runs WHERE id = $1`, skipped.id))
+		failed := must(e.tryRun(e.q, as("failed"), func(p *db.CreateRunParams) { p.Error = []byte(`{"code": "concurrency_limit"}`) }))
+		e.check("a run that the limit fails is finished, never started, and has its error", val[bool](e, e.conn,
+			`SELECT finished_at IS NOT NULL AND started_at IS NULL AND error->>'code' = 'concurrency_limit' FROM runs WHERE id = $1`, failed.id))
+		waits := must(e.tryRun(e.q, as("queued")))
+		tx, q = e.begin(a)
+		must(q.LockRun(e.ctx, waits.id))
+		must(q.RequestCancel(e.ctx, waits.id))
+		ended := maybe(q.FinishRun(e.ctx, db.FinishRunParams{ID: waits.id, Status: "canceled"}))
+		done(tx.Commit(e.ctx))
+		e.check("a queued run that is cancelled ends at once and never starts", ended != nil && maybe(e.q.StartQueuedRun(e.ctx, waits.id)) == nil &&
+			val[bool](e, e.conn, `SELECT started_at IS NULL FROM runs WHERE id = $1`, waits.id))
 	})
 }
 

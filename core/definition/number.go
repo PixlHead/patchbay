@@ -13,6 +13,45 @@ func tooLarge(n string) bool {
 	return err != nil
 }
 
+// outOfRange says what is wrong with a number that is tooLarge.
+func outOfRange(n string) string {
+	if tooLarge(n) {
+		return "is too large: a number must fit in 64 bits"
+	}
+	return ""
+}
+
+// longestNumber is how many characters a number of a run's input can have. Every 64-bit value
+// can be written with fewer.
+const longestNumber = 400
+
+// hardToRead is outOfRange for the input of a run. The check against the schema turns a number
+// into an exact fraction, which can take a second for one like 1e-1000000 or one with a million
+// digits. Whoever writes a definition would only do this to themselves, but anyone can send an
+// input.
+func hardToRead(n string) string {
+	if len(n) > longestNumber {
+		return "is too long: a number can have " + strconv.Itoa(longestNumber) + " characters"
+	}
+	if why := outOfRange(n); why != "" {
+		return why
+	}
+	mantissa, power := n, ""
+	if i := strings.IndexAny(n, "eE"); i >= 0 {
+		mantissa, power = n[:i], n[i+1:]
+	}
+	if f, _ := strconv.ParseFloat(n, 64); f != 0 {
+		return ""
+	}
+	if strings.Trim(mantissa, "-0.") != "" {
+		return "is too close to zero: a number must fit in 64 bits"
+	}
+	if e, err := strconv.Atoi(power); power != "" && (err != nil || max(e, -e) > longestNumber) {
+		return "has an exponent that is too large" // Postgres refuses these
+	}
+	return ""
+}
+
 // canonicalNumber writes a number in the one form that is stored and hashed: a whole
 // number with every digit, any other in the shortest form that gives the same 64-bit
 // value. Postgres gives back all the digits of 1e21, so the engine writes them too.

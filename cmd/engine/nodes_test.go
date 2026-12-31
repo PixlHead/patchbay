@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"io/fs"
 	"os/exec"
 	"path"
@@ -27,7 +28,7 @@ func TestNodesCommand(t *testing.T) {
 		{nil, "this build has no nodes\n"},
 	} {
 		var out strings.Builder
-		if err := run(t.Context(), tc.modules, []string{"nodes"}, noEnv, nil, &out); err != nil || out.String() != tc.want {
+		if err := run(t.Context(), tc.modules, []string{"nodes"}, noEnv, nil, &out, io.Discard); err != nil || out.String() != tc.want {
 			t.Errorf("printed %q, error %v", &out, err)
 		}
 	}
@@ -45,7 +46,7 @@ func TestBrokenModule(t *testing.T) {
 		"module discord: the manifest: /: missing properties 'manifest_version', 'version', 'title', 'nodes'"
 	for _, args := range [][]string{{"nodes"}, {"validate", flow}, {"apply", flow}, {"credentials", "add", "x", "--type", "ssh.key"}, {"credentials", "rotate", "x"}} {
 		var out strings.Builder
-		if err := run(t.Context(), broken, args, noEnv, nil, &out); err == nil || err.Error() != want || out.Len() != 0 {
+		if err := run(t.Context(), broken, args, noEnv, nil, &out, io.Discard); err == nil || err.Error() != want || out.Len() != 0 {
 			t.Errorf("%s: printed %q, error %v", args[0], &out, err)
 		}
 	}
@@ -54,7 +55,7 @@ func TestBrokenModule(t *testing.T) {
 // The build with the tag testkit has more nodes, which TestTestkitBuild lists.
 func TestModulesOfThisBuild(t *testing.T) {
 	var out strings.Builder
-	if err := run(t.Context(), modules(), []string{"nodes"}, noEnv, nil, &out); err != nil {
+	if err := run(t.Context(), modules(), []string{"nodes"}, noEnv, nil, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range []string{`discord\.send_message +net\.outbound, message\.send`, `ssh\.exec +net\.outbound, remote\.exec`} {

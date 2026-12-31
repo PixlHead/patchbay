@@ -27,7 +27,7 @@ const inputPath = "input"
 
 // RunInput gives the input that a run is stored with: the defaults of the top-level fields
 // filled in, and the result checked against the workflow's schema for it. An input that is
-// wrong gives an error of type Problems.
+// wrong gives an error of type Problems. So does one whose check would take too much work.
 func (w *Workflow) RunInput(b []byte) ([]byte, error) {
 	var doc any
 	if err := schemas.Decode(b, &doc); err != nil {
@@ -48,17 +48,20 @@ func (w *Workflow) RunInput(b []byte) ([]byte, error) {
 		}
 	}
 	// Under a name of its own, or a field called steps would be taken for the workflow's.
-	problems := checkStorable(map[string]any{inputPath: input})
+	problems := checkValues(map[string]any{inputPath: input}, hardToRead)
 	for i := range problems {
 		problems[i].Path = inputPath
 		problems[i].Field = strings.TrimPrefix(strings.TrimPrefix(problems[i].Field, inputPath), ".")
 	}
 	if len(problems) == 0 && w.Input != nil {
-		schema, err := schemas.Compile(w.Input)
+		schema, anchored, err := schemas.CompileParts(w.Input)
 		if err != nil {
 			return nil, err
 		}
-		if err := schema.Validate(input); err != nil {
+		if err := new(meter).checkMetered(schema, anchored, input); err != nil {
+			if errors.Is(err, errTooMuchWork) {
+				return nil, Problems{{Path: inputPath, Rule: RuleSchema, Message: "checking it takes too much work"}}
+			}
 			failure, ok := errors.AsType[*jsonschema.ValidationError](err)
 			if !ok {
 				return nil, err

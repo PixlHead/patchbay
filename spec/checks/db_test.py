@@ -122,10 +122,10 @@ SCOPE_RUN = {}   # scope id -> run id
 
 
 async def new_run(conn, status="running", dedupe=None, lane="default", priority=50, wf=None, trigger=None,
-                  slot=None):
+                  slot=None, error=None):
     rid = uuid.uuid4()
     row = await q(conn, "CreateRun", rid, wf or Fx.wf, Fx.version, Fx.policy, status, lane, priority, trigger,
-                  dedupe, slot, {}, Fx.user)
+                  dedupe, slot, {}, Fx.user, error)
     if not row:
         return None
     if status == "running":
@@ -806,22 +806,37 @@ async def t_schedules(e):
     due_b = await asyncio.wait_for(q(b, "DueSchedules", 10), timeout=3)
     check("first clock gets the lock, second does not", la["locked"] and not lb["locked"])
     check("first clock sees the one due, enabled schedule", [r["trigger_id"] for r in due_a] == ["nightly"])
-    check("second clock sees nothing even if it ignores the lock", len(due_b) == 0)
+    check("a second clock sees it too, because this takes no lock", [r["trigger_id"] for r in due_b] == ["nightly"])
+    await q(a, "LockWorkflow", Fx.wf)
+    check("the first clock takes the schedule", (await q(a, "LockSchedule", Fx.wf, "nightly"))["next_fire_at"] == slot)
+
+    async def second():
+        await q(b, "LockWorkflow", Fx.wf)
+        return await q(b, "LockSchedule", Fx.wf, "nightly")
+    late = asyncio.create_task(second())
+    await asyncio.sleep(0.3)
     key = f"sched:{Fx.wf}:nightly:{slot.isoformat()}"
     r1 = await new_run(a, dedupe=key, lane="timed", trigger="nightly", slot=slot)
     await q(a, "AdvanceSchedule", Fx.wf, "nightly", slot + timedelta(days=1), slot)
-    await ta.commit(); await tb.commit()
+    waited = not late.done()
+    await ta.commit()
+    check("the second waits for the first, and then finds nothing due", waited and await late is None)
+    await tb.commit()
     r2 = await new_run(b, dedupe=key, lane="timed", trigger="nightly", slot=slot)
     check("the slot starts one run", r1 is not None and r2 is None)
-    async with b.transaction():
-        check("after advancing, nothing is due", len(await q(b, "DueSchedules", 10)) == 0)
+    fr = await q(e, "FindRun", key)
+    check("and its key gives that run", fr["id"] == r1 and fr["status"] == "running")
+    check("after advancing, nothing is due", len(await q(b, "DueSchedules", 10)) == 0)
+    await q(e, "AdvanceSchedule", Fx.wf, "nightly", slot + timedelta(days=2), None)
+    check("skipping slots leaves the last one that was run",
+          await e.fetchval("SELECT last_fire_at FROM trigger_state WHERE trigger_id='nightly'") == slot)
     row = await e.fetchrow("SELECT scheduled_for, started_at, lane FROM runs WHERE id=$1", r1)
     check("the run records its slot and its actual start, in the timed lane",
           row["scheduled_for"] == slot and row["started_at"] is not None and row["lane"] == "timed")
     await e.execute("UPDATE workflows SET enabled = false WHERE id=$1", Fx.wf)
     await e.execute("UPDATE trigger_state SET next_fire_at = now() - interval '1 minute' WHERE trigger_id='nightly'")
-    async with b.transaction():
-        check("a disabled workflow's schedules do not fire", len(await q(b, "DueSchedules", 10)) == 0)
+    check("a disabled workflow's schedules do not fire", len(await q(b, "DueSchedules", 10)) == 0
+          and await q(b, "LockSchedule", Fx.wf, "nightly") is None)
     await e.execute("UPDATE workflows SET enabled = true WHERE id=$1", Fx.wf)
     check("two webhooks cannot share a route",
           await raises(e, "INSERT INTO trigger_state (workflow_id, trigger_id, type, webhook_method, webhook_path) "
@@ -849,9 +864,20 @@ async def t_concurrency_slot(e):
     check("one runs, the other queues", statuses == ["queued", "running"], str(statuses))
     running = ra[0] if ra[1] == "running" else rb[0]
     queued = rb[0] if ra[1] == "running" else ra[0]
+    await e.execute("UPDATE workflows SET current_version_id = $1 WHERE id = 'single'", (await q(
+        e, "InsertWorkflowVersion", "single", {"concurrency": {"limit": 1}}, "sha-l", {}, Fx.user))["id"])
+    n = await q(e, "CountRunningRuns", "single")
+    check("a queued run is counted apart", (n["running"], n["queued"]) == (1, 1))
+    check("no queue has room while the limit is reached", len(await q(e, "QueuesWithRoom", 10)) == 0)
+    check("only a run that is over is returned to those that wait", len(await q(e, "FinishedRuns", [running, queued])) == 0)
+    check("a queued run cannot succeed or fail", await q(e, "FinishRun", queued, "success", None, None) is None
+          and await q(e, "FinishRun", queued, "failed", None, None) is None)
+    await q(e, "FinishRun", running, "success", {"n": 1}, None)
+    check("the end of a run makes room", [r["id"] for r in await q(e, "QueuesWithRoom", 10)] == ["single"])
+    check("and its output can be read",
+          [(r["id"], r["status"], r["output"]) for r in await q(e, "FinishedRuns", [running, queued])] == [(running, "success", {"n": 1})])
     async with a.transaction():
         await q(a, "LockWorkflow", "single")
-        await q(a, "FinishRun", running, "success", None, None)
         nxt = await q(a, "NextQueuedRun", "single")
         started = await q(a, "StartQueuedRun", nxt["id"])
     check("when the first finishes, the queued run starts", nxt["id"] == queued and started is not None
@@ -859,6 +885,16 @@ async def t_concurrency_slot(e):
     sk = await new_run(e, status="skipped", wf="single")
     check("a skipped run is recorded as finished",
           await e.fetchval("SELECT finished_at IS NOT NULL FROM runs WHERE id=$1", sk))
+    fl = await new_run(e, status="failed", wf="single", error={"code": "concurrency_limit"})
+    check("a run that the limit fails is finished, never started, and has its error", await e.fetchval(
+        "SELECT finished_at IS NOT NULL AND started_at IS NULL AND error->>'code' = 'concurrency_limit' FROM runs WHERE id=$1", fl))
+    waits = await new_run(e, status="queued", wf="single")
+    async with e.transaction():
+        await q(e, "LockRun", waits)
+        await q(e, "RequestCancel", waits)
+        ended = await q(e, "FinishRun", waits, "canceled", None, None)
+    check("a queued run that is cancelled ends at once and never starts", ended is not None
+          and await q(e, "StartQueuedRun", waits) is None and await e.fetchval("SELECT started_at IS NULL FROM runs WHERE id=$1", waits))
     await a.close(); await b.close()
 
 

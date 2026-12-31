@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/PixlHead/patchbay/core/internal/schemas"
+	"github.com/PixlHead/patchbay/core/internal/text"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 )
@@ -57,19 +58,37 @@ type fault struct {
 	message string
 }
 
-// explain turns the validator's tree of errors into the ones worth reading.
+// A document of a megabyte can have a hundred thousand errors, and a text of a megabyte in one
+// of them. Nobody reads more than this, and putting it all in words would take minutes.
+const (
+	mostFaults   = 1000
+	longestFault = 2000 // bytes
+)
+
+// explain turns the validator's tree of errors into the ones worth reading, up to mostFaults.
 // schema and doc are the whole schema and the whole document. They are nil for a
 // node's parameters, which have none of the special cases.
 func explain(e *jsonschema.ValidationError, schema map[string]any, doc any) []fault {
+	left := mostFaults
+	return explainUpTo(&left, e, schema, doc)
+}
+
+func explainUpTo(left *int, e *jsonschema.ValidationError, schema map[string]any, doc any) []fault {
 	one := func(format string, args ...any) []fault {
-		return []fault{{at: e.InstanceLocation, rule: RuleSchema, message: fmt.Sprintf(format, args...)}}
+		return []fault{{at: e.InstanceLocation, rule: RuleSchema, message: text.Cut(fmt.Sprintf(format, args...), longestFault)}}
+	}
+	if len(e.Causes) == 0 {
+		*left--
 	}
 	var below []fault
 	for _, c := range e.Causes {
+		if *left <= 0 {
+			break
+		}
 		if _, ok := c.ErrorKind.(*kind.PropertyNames); ok {
 			c.InstanceLocation = ownerOfName(e, c)
 		}
-		below = append(below, explain(c, schema, doc)...)
+		below = append(below, explainUpTo(left, c, schema, doc)...)
 	}
 	switch k := e.ErrorKind.(type) {
 	case *kind.FalseSchema:
@@ -151,7 +170,7 @@ func either(e *jsonschema.ValidationError, below []fault) []fault {
 			reasons = append(reasons, f.message)
 		}
 	}
-	return []fault{{e.InstanceLocation, RuleSchema, strings.Join(reasons, "; or ")}}
+	return []fault{{e.InstanceLocation, RuleSchema, text.Cut(strings.Join(reasons, "; or "), longestFault)}}
 }
 
 // unexpected explains a field that may not be there. When a step breaks a rule of

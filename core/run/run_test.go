@@ -75,9 +75,9 @@ func (v *env) save(id, body string) {
 
 func (v *env) start(workflow, input string) string {
 	v.t.Helper()
-	id, err := v.e.Start(v.t.Context(), v.conn, workflow, []byte(input), "wf_engine")
+	s, err := v.e.Start(v.t.Context(), v.conn, workflow, []byte(input), "wf_engine")
 	v.ok(err)
-	return id
+	return s.ID
 }
 
 // run saves a workflow with this body and starts it.
@@ -330,7 +330,7 @@ func TestWhatEventsSay(t *testing.T) {
 		}
 	}
 	want := []string{
-		`run.created | operator wf_engine | {"version":1,"workflow_id":"flow"}`,
+		`run.created | operator wf_engine | {"status":"running","version":1,"workflow_id":"flow"}`,
 		`scope.opened | engine | {"path":"","steps":["skips","tries","last"]}`,
 		`step.skipped | engine | {"path":"skips","reason":"condition"}`,
 		`step.queued | engine | {"path":"tries"}`,
@@ -644,7 +644,7 @@ func TestAnotherBuild(t *testing.T) {
 		version := v.one(`SELECT version_id::text FROM runs WHERE id = $1`, run)
 		var id int64
 		fmt.Sscan(version, &id)
-		v.e.versions[id] = readVersion([]byte(`{"steps": 5}`))
+		v.e.versions[id] = readVersion("flow", 1, []byte(`{"steps": 5}`))
 		v.complete(a, `{}`)
 		if why := v.one(`SELECT concat_ws(' ', status, error->>'code', error->>'message') FROM runs WHERE id = $1`, run); !strings.HasPrefix(why, map[bool]string{
 			false: "failed unknown_node this build of the engine cannot read the definition of the step: ",
@@ -687,8 +687,7 @@ func TestStartRefuses(t *testing.T) {
 		{"nope", `{}`, `there is no workflow "nope"`},
 		{"empty", `{}`, `there is no workflow "empty"`},
 		{"off", `{}`, `workflow off is switched off`},
-		{"later", `{}`, "workflow: concurrency: this version of the engine cannot limit how many runs there are at once\n" +
-			"a: require_approval: this version of the engine cannot ask for approval\n" +
+		{"later", `{}`, "a: require_approval: this version of the engine cannot ask for approval\n" +
 			"s/yes/each/x: require_approval: this version of the engine cannot ask for approval\n" +
 			"s/yes/each/l/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
 			"s/default/deep/default/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
@@ -1117,7 +1116,7 @@ func TestTwoReapersInACancelledRun(t *testing.T) {
 				}
 				once.Do(taken.Done)
 				taken.Wait()
-				if err := e.follow(t.Context(), db.New(tx), lost, terms{}); err != nil {
+				if _, err := e.follow(t.Context(), db.New(tx), lost, terms{}); err != nil {
 					return err
 				}
 				followed.Add(1)

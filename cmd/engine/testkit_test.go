@@ -3,6 +3,7 @@
 package main
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -15,7 +16,7 @@ func TestTestkitBuild(t *testing.T) {
 		"testkit.echo          no capabilities\n" +
 		"testkit.fail          no capabilities\n" +
 		"testkit.sleep         no capabilities\n"
-	if err := run(t.Context(), modules(), []string{"nodes"}, noEnv, nil, &out); err != nil || out.String() != want {
+	if err := run(t.Context(), modules(), []string{"nodes"}, noEnv, nil, &out, io.Discard); err != nil || out.String() != want {
 		t.Errorf("printed %q, error %v", &out, err)
 	}
 }

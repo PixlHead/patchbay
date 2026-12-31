@@ -13,7 +13,7 @@ import (
 
 const advanceSchedule = `-- name: AdvanceSchedule :exec
 UPDATE trigger_state
-SET next_fire_at = $3, last_fire_at = $4
+SET next_fire_at = $3, last_fire_at = COALESCE($4, last_fire_at)
 WHERE workflow_id = $1 AND trigger_id = $2
 `
 
@@ -24,7 +24,8 @@ type AdvanceScheduleParams struct {
 	LastFireAt pgtype.Timestamptz
 }
 
-// $1 workflow id, $2 trigger id, $3 next slot, $4 the slot just handled
+// $1 workflow id, $2 trigger id, $3 next slot, $4 the slot that a run was made for, or NULL when
+// slots were only skipped
 func (q *Queries) AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams) error {
 	_, err := q.db.Exec(ctx, advanceSchedule,
 		arg.WorkflowID,
@@ -458,17 +459,25 @@ func (q *Queries) CompleteStep(ctx context.Context, arg CompleteStepParams) (Com
 }
 
 const countRunningRuns = `-- name: CountRunningRuns :one
-SELECT count(*) AS running
+SELECT count(*) FILTER (WHERE status = 'running') AS running,
+       count(*) FILTER (WHERE status = 'queued')  AS queued
 FROM runs
-WHERE workflow_id = $1 AND status = 'running'
+WHERE workflow_id = $1 AND status IN ('queued', 'running')
 `
 
+type CountRunningRunsRow struct {
+	Running int64
+	Queued  int64
+}
+
+// A run that waits has a claim to the next free slot. So a new run finds the limit reached when
+// both together reach it, and does not overtake.
 // $1 workflow id
-func (q *Queries) CountRunningRuns(ctx context.Context, workflowID string) (int64, error) {
+func (q *Queries) CountRunningRuns(ctx context.Context, workflowID string) (CountRunningRunsRow, error) {
 	row := q.db.QueryRow(ctx, countRunningRuns, workflowID)
-	var running int64
-	err := row.Scan(&running)
-	return running, err
+	var i CountRunningRunsRow
+	err := row.Scan(&i.Running, &i.Queued)
+	return i, err
 }
 
 const countRunningSteps = `-- name: CountRunningSteps :one
@@ -502,11 +511,12 @@ func (q *Queries) CountScopesOpened(ctx context.Context, parentStepID pgtype.UUI
 const createRun = `-- name: CreateRun :one
 INSERT INTO runs (id, workflow_id, version_id, policy_version_id, status, lane,
                   priority, trigger_id, dedupe_key, scheduled_for, input, created_by,
-                  started_at, finished_at)
+                  error, started_at, finished_at)
 VALUES ($1, $2, $3, $4, $5, $6,
         $7, $8, $9, $10, $11, $12,
+        $13,
         CASE WHEN $5 = 'running' THEN now() END,
-        CASE WHEN $5 = 'skipped' THEN now() END)
+        CASE WHEN $5 IN ('skipped', 'failed') THEN now() END)
 ON CONFLICT (dedupe_key) DO NOTHING
 RETURNING id
 `
@@ -524,12 +534,16 @@ type CreateRunParams struct {
 	ScheduledFor    pgtype.Timestamptz
 	Input           []byte
 	CreatedBy       pgtype.UUID
+	Error           []byte
 }
 
 // Returns no row when a run with the same dedupe key already exists: this schedule slot
 // or webhook delivery has been handled, so do nothing.
-// $1 id, $2 workflow id, $3 version id, $4 policy version id, $5 status, $6 lane,
-// $7 priority, $8 trigger id, $9 dedupe key, $10 scheduled for, $11 input, $12 user id
+// A run that is over from the start, because of the limit or because a schedule could not start
+// it, never gets a started_at.
+// $1 id, $2 workflow id, $3 version id, $4 policy version id,
+// $5 status (queued | running | skipped | failed), $6 lane, $7 priority, $8 trigger id,
+// $9 dedupe key, $10 scheduled for, $11 input, $12 user id, $13 error, for failed
 func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, createRun,
 		arg.ID,
@@ -544,6 +558,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (pgtype.UU
 		arg.ScheduledFor,
 		arg.Input,
 		arg.CreatedBy,
+		arg.Error,
 	)
 	var id pgtype.UUID
 	err := row.Scan(&id)
@@ -696,13 +711,12 @@ func (q *Queries) DeleteTriggers(ctx context.Context, arg DeleteTriggersParams) 
 }
 
 const dueSchedules = `-- name: DueSchedules :many
-SELECT t.workflow_id, t.trigger_id, t.next_fire_at, now() AS db_now
+SELECT t.workflow_id, t.trigger_id, t.next_fire_at, now()::timestamptz AS db_now
 FROM trigger_state t
 JOIN workflows w ON w.id = t.workflow_id
 WHERE t.type = 'schedule' AND t.enabled AND w.enabled AND t.next_fire_at <= now()
 ORDER BY t.next_fire_at
 LIMIT $1
-FOR UPDATE OF t SKIP LOCKED
 `
 
 type DueSchedulesRow struct {
@@ -712,6 +726,8 @@ type DueSchedulesRow struct {
 	DbNow      pgtype.Timestamptz
 }
 
+// Takes no lock, because the workflow has to be locked first, as a save does. So two clocks can
+// see the same schedule: LockSchedule says who was first.
 // db_now is returned so the engine works out missed slots against the database clock.
 // $1 batch size
 func (q *Queries) DueSchedules(ctx context.Context, limit int32) ([]DueSchedulesRow, error) {
@@ -1063,6 +1079,26 @@ func (q *Queries) FailuresInScope(ctx context.Context, arg FailuresInScopeParams
 	return items, nil
 }
 
+const findRun = `-- name: FindRun :one
+SELECT id, status
+FROM runs
+WHERE dedupe_key = $1
+`
+
+type FindRunRow struct {
+	ID     pgtype.UUID
+	Status string
+}
+
+// The run that already has a dedupe key, for a webhook that is delivered again.
+// $1 dedupe key
+func (q *Queries) FindRun(ctx context.Context, dedupeKey pgtype.Text) (FindRunRow, error) {
+	row := q.db.QueryRow(ctx, findRun, dedupeKey)
+	var i FindRunRow
+	err := row.Scan(&i.ID, &i.Status)
+	return i, err
+}
+
 const findScope = `-- name: FindScope :one
 SELECT id, status, vars, error
 FROM scopes
@@ -1152,7 +1188,7 @@ func (q *Queries) FindWebhook(ctx context.Context, arg FindWebhookParams) (FindW
 const finishRun = `-- name: FinishRun :one
 UPDATE runs
 SET status = $2, output = $3, error = $4, finished_at = now()
-WHERE id = $1 AND status = 'running'
+WHERE id = $1 AND (status = 'running' OR (status = 'queued' AND $2 = 'canceled'))
 RETURNING workflow_id
 `
 
@@ -1163,7 +1199,8 @@ type FinishRunParams struct {
 	Error  []byte
 }
 
-// Called when the run's top scope (and its on_failure scope, if one ran) has finished.
+// Called when the run's top scope (and its on_failure scope, if one ran) has finished. A run that
+// is still queued can only be cancelled, in one transaction with RequestCancel.
 // $1 run id, $2 status (success | failed | canceled), $3 output, $4 error
 func (q *Queries) FinishRun(ctx context.Context, arg FinishRunParams) (string, error) {
 	row := q.db.QueryRow(ctx, finishRun,
@@ -1249,6 +1286,46 @@ func (q *Queries) FinishWaitingStep(ctx context.Context, arg FinishWaitingStepPa
 	var i FinishWaitingStepRow
 	err := row.Scan(&i.ScopeID, &i.RunID, &i.Path)
 	return i, err
+}
+
+const finishedRuns = `-- name: FinishedRuns :many
+SELECT id, status, output, error
+FROM runs
+WHERE id = ANY($1::uuid[]) AND finished_at IS NOT NULL
+`
+
+type FinishedRunsRow struct {
+	ID     pgtype.UUID
+	Status string
+	Output []byte
+	Error  []byte
+}
+
+// Those of these runs that are over, for the webhooks that wait for the output.
+// $1 run ids
+func (q *Queries) FinishedRuns(ctx context.Context, dollar_1 []pgtype.UUID) ([]FinishedRunsRow, error) {
+	rows, err := q.db.Query(ctx, finishedRuns, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FinishedRunsRow
+	for rows.Next() {
+		var i FinishedRunsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.Output,
+			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const foreachOutput = `-- name: ForeachOutput :one
@@ -1371,9 +1448,16 @@ type GetWorkflowRow struct {
 //	                   One AppendEvent per change, except the layout.
 //	First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
 //	                   then CurrentPolicy
-//	Start a run        LockWorkflow, GetWorkflow, CurrentPolicy, CountRunningRuns, CreateRun,
-//	                   ReadRun, CreateScope (the top scope), InsertStep (once per step of the
-//	                   scope), QueueStep (the steps with nothing to wait for), AppendEvent
+//	Start a run        GetWorkflow, and the check of the input, before the transaction. Then
+//	                   LockWorkflow, GetWorkflow again, CurrentPolicy, CountRunningRuns and
+//	                   CreateRun with the status that the limit leaves it. If it runs: ReadRun,
+//	                   CreateScope (the top scope), InsertStep (once per step of the scope),
+//	                   QueueStep (the steps with nothing to wait for). One AppendEvent per
+//	                   change. If CreateRun returns no row, FindRun says which run it was.
+//	Start a queued     In a transaction of its own, after the one that ended a run, and whenever
+//	run                QueuesWithRoom names the workflow: LockWorkflow, GetWorkflow,
+//	                   CountRunningRuns, NextQueuedRun, StartQueuedRun, ReadRun, CreateScope,
+//	                   and so on as above
 //	Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
 //	                   runs outside any transaction, with Heartbeat every few seconds.
 //	Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
@@ -1395,14 +1479,20 @@ type GetWorkflowRow struct {
 //	                   named it. The step after it waits until ListRunningInside is empty.
 //	Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
 //	                   CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
+//	                   The same for a queued run, which has no scope and no step.
 //	                   A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
 //	                   FinishRun if it was the last. One AppendEvent per change.
 //	Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
 //	                   InsertNotification, AppendEvent
 //	Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
 //	                   and the same follow-up as "Report a result"
-//	Clock              TryClockLock, DueSchedules, then per slot: CreateRun and its steps,
-//	                   and AdvanceSchedule
+//	Clock              DueSchedules on its own. Then one transaction for each slot that is run:
+//	                   LockWorkflow, LockSchedule, "Start a run" without its first lines, and
+//	                   AdvanceSchedule. One for each batch of slots that are skipped:
+//	                   LockWorkflow, LockSchedule, AppendEvent and AdvanceSchedule
+//	Webhook            FindWebhook, GetWorkflow and GetCredential, each on its own. Then "Start a
+//	                   run", which begins again if another version is current by then.
+//	                   FinishedRuns, on its own, for the callers that wait
 //	Timers and limits  DueTimers and OverdueContainers, each on its own. Then one transaction for
 //	                   each row. A timer: ReadRun, LockScope for the scope of the step,
 //	                   FinishWaitingStep for a wait, or StartContainer and the next scope for a
@@ -1414,6 +1504,9 @@ type GetWorkflowRow struct {
 //	                   UpdateCredential and AppendEvent for each, all in one transaction
 //
 // Rules for the code that calls these
+//   - LockWorkflow comes before every other lock: before the triggers of the workflow, and before
+//     a run. So a transaction that has locked a run never calls it. What a run leaves to do for
+//     its workflow when it ends, which is to start the next one, has its own transaction.
 //   - A fenced statement (CompleteStep, FailStep, CancelStep, Heartbeat) that returns no
 //     row means the worker no longer owns the step. Throw the result away and move on.
 //   - Lock the run first: with ReadRun, which any number of transactions can hold at once, or
@@ -1437,7 +1530,8 @@ type GetWorkflowRow struct {
 // Definitions
 // =====================================================================
 // The workflow and its current version. No row: it has never been saved.
-// Call after LockWorkflow.
+// Call after LockWorkflow. A start also calls it before, to check the input without the lock, and
+// begins again if the version is another one by then.
 // $1 workflow id
 func (q *Queries) GetWorkflow(ctx context.Context, id string) (GetWorkflowRow, error) {
 	row := q.db.QueryRow(ctx, getWorkflow, id)
@@ -2004,6 +2098,30 @@ func (q *Queries) LockRun(ctx context.Context, id pgtype.UUID) (LockRunRow, erro
 	return i, err
 }
 
+const lockSchedule = `-- name: LockSchedule :one
+SELECT t.next_fire_at
+FROM trigger_state t
+JOIN workflows w ON w.id = t.workflow_id
+WHERE t.workflow_id = $1 AND t.trigger_id = $2
+  AND t.type = 'schedule' AND t.enabled AND w.enabled AND t.next_fire_at <= now()
+FOR UPDATE OF t
+`
+
+type LockScheduleParams struct {
+	WorkflowID string
+	TriggerID  string
+}
+
+// Call after LockWorkflow. No row: another clock was faster, or the trigger was changed, removed
+// or switched off. next_fire_at can differ from what DueSchedules gave.
+// $1 workflow id, $2 trigger id
+func (q *Queries) LockSchedule(ctx context.Context, arg LockScheduleParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, lockSchedule, arg.WorkflowID, arg.TriggerID)
+	var next_fire_at pgtype.Timestamptz
+	err := row.Scan(&next_fire_at)
+	return next_fire_at, err
+}
+
 const lockScope = `-- name: LockScope :one
 SELECT id, run_id, parent_step_id, path, vars, status
 FROM scopes
@@ -2124,7 +2242,8 @@ LIMIT 1
 FOR UPDATE SKIP LOCKED
 `
 
-// After a run finishes and frees a concurrency slot. Call after LockWorkflow.
+// Call after LockWorkflow, when CountRunningRuns leaves a free slot. A run that is being
+// cancelled at this moment is passed over.
 // $1 workflow id
 func (q *Queries) NextQueuedRun(ctx context.Context, workflowID string) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, nextQueuedRun, workflowID)
@@ -2239,6 +2358,47 @@ func (q *Queries) QueueStep(ctx context.Context, arg QueueStepParams) (pgtype.UU
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const queuesWithRoom = `-- name: QueuesWithRoom :many
+SELECT w.id
+FROM (SELECT workflow_id,
+             count(*) FILTER (WHERE status = 'running') AS running,
+             count(*) FILTER (WHERE status = 'queued')  AS queued
+      FROM runs
+      WHERE status IN ('queued', 'running')
+      GROUP BY workflow_id) r
+JOIN workflows w ON w.id = r.workflow_id
+JOIN workflow_versions v ON v.id = w.current_version_id
+WHERE r.queued > 0 AND w.enabled
+  AND r.running < COALESCE((v.definition->'concurrency'->>'limit')::numeric, 'Infinity')
+ORDER BY w.id
+LIMIT $1
+`
+
+// Workflows that have a queued run and a free slot. Whoever ends a run starts the next one right
+// after. This finds what is left: that process died in between, the limit was raised or taken
+// away, or a cancel held the run and did not go through. The limit is that of the current
+// version. Takes no lock: whoever starts the run counts again after LockWorkflow.
+// $1 batch size
+func (q *Queries) QueuesWithRoom(ctx context.Context, limit int32) ([]string, error) {
+	rows, err := q.db.Query(ctx, queuesWithRoom, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const readItem = `-- name: ReadItem :one
@@ -2827,7 +2987,7 @@ SELECT pg_try_advisory_xact_lock(hashtextextended('engine.clock', 0)) AS locked
 // Schedules
 // =====================================================================
 // Optional. With it, one engine instance at a time does the clock's work.
-// Without it the row locks in DueSchedules and the dedupe key still prevent double starts.
+// Without it LockSchedule and the dedupe key still prevent double starts.
 func (q *Queries) TryClockLock(ctx context.Context) (bool, error) {
 	row := q.db.QueryRow(ctx, tryClockLock)
 	var locked bool
