@@ -1,6 +1,6 @@
 # Approvals, policy and the config file
 
-Design note for M6, as of 1 January 2027: who has to be asked before a step runs, how the answer gets to the step, and the one file that holds the engine's settings. **It waits for the owner's approval.** Nothing is built, and the changes to `spec/` in [m6-approvals.patch](m6-approvals.patch) are not applied.
+Design note for M6, as of 1 January 2027: who has to be asked before a step runs, how the answer gets to the step, and the one file that holds the engine's settings. The owner approved it on 1 January 2027, together with the changes to `spec/` in [m6-approvals.patch](m6-approvals.patch). Nothing is built yet. Session 1 of the build applies the patch.
 
 ## In short
 
@@ -16,9 +16,9 @@ Design note for M6, as of 1 January 2027: who has to be asked before a step runs
 
 Decided before this note: a remembered approval lasts for the rest of that run, and it covers agents' tools only, not a gated step repeated in a `foreach`.
 
-Open. The links lead to the reasons.
+On 1 January 2027 the owner approved all 19, with one addition to number 10. The links lead to the reasons.
 
-| # | Question | Recommended |
+| # | Question | Approved |
 | --- | --- | --- |
 | 1 | May `spec/` change as in the patch? It has migration `002`, `queries.sql`, a schema and an example for the config file, the two check scripts, and two descriptions in the workflow schema | Yes. See [the SQL](#what-the-sql-cannot-do-yet) |
 | 2 | Which format has the config file, and how is it found? | JSON, like the definitions, and checked against a schema. `PATCHBAY_CONFIG_FILE` names it. YAML would need a new dependency. See [the file](#the-config-file) |
@@ -29,7 +29,7 @@ Open. The links lead to the reasons.
 | 7 | How does a policy come into force? | By a command, `engine policy apply`. See [changing it](#changing-the-policy) |
 | 8 | Which policy does a run follow if it changes meanwhile? | The one it started with. A run that waited in a queue follows the one of its start, not of its creation |
 | 9 | How long does a request wait? | 24 hours, or the policy's `approval_timeout`. An approval step's own `timeout` wins. The `timeout` of a gated node does not count the wait, but that of a container around it does |
-| 10 | Who decides, as long as there is no login? | The user `admin`, made by the engine on first use. `--user` names another. The command **cannot prove** who types it. See [who decides](#who-decides) |
+| 10 | Who decides, as long as there is no login? | Always `admin`, made by the engine on first use. **Once there are users, each decision names the user who made it.** Until then the command cannot prove who types it. See [who decides](#who-decides) |
 | 11 | Is an approved tool call remembered unless the approver says otherwise? | Yes, as D9 says. `--once` is the exception |
 | 12 | An agent sits in a `foreach` with 10 items. Is that one agent or ten? | One. Otherwise "the rest of that run" would end with each item. See [remembered approvals](#remembered-approvals) |
 | 13 | A node can be granted twice, under two names. Does approving one cover the other? | No. The name counts, because the two can have different fixed parameters |
@@ -149,8 +149,8 @@ An approval step does the same without an input. Its `message` and `details` are
 | --- | --- |
 | `engine approvals list` | What is waiting, the most urgent first |
 | `engine approvals show <id>` | Everything: the node, the full input, why it asks, until when |
-| `engine approvals approve <id> [--once] [--comment <text>] [--user <name>]` | |
-| `engine approvals deny <id> [--comment <text>] [--user <name>]` | |
+| `engine approvals approve <id> [--once] [--comment <text>]` | |
+| `engine approvals deny <id> [--comment <text>]` | |
 
 - **`show` is not in the plan.** A list has no room for an input, and nobody should approve what they have not seen.
 - **Control characters are shown as escapes,** also those that change the direction of writing. Otherwise an input that a model wrote could look like another one.
@@ -172,7 +172,9 @@ A failed step then does what every failed step does: `on_error` and `on_failure`
 ### Who decides
 
 - **No user exists today,** and a decision must name one. The engine makes `admin` the first time that someone decides, with the event `user.created`. M8 gives that user a password.
-- **The command cannot prove who types it.** Whoever has the password of `wf_engine` can decide as any user who is not disabled. So each `approval.decided` has `via: command`, and M8's login will have another value.
+- **Until M8 it is always `admin`.** The command has no option for another name, because there is no other user.
+- **Once there are users,** the approver is the user who is signed in: in the request (`decided_by`), in the event, in the output of an approval step, and in the error of a denied one. The tables have a place for it already, so M8 needs no migration for this. It must also say how the command knows its user.
+- **The command cannot prove who types it.** Whoever has the password of `wf_engine` can decide as `admin`. So each `approval.decided` has `via: command`, and M8's login will have another value.
 - **A disabled user cannot decide,** also not when they are disabled at the same moment. There is no command to disable one before M8, so the test does it in SQL.
 - **The comment** is stored with the request and, for a denial, in the error of the step. It is never in an event, because the log is kept forever.
 
@@ -349,7 +351,7 @@ Three, in this order, each on its own branch and merged before the next.
 - **No reminder** before a request expires.
 - **M7:** calls the function for tool calls, and goes on with the agent after the answer. The time limit of an agent does not stop while a call waits, so M7 has to say what happens then.
 - **M7:** the profiles of model providers in the config file.
-- **M8:** a login, so that a decision proves who made it. Commands or pages for disabling users.
+- **M8:** a login, and the signed-in user as the approver in place of `admin` (number 10). Commands or pages for disabling users.
 - **M9:** the page `/approvals/<id>`. Until then, leave `web_url` out.
 - **Roles:** `approvers` accepts only `admin`, as the schema says.
 - **The limits of webhooks** in the config file, when someone needs others.

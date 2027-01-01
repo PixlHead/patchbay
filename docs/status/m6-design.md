@@ -1,10 +1,12 @@
 # M6 session 1: the design of approvals, policy and the config file
 
-As of 1 January 2027, on branch `claude/gracious-bell-rzp0s3`, from `master` at `0e9bda4`. This is a design only. **It waits for the owner's approval.**
+As of 1 January 2027, on branch `claude/gracious-bell-rzp0s3`, from `master` at `0e9bda4`. This is a design only.
+
+**Since then:** the owner has approved the note and the patch, with an addition to number 10.
 
 ## What was written
 
-- [engine-config.md](../design/engine-config.md): the config file, the policy, asking, deciding, remembered approvals, the ping, the locks with what I measured, the events, and three sessions to build it in. [One table](../design/engine-config.md#the-owners-decisions) has all 19 questions for the owner.
+- [engine-config.md](../design/engine-config.md): the config file, the policy, asking, deciding, remembered approvals, the ping, the locks with what I measured, the events, and three sessions to build it in. [One table](../design/engine-config.md#the-owners-decisions) has all 19 questions for the owner, with the answers.
 - [m6-approvals.patch](../design/m6-approvals.patch): migration `002`, nine new statements, eight changed ones and one that goes, the schema of the config file with an example, both check scripts, two descriptions in the workflow schema, and a test plan. **It is not applied.**
 - [m5-webhooks.md](m5-webhooks.md) says now that CI has passed.
 
@@ -65,6 +67,10 @@ The tests and the throwaway engine are not in the repository. The test plan is i
 
 There is no new dependency.
 
+## Decided by the owner
+
+On 1 January 2027, [all 19 questions](../design/engine-config.md#the-owners-decisions) in the note, as proposed. Number 1 is the approval to change `spec/` as in the patch, and nothing else there. For number 10 the owner added: the approver is `admin` for now, and once there are users, a decision names the user who made it. So the note has no `--user` option any more.
+
 ## Open questions
 
-[All 19](../design/engine-config.md#the-owners-decisions) in the note. Number 1 is the approval to change `spec/` as in the patch.
+None.

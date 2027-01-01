@@ -2,8 +2,8 @@ Statements for spec/db/queries.sql, the migration spec/db/002_approvals.sql, the
 engine's config file, the checks in spec/checks that follow from them, and two descriptions in
 spec/schema/workflow.schema.json. All for approvals and policy (M6).
 
-NOT applied. It needs the owner's approval first: decision 1 in docs/design/engine-config.md, which
-has the reasons too. Session 1 of the build applies it.
+NOT applied yet. The owner approved it as written on 1 January 2027: decision 1 in
+docs/design/engine-config.md, which has the reasons too. Session 1 of the build applies it.
 
 New files:
   spec/db/002_approvals.sql               three columns of approvals, an index, and two triggers that
