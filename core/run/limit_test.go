@@ -221,7 +221,7 @@ func TestAReaperThatEndsSeveralRuns(t *testing.T) {
 	v.claim("a")
 	_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour'`)
 	v.ok(err)
-	lost, err := v.e.Reap(t.Context(), v.conn, time.Minute)
+	lost, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts)
 	v.ok(err)
 	if len(lost) != 2 {
 		t.Fatalf("%d steps lost", len(lost))

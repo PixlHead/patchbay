@@ -58,20 +58,21 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts the runs of schedules and those that wait for their turn, sends the engine's own pings, and receives [webhooks](#webhooks) if it has an address for them. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
-They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no schedule starts a run, no `wait` ends and no `loop` goes on after its `delay`.
+They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Everything else that `serve` can be told is in [the config file](#the-config-file). Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no schedule starts a run, no `wait` ends and no `loop` goes on after its `delay`.
 
 On the first Ctrl-C or SIGTERM, `serve` and `worker` take no more steps and wait up to 30 seconds for those that are running. A second one ends them at once. `docker stop` waits only 10 seconds unless told otherwise, so raise its limit above 30.
 
-A step whose worker died is found after about 30 seconds. It runs again if its node is marked as safe to repeat, at most 3 times. Otherwise it fails with `worker_lost`.
+A step whose worker died is found after about 30 seconds. It runs again if its node is marked as safe to repeat, at most 3 times unless [`defaults.restarts`](#the-config-file) says otherwise. Otherwise it fails with `worker_lost`.
 
-The engine sends a ping to Discord when a step lost its worker and when a run failed. Store the webhook as a credential and name it in `PATCHBAY_PING_CREDENTIAL`:
+The engine sends a ping to Discord when a step lost its worker and when a run failed. Store the webhook as a credential and name it in [the config file](#the-config-file):
 
 ```bash
 engine credentials add ops_pings --type discord.webhook < webhook.json   # {"url": "https://discord.com/api/webhooks/..."}
-PATCHBAY_PING_CREDENTIAL=ops_pings engine serve
+echo '{"config_version": "v1alpha1", "notifier": {"credential": "ops_pings"}}' > config.json
+PATCHBAY_CONFIG_FILE=config.json engine serve
 ```
 
-Without it the pings wait in the database, and all go out once it is set.
+Without a `notifier` the pings wait in the database, and all go out once there is one.
 
 A workflow that uses `require_approval`, or a step of the type `agent` or `approval` can be saved but not started.
 
@@ -100,7 +101,7 @@ Once the workflow is saved, `engine serve` starts a run for each slot. Any numbe
 | A number | That many of the newest slots, the oldest of them first |
 | `none` | None. A slot counts as missed when it is more than a minute late |
 | `unlimited` | All of them. A year of minutes gives 525,600 runs |
-| Not given | What `PATCHBAY_CATCH_UP` says: also a number, `none` or `unlimited`. Without it, 10 |
+| Not given | What `defaults.catch_up` in [the config file](#the-config-file) says: also a number, `none` or `unlimited`. Without it, 10 |
 
 The other slots are named in the event log, as `trigger.slots_skipped`.
 
@@ -115,14 +116,15 @@ The other slots are named in the event log, as `trigger.slots_skipped`.
 "triggers": [{"id": "alert", "type": "webhook", "path": "/disk-alert", "auth": {"type": "bearer", "credential": "alert_secret"}, "dedupe_header": "X-Delivery-Id"}]
 ```
 
-`engine serve` receives them if `PATCHBAY_LISTEN` has an address. Every path begins with `/webhooks`:
+`engine serve` receives them if `webhooks.listen` in [the config file](#the-config-file) has an address. Every path begins with `/webhooks`:
 
 ```bash
 (umask 077 && jq -n --arg secret "$(openssl rand -hex 32)" '{$secret}' > secret.json) && < secret.json engine credentials add alert_secret --type engine.webhook_secret
 ```
 
 ```bash
-PATCHBAY_LISTEN=127.0.0.1:8080 engine serve
+echo '{"config_version": "v1alpha1", "webhooks": {"listen": "127.0.0.1:8080"}}' > config.json
+PATCHBAY_CONFIG_FILE=config.json engine serve
 ```
 
 ```bash
@@ -195,9 +197,53 @@ The credential types come with the nodes: `ssh.key` and `discord.webhook`. The e
 
 To change the key, put a new line above the old one, restart every `serve` and `worker`, run `rotate --key`, and then delete the old line. They read the file only when they start, and fail the steps whose credentials need a key they do not have.
 
+### The config file
+
+`PATCHBAY_CONFIG_FILE` names a JSON file with the settings of an installation. [This example](spec/examples/engine-config.json) has every key, and [the schema](spec/schema/engine-config.schema.json) describes them.
+
+| Key | What it is | If it is left out |
+| --- | --- | --- |
+| `config_version` | `v1alpha1` | The file is refused |
+| `policy` | [What needs a person's approval](#the-policy) | The policy in the database stays as it is, whatever it says |
+| `notifier.credential` | The name of the credential of the type `discord.webhook` that the engine's own pings go to | Without `notifier`, no pings are sent. They wait |
+| `notifier.web_url` | Where the web interface is, for links in pings about approvals. Nothing uses it yet | |
+| `defaults.catch_up` | How many missed slots are run for a schedule without `catch_up`: a number, `none` or `unlimited` | 10 |
+| `defaults.restarts` | How often a step goes back to the queue because its worker died, from 0 to 20. With 0 it always fails | 3 |
+| `webhooks.listen` | Where [webhooks](#webhooks) are received, such as `127.0.0.1:8080` | Nowhere |
+
+- **No secret belongs in it.** It names a credential, and the passwords and the key file stay in the environment.
+- **`engine serve` reads it when it starts,** and refuses a file with a mistake: it lists each key that is wrong or that it does not know. `engine worker` does not need the file.
+- **Give every `engine serve` the same `defaults` and `policy`.** The engine can check that for the policy only.
+- **It replaces `PATCHBAY_CATCH_UP`, `PATCHBAY_LISTEN` and `PATCHBAY_PING_CREDENTIAL`.** `engine serve` refuses to start while one of them is set, and says which key takes its place.
+
+### The policy
+
+```json
+"policy": {"require_approval": {"external.delete": "always", "remote.exec": "agents"}, "approval_timeout": "24h"}
+```
+
+It has a rule for each capability that needs approval. `engine nodes` shows which node has which.
+
+**This version stores the policy but does not ask for approval yet.** No step waits because of a rule, and the engine says so when a policy has one. Steps of the type `approval` and `require_approval` are still refused.
+
+| Rule | Who will have to ask |
+| --- | --- |
+| `always` | Steps, and the tools of agents |
+| `agents` | Only the tools of agents |
+| None | Nobody. `{}` has no rules |
+
+`approval_timeout` is how long a request will wait for an answer, 24 hours unless given.
+
+| Command | What it does |
+| --- | --- |
+| `engine policy` | Shows the policy in force, which is the newest one in the database |
+| `engine policy apply` | Puts the one in the config file in force, as a new version. If it means the same as the one in force, nothing happens |
+
+A run keeps the policy that it started with. `engine serve` refuses to start if the file has another policy than the database, so after a change, run `engine policy apply` first. An empty `policy` counts as one without rules. No `policy` at all is not compared.
+
 ### Settings
 
-The Makefile gives each of these but the last four a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last two a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker`, `policy` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
@@ -209,9 +255,7 @@ The Makefile gives each of these but the last four a default for development. Th
 | `PATCHBAY_DB_OWNER_PASSWORD` | | The password of `wf_owner` |
 | `PATCHBAY_DB_ENGINE_PASSWORD` | | The password of `wf_engine`, used when the role is created and by every command that signs in as that role |
 | `PATCHBAY_CREDENTIAL_KEY_FILE` | | The file with the keys that encrypt the credentials |
-| `PATCHBAY_PING_CREDENTIAL` | | The credential of the type `discord.webhook` that `engine serve` sends its pings to. It can be left out |
-| `PATCHBAY_CATCH_UP` | | How many missed slots `engine serve` runs for a schedule without `catch_up`: a number, `none` or `unlimited`. 10 if it is left out. Give every `engine serve` the same |
-| `PATCHBAY_LISTEN` | | Where `engine serve` receives webhooks, such as `127.0.0.1:8080`. Without it, nowhere |
+| `PATCHBAY_CONFIG_FILE` | | [The config file](#the-config-file), which `serve` and `policy apply` read. Without it, `serve` starts with the defaults |
 
 ### Several sessions side by side
 

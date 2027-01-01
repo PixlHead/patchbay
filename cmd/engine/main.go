@@ -30,11 +30,15 @@ commands:
                    run everything until it is stopped: a worker, the search for steps whose
                    worker died or whose time is up, the runs of schedules, the start of runs
                    that wait for others to end, the engine's own pings, and the webhooks if
-                   PATCHBAY_LISTEN has an address for them. The lanes are default and timed,
+                   the config file has an address for them. The lanes are default and timed,
                    and it takes both unless told otherwise
   worker --lanes <list> [--slots <n>]
                    a worker only: carry out the steps of runs until it is stopped. Like
                    serve it runs 10 steps at once unless told otherwise
+
+  policy           show the policy in force, which says what needs a person's approval
+  policy apply     put the policy of the config file in force, for the runs that start from
+                   then on
 
   credentials add <name> --type <type>
                    store a new credential, such as one of the type ssh.key
@@ -44,6 +48,8 @@ commands:
                    encrypt every credential again with the first key in the key file
   credentials delete <name>
                    delete a credential
+
+PATCHBAY_CONFIG_FILE names the config file, which "serve" and "policy apply" read.
 
 "credentials add" and "credentials rotate <name>" read the value from standard input, as
 a JSON object with a string for each field. Never write it as an argument.
@@ -86,6 +92,8 @@ func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(s
 		return runServe(ctx, modules, args, getenv, out)
 	case "worker":
 		return runWorker(ctx, modules, args, getenv, out)
+	case "policy":
+		return runPolicy(ctx, args, getenv, out, notes)
 	case "credentials":
 		return runCredentials(ctx, modules, args, getenv, in, out)
 	}

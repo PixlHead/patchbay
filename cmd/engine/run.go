@@ -84,6 +84,10 @@ func withEngine(ctx context.Context, modules []sdk.Module, getenv func(string) s
 	if err != nil {
 		return err
 	}
+	return withDatabase(ctx, getenv, func(conn *pgx.Conn) error { return do(conn, runs.New(nodes)) })
+}
+
+func withDatabase(ctx context.Context, getenv func(string) string, do func(*pgx.Conn) error) error {
 	cfg, err := migrate.EngineConfigFromEnv(getenv)
 	if err != nil {
 		return err
@@ -96,7 +100,7 @@ func withEngine(ctx context.Context, modules []sdk.Module, getenv func(string) s
 	if err := save.Prepare(ctx, conn); err != nil {
 		return err
 	}
-	return do(conn, runs.New(nodes))
+	return do(conn)
 }
 
 // notDone lists the reasons when there can be several.

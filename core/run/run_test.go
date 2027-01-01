@@ -137,7 +137,7 @@ func (v *env) reap(a Attempt) {
 	v.t.Helper()
 	_, err := v.conn.Exec(v.t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE id = $1`, a.Step)
 	v.ok(err)
-	steps, err := v.e.Reap(v.t.Context(), v.conn, time.Minute)
+	steps, err := v.e.Reap(v.t.Context(), v.conn, time.Minute, DefaultRestarts)
 	v.ok(err)
 	if len(steps) != 1 {
 		v.t.Fatalf("reaped %d steps", len(steps))
@@ -614,7 +614,7 @@ func TestListsNestedTooDeeply(t *testing.T) {
 	v.claim("c")
 	_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE status = 'running'`)
 	v.ok(err)
-	taken, err := v.e.Reap(t.Context(), v.conn, time.Minute)
+	taken, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts)
 	if len(taken) != 2 || err != nil {
 		t.Errorf("reaped %d steps, error %v", len(taken), err)
 	}
@@ -822,7 +822,7 @@ func TestOrderOfEvents(t *testing.T) {
 		}
 	}
 	backwards(`last_ping = now() - interval '1 hour'`)
-	_, err := v.e.Reap(t.Context(), v.conn, time.Minute)
+	_, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts)
 	v.ok(err)
 	backwards(`priority = priority`)
 	// An index on the path would hide a missing sort.
@@ -880,7 +880,7 @@ func TestSeveralLostSteps(t *testing.T) {
 		t.Helper()
 		_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE status = 'running'`)
 		v.ok(err)
-		_, err = v.e.Reap(t.Context(), v.conn, time.Minute)
+		_, err = v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts)
 		v.ok(err)
 	}
 	body := steps(node("a", `"needs": [], "node": "t.unsafe"`), node("b", `"needs": []`), node("c", `"needs": [], "node": "t.unsafe"`))
@@ -1107,7 +1107,7 @@ func TestTwoReapersInACancelledRun(t *testing.T) {
 				if _, err := tx.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE run_id = $1 AND path = $2`, run, path); err != nil {
 					return err
 				}
-				lost, err := lostSteps(t.Context(), db.New(tx), time.Minute)
+				lost, err := lostSteps(t.Context(), db.New(tx), time.Minute, DefaultRestarts)
 				if err != nil {
 					return err
 				}

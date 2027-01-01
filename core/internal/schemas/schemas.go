@@ -21,12 +21,18 @@ import (
 
 const base = "https://example.invalid/"
 
-// Workflow and Manifest are the two schemas of the contract: the document itself
+// Workflow, Manifest and Config are the schemas of the contract: the document itself
 // and the compiled form. They are part of the binary, so a fault in one is a bug.
 var (
 	Workflow = load("schema/workflow.schema.json")
 	Manifest = load("schema/node-manifest.schema.json")
+	Config   = load("schema/engine-config.schema.json")
 )
+
+// Policy is the part of Config that describes a policy. The database has policies on their own.
+var Policy = sync.OnceValue(func() Contract {
+	return compiled("the policy", map[string]any{"$ref": "#/$defs/policy", "$defs": Config().Doc["$defs"]})
+})
 
 // Contract is one of the schemas in spec/.
 type Contract struct {
@@ -44,12 +50,16 @@ func load(name string) func() Contract {
 		if err := Decode(b, &doc); err != nil {
 			panic(fmt.Sprintf("%s: %v", name, err))
 		}
-		s, err := Compile(doc)
-		if err != nil {
-			panic(fmt.Sprintf("%s: %v", name, err))
-		}
-		return Contract{doc, s}
+		return compiled(name, doc)
 	})
+}
+
+func compiled(name string, doc map[string]any) Contract {
+	s, err := Compile(doc)
+	if err != nil {
+		panic(fmt.Sprintf("%s: %v", name, err))
+	}
+	return Contract{doc, s}
 }
 
 // Decode reads one JSON value. It refuses a key that appears twice, which other

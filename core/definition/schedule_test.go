@@ -47,16 +47,3 @@ func TestTriggerInput(t *testing.T) {
 		t.Errorf("without an input: %s, %v", got, err)
 	}
 }
-
-func TestParseCatchUp(t *testing.T) {
-	for text, want := range map[string]CatchUp{"none": {}, "unlimited": {Unlimited: true}, "1": {Max: 1}, "250": {Max: 250}} {
-		if got, err := ParseCatchUp(text); err != nil || got != want {
-			t.Errorf("%s: %v, %v", text, got, err)
-		}
-	}
-	for _, text := range []string{"0", "-1", "ten", "1.5", "None", " 5", "", "99999999999999999999"} {
-		if got, err := ParseCatchUp(text); err == nil {
-			t.Errorf("%q was read as %v", text, got)
-		}
-	}
-}

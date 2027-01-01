@@ -314,7 +314,7 @@ func storm(v *env, w weather, body string) {
 		conn, e := connect(), New(v.e.nodes)
 		others.Go(func() {
 			for ctx.Err() == nil && active.Load() != 0 {
-				_, err := e.Reap(ctx, conn, 2500*time.Microsecond)
+				_, err := e.Reap(ctx, conn, 2500*time.Microsecond, DefaultRestarts)
 				check("reap", err)
 				time.Sleep(3 * time.Millisecond)
 			}

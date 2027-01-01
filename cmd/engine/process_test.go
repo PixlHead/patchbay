@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -66,6 +67,8 @@ func TestProcesses(t *testing.T) {
 		"the usual catch-up":  testUsualCatchUp,
 		"a webhook":           testWebhook,
 		"a flood of calls":    testFloodOfCalls,
+		"no restarts":         testNoRestarts,
+		"another policy":      testAnotherPolicy,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -78,10 +81,23 @@ func TestProcesses(t *testing.T) {
 			}
 			s.env = append(os.Environ(), "PATCHBAY_DB_HOST="+cfg.Host, "PATCHBAY_DB_PORT="+strconv.Itoa(int(cfg.Port)), "PATCHBAY_DB_NAME="+cfg.Database,
 				"PATCHBAY_DB_ENGINE_PASSWORD="+cfg.EnginePassword, "PATCHBAY_CREDENTIAL_KEY_FILE="+keys,
-				"PATCHBAY_DB_ADMIN_PASSWORD=", "PATCHBAY_DB_OWNER_PASSWORD=")
+				"PATCHBAY_DB_ADMIN_PASSWORD=", "PATCHBAY_DB_OWNER_PASSWORD=", "PATCHBAY_CONFIG_FILE=")
 			test(s)
 		})
 	}
+}
+
+// config gives the processes that start from now on a config file of their own. The environment before
+// stays as it was.
+func (s *system) config(more object) {
+	s.Helper()
+	settings := object{"config_version": "v1alpha1"}
+	maps.Copy(settings, more)
+	b, err := json.Marshal(settings)
+	if err != nil {
+		s.Fatal(err)
+	}
+	s.env = append(slices.Clone(s.env), "PATCHBAY_CONFIG_FILE="+writeFile(s.T, s.TempDir(), "config.json", b))
 }
 
 // engine runs a command to its end and returns what it printed.
@@ -346,7 +362,7 @@ func testKilledWorker(s *system) {
 	for name, path := range map[string]string{"silent": "/silent/", "ops": "/ops/"} {
 		s.engineWith(`{"url": "`+discord.URL+path+token+`"}`, "credentials", "add", name, "--type", "discord.webhook")
 	}
-	s.env = append(s.env, "PATCHBAY_PING_CREDENTIAL=ops")
+	s.config(object{"notifier": object{"credential": "ops"}})
 
 	reaper, victim := s.reaper(), s.worker()
 	safe := s.start(workflow(nap("2s")))
@@ -441,7 +457,7 @@ func testStopAndStart(s *system) {
 	if got := s.one(`SELECT string_agg(path || ' ' || status, ', ' ORDER BY seq) FROM steps`); got != "a success, b queued" {
 		s.Errorf("after the stop: %s", got)
 	}
-	if out := first.out.String(); !strings.Contains(out, ": lanes default, timed, 10 slots\nPATCHBAY_PING_CREDENTIAL is not set, so no pings are sent. They wait until it is\nPATCHBAY_LISTEN is not set, so no webhooks are received\n") {
+	if out := first.out.String(); !strings.Contains(out, ": lanes default, timed, 10 slots\nthe config has no notifier, so no pings are sent. They wait until it has one\nthe config has no webhooks.listen, so no webhooks are received\n") {
 		s.Errorf("printed %s", out)
 	}
 	second := s.launch("serve")
@@ -727,7 +743,7 @@ func testUsualCatchUp(s *system) {
 	s.schedule(strconv.Itoa(first.Hour()), first.Add(30*time.Minute), nil)
 	again("without the setting", "10 20")
 	// Another hour, and all its 60 slots.
-	s.env = append(s.env, "PATCHBAY_CATCH_UP=2")
+	s.config(object{"defaults": object{"catch_up": 2}})
 	first = first.Add(-time.Hour)
 	s.schedule(strconv.Itoa(first.Hour()), first, nil)
 	again("with it", "12 78")
@@ -743,7 +759,7 @@ func (s *system) receiver() (*started, string) {
 	address := l.Addr().String()
 	l.Close()
 	before := s.env
-	s.env = append(slices.Clone(before), "PATCHBAY_LISTEN="+address)
+	s.config(object{"webhooks": object{"listen": address}})
 	p := s.launch("serve")
 	s.env = before
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
@@ -917,4 +933,61 @@ func testFloodOfCalls(s *system) {
 		s.Error("too many events about refused calls")
 	}
 	s.stop(p)
+}
+
+// With defaults.restarts at 0, a step whose worker died fails, though its node is safe.
+func testNoRestarts(s *system) {
+	s.config(object{"defaults": object{"restarts": 0}})
+	s.reaper()
+	victim := s.worker()
+	run := s.start(workflow(nap("1h")))
+	s.until("running", `SELECT status FROM steps`)
+	s.kill(victim)
+	s.ends(run, "failed")
+	s.wantEvents(run, lostForAll)
+}
+
+// The file's policy does not come into force by itself. Until it is applied no engine starts with it,
+// and none of them touches a run.
+func testAnotherPolicy(s *system) {
+	before := s.env
+	s.config(object{"policy": object{"require_approval": object{"external.delete": "always"}}})
+	run := s.start(workflow(object{"id": "a", "type": "node", "node": "testkit.echo"}))
+	refused := func(want string) {
+		s.Helper()
+		ctx, cancel := context.WithTimeout(s.Context(), 20*time.Second) // one that is not refused goes on
+		defer cancel()
+		cmd := exec.CommandContext(ctx, s.binary, "serve")
+		cmd.Env = s.env
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "engine: the config file has another policy than the database, where "+want+" is in force.") {
+			s.Errorf("serve ended with %v and printed %s", err, out)
+		}
+	}
+	refused("version 1")
+	if got := s.one(`SELECT status || (SELECT count(*) FROM events WHERE type LIKE 'worker.%') FROM steps`); got != "queued0" {
+		s.Errorf("the step, and events of workers: %s", got)
+	}
+	const note = "\nthe policy has rules, but this version of the engine does not ask for approval yet: no step waits because of them"
+	if got := s.engine("policy", "apply"); got != "policy: version 2 is in force (was version 1)"+note {
+		s.Errorf("printed %q", got)
+	}
+	s.stop(s.launchUntil("serve", run))
+
+	// An engine whose file says nothing about the policy takes any. One with an empty policy does not.
+	s.env = before
+	s.stop(s.launchUntil("serve", s.engine("run", "flow")))
+	s.config(object{"policy": object{}})
+	refused("version 2")
+	if got := s.one(`SELECT string_agg(p.version::text, ' ' ORDER BY r.created_at) FROM runs r JOIN policy_versions p ON p.id = r.policy_version_id`); got != "1 2" {
+		s.Errorf("the policies of the two runs: %s, want 1 2", got)
+	}
+}
+
+// launchUntil starts an engine that carries a run to its end.
+func (s *system) launchUntil(command, run string) *started {
+	s.Helper()
+	p := s.launch(command)
+	s.ends(run, "success")
+	return p
 }

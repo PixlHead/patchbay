@@ -506,7 +506,7 @@ func TestALostStepBesideAContainer(t *testing.T) {
 	v.claim("n")
 	_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '1 hour' WHERE status = 'running'`)
 	v.ok(err)
-	taken, err := v.e.Reap(t.Context(), v.conn, time.Minute)
+	taken, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts)
 	if len(taken) != 2 || err != nil {
 		t.Errorf("reaped %d steps, error %v", len(taken), err)
 	}
