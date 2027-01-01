@@ -68,7 +68,7 @@ On Go 1.27.5 and an installed Postgres 16.16, in the session's own container.
 | `go mod tidy -diff` in every module | No difference |
 | `make test` and `make generate-check` themselves | **Not run:** there is no Docker daemon. The SQL and the generated code have not changed |
 | The two Python scripts in `spec/checks` | **Not run,** as `spec/` has not changed. Their Go versions pass |
-| CI | **Not run:** it runs on pull requests and `master` only |
+| CI | Pass, on [pull request 37](https://github.com/PixlHead/patchbay/pull/37) and on `master` at `0e9bda4`. It had not run yet when this report was written |
 
 ## Not done
 
