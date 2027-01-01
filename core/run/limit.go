@@ -71,7 +71,11 @@ func (e *Engine) StartNext(ctx context.Context, conn Database, workflow string) 
 		if err != nil || !id.Valid {
 			return err
 		}
-		if _, err := q.StartQueuedRun(ctx, id); err != nil {
+		policy, err := currentPolicy(ctx, q) // it may have changed while the run waited
+		if err != nil {
+			return err
+		}
+		if _, err := q.StartQueuedRun(ctx, db.StartQueuedRunParams{ID: id, PolicyVersionID: policy}); err != nil {
 			return err
 		}
 		started = true

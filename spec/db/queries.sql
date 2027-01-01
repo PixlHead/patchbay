@@ -1,5 +1,6 @@
 -- queries.sql
--- The statements the engine runs against 001_init.sql. Reference, not a migration.
+-- The statements the engine runs against 001_init.sql and 002_approvals.sql. Reference, not a
+-- migration.
 --
 -- Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec").
 -- "make generate" writes the Go functions in core/internal/db from this file.
@@ -15,6 +16,8 @@
 --                      One AppendEvent per change, except the layout.
 --   First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
 --                      then CurrentPolicy
+--   Change the policy  CurrentPolicy, InsertPolicyVersion with the next version, AppendEvent. If
+--                      it returned no row, begin again
 --   Start a run        GetWorkflow, and the check of the input, before the transaction. Then
 --                      LockWorkflow, GetWorkflow again, CurrentPolicy, CountRunningRuns and
 --                      CreateRun with the status that the limit leaves it. If it runs: ReadRun,
@@ -23,13 +26,13 @@
 --                      change. If CreateRun returns no row, FindRun says which run it was.
 --   Start a queued     In a transaction of its own, after the one that ended a run, and whenever
 --   run                QueuesWithRoom names the workflow: LockWorkflow, GetWorkflow,
---                      CountRunningRuns, NextQueuedRun, StartQueuedRun, ReadRun, CreateScope,
---                      and so on as above
+--                      CountRunningRuns, NextQueuedRun, CurrentPolicy, StartQueuedRun, ReadRun,
+--                      CreateScope, and so on as above
 --   Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
 --                      runs outside any transaction, with Heartbeat every few seconds.
 --   Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
 --                      EnclosingScopes, and whatever follows from the definition: QueueStep,
---                      SkipStep, FailPendingStep, HoldStepForApproval, StartTimer, or
+--                      SkipStep, FailPendingStep, "Ask for approval", StartTimer, or
 --                      StartContainer with CreateScope and InsertStep for what it opens.
 --                      ReadResults first, for the steps that an expression names. When the scope
 --                      has no open steps left: FinishScope, then ChildFinished on the step that
@@ -38,21 +41,30 @@
 --                      in one transaction. ReapLostSteps and ExpireOverdueSteps are followed up
 --                      the same way, with ReadRun after them.
 --   When a step fails  SkipStep for the pending steps of its scope, StopQueuedSteps, and
---   its scope          FinishWaitingStep for the timers and containers. For each container,
---                      StopStepsInside and CloseScopesInside, under LockRun. The scope ends when
+--   its scope          FinishWaitingStep for the timers, the containers and the steps that wait
+--                      for approval. For each container, StopStepsInside and CloseScopesInside,
+--                      under LockRun. CancelPendingApprovals after either. The scope ends when
 --                      ListRunningInside is empty. FailuresInScope says which step was first.
---   A container ends   StopStepsInside and CloseScopesInside if anything in it is still open,
---   early              under LockRun: an item of a foreach has failed, or OverdueContainers
---                      named it. The step after it waits until ListRunningInside is empty.
+--   A container ends   StopStepsInside, CancelPendingApprovals and CloseScopesInside if anything
+--   early              in it is still open, under LockRun: an item of a foreach has failed, or
+--                      OverdueContainers named it. The step after it waits until
+--                      ListRunningInside is empty.
 --   Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
 --                      CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
 --                      The same for a queued run, which has no scope and no step.
 --                      A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
 --                      FinishRun if it was the last. One AppendEvent per change.
---   Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
---                      InsertNotification, AppendEvent
---   Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
---                      and the same follow-up as "Report a result"
+--   Ask for approval   HoldStepForApproval, InsertApproval, InsertNotification, AppendEvent. For a
+--                      tool call, FindRememberedApproval first. If there is one, InsertStep as
+--                      queued. Otherwise InsertStep as waiting, and then the same
+--   Decide             GetApproval, on its own. Then LockRun, LockUser and DecideApproval. If the
+--                      answer is yes, ReleaseApprovedStep for a node or a tool call, and
+--                      FinishWaitingStep for an approval step. If it is no, RejectStep. If it is
+--                      remembered, the same for each row of ListSameTool. One AppendEvent per
+--                      change, and the same follow-up as "Report a result"
+--   Expiry             DueApprovals, on its own. Then one transaction for each row: LockRun,
+--                      ExpireApproval, RejectStep, AppendEvent, and the same follow-up
+--   First user         InsertFirstUser, and AppendEvent if it returned a row
 --   Clock              DueSchedules on its own. Then one transaction for each slot that is run:
 --                      LockWorkflow, LockSchedule, "Start a run" without its first lines, and
 --                      AdvanceSchedule. One for each batch of slots that are skipped:
@@ -83,6 +95,9 @@
 --     is the only one counting.
 --   * Closing what is inside a container takes locks from the outside in. So it needs LockRun
 --     too: roll back and begin again when it turns out that there is something to close.
+--   * Answering an approval needs LockRun too, and so does its expiry. Approvals have no place in
+--     the order of the locks: whoever closes one holds its run, and LockRun keeps those out. It
+--     also keeps out a tool call that asks while the first answer for its tool is on its way.
 --   * For a timer, take the scope of the step before the step. A scope that fails holds that lock
 --     while it closes its timers. Nothing is open inside a container that waits for a timer.
 --   * Then take locks from the inside out: a scope, then the step that opened it, then that
@@ -199,6 +214,29 @@ WHERE type = 'webhook' AND webhook_method = $1 AND webhook_path = $2;
 
 
 -- =====================================================================
+-- Users
+-- =====================================================================
+
+-- name: InsertFirstUser :one
+-- The admin, if there is no user yet. No row: there is one.
+-- $1 username
+INSERT INTO users (username)
+SELECT $1::text
+WHERE NOT EXISTS (SELECT 1 FROM users)
+ON CONFLICT (username) DO NOTHING
+RETURNING id;
+
+-- name: LockUser :one
+-- Who decides. Whoever disables the user at this moment waits until the decision is stored, or
+-- this waits for them.
+-- $1 username
+SELECT id, role, (disabled_at IS NOT NULL)::boolean AS disabled
+FROM users
+WHERE username = $1
+FOR SHARE;
+
+
+-- =====================================================================
 -- Policy
 -- =====================================================================
 
@@ -208,6 +246,13 @@ SELECT id, version, document
 FROM policy_versions
 ORDER BY version DESC
 LIMIT 1;
+
+-- name: GetPolicy :one
+-- The policy that a run follows. It never changes, so a process may keep what it has read.
+-- $1 policy version id
+SELECT version, document
+FROM policy_versions
+WHERE id = $1;
 
 -- name: InsertPolicyVersion :one
 -- No row means that this version exists already: another engine was faster. Read
@@ -315,8 +360,8 @@ WHERE dedupe_key = $1;
 -- transaction that moves a run along. The lock lets others do the same at the same time,
 -- and keeps LockRun out until commit. db_now is the time that now() gives in expressions.
 -- $1 run id
-SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
-       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+SELECT workflow_id, version_id, policy_version_id, status, lane, priority, trigger_id,
+       scheduled_for, input, started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
        now()::timestamptz AS db_now
 FROM runs
 WHERE id = $1
@@ -326,8 +371,8 @@ FOR KEY SHARE;
 -- The same, for a transaction that cancels the run or part of it. It waits until no other
 -- transaction is moving the run along, and none can start to before commit.
 -- $1 run id
-SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
-       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+SELECT workflow_id, version_id, policy_version_id, status, lane, priority, trigger_id,
+       scheduled_for, input, started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
        now()::timestamptz AS db_now
 FROM runs
 WHERE id = $1
@@ -365,8 +410,9 @@ LIMIT 1
 FOR UPDATE SKIP LOCKED;
 
 -- name: StartQueuedRun :one
--- $1 run id
-UPDATE runs SET status = 'running', started_at = now()
+-- The run follows the policy of now, and not that of the time when it began to wait.
+-- $1 run id, $2 policy version id
+UPDATE runs SET status = 'running', started_at = now(), policy_version_id = $2
 WHERE id = $1 AND status = 'queued'
 RETURNING id;
 
@@ -801,28 +847,66 @@ WHERE scope_id = $1;
 -- =====================================================================
 
 -- name: HoldStepForApproval :one
--- The input is written here and cannot change afterwards (trigger steps_freeze_input),
--- so what the approver is shown is what will run.
--- $1 step id, $2 input with expressions resolved
+-- The input is written here and cannot change afterwards, nor can the node (trigger
+-- steps_freeze_input), so what the approver is shown is what will run.
+-- $1 step id, $2 input with expressions resolved. NULL for an approval step, which runs nothing
 UPDATE steps
 SET status = 'waiting', waiting_for = 'approval', input = $2, started_at = now()
 WHERE id = $1 AND status = 'pending'
 RETURNING id;
 
--- name: InsertApproval :exec
+-- name: InsertApproval :one
 -- $1 id, $2 step id, $3 run id, $4 by policy, $5 by flow, $6 capabilities,
--- $7 approvers, $8 message, $9 details, $10 how long until it expires
+-- $7 approvers, $8 message, $9 details, for an approval step: otherwise the input of the step is
+-- what the approver is shown, $10 how long until it expires, $11 agent and $12 tool, for a tool call
 INSERT INTO approvals (id, step_id, run_id, by_policy, by_flow, capabilities,
-                       approvers, message, details, expires_at)
+                       approvers, message, details, expires_at, agent, tool)
 VALUES ($1, $2, $3, $4, $5, $6,
-        $7, $8, $9, now() + $10::interval);
+        $7, $8, $9, now() + $10::interval, $11, $12)
+RETURNING expires_at;
+
+-- name: FindRememberedApproval :one
+-- The answer that lets this call run without asking. No row: ask.
+-- $1 run id, $2 agent, $3 tool
+SELECT id
+FROM approvals
+WHERE run_id = $1 AND agent = $2 AND tool = $3 AND remember
+LIMIT 1;
+
+-- name: ListPendingApprovals :many
+-- What waits for an answer, the most urgent first. Without what will run: see GetApproval.
+-- $1 most rows
+SELECT a.id, r.workflow_id, a.run_id, s.path, s.kind, s.node, a.by_policy, a.by_flow,
+       a.capabilities, a.tool, a.requested_at, a.expires_at
+FROM approvals a
+JOIN runs r  ON r.id = a.run_id
+JOIN steps s ON s.id = a.step_id
+WHERE a.status = 'pending' AND a.expires_at > now()
+ORDER BY a.expires_at, a.id
+LIMIT $1;
+
+-- name: GetApproval :one
+-- One request with what will run, which is the input of the step itself and no copy of it. Takes
+-- no lock: DecideApproval says whether an answer still counts.
+-- $1 approval id
+SELECT a.id, r.workflow_id, a.run_id, a.step_id, s.scope_id, s.path, s.kind, s.node, s.input,
+       a.by_policy, a.by_flow, a.capabilities, a.agent, a.tool, a.message, a.details, a.status,
+       a.requested_at, a.expires_at, (a.expires_at <= now())::boolean AS overdue,
+       a.decided_at, u.username AS decided_by, a.comment
+FROM approvals a
+JOIN runs r  ON r.id = a.run_id
+JOIN steps s ON s.id = a.step_id
+LEFT JOIN users u ON u.id = a.decided_by
+WHERE a.id = $1;
 
 -- name: DecideApproval :one
--- No row means the decision did not count: already decided, expired, or this user
--- is disabled or does not hold a role that may decide.
--- $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment
+-- Call after LockRun and LockUser. No row means the decision did not count: already decided,
+-- expired, or this user is disabled or does not hold a role that may decide. The time that counts
+-- is when the transaction began.
+-- $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment, $5 whether later calls of
+-- the same tool do not ask. Only for a tool call, and only if approved
 UPDATE approvals a
-SET status = $2, decided_at = now(), decided_by = $3, comment = $4
+SET status = $2, decided_at = now(), decided_by = $3, comment = $4, remember = $5
 WHERE a.id = $1
   AND a.status = 'pending'
   AND a.expires_at > now()
@@ -830,40 +914,51 @@ WHERE a.id = $1
   AND EXISTS (SELECT 1
               FROM users u
               WHERE u.id = $3 AND u.disabled_at IS NULL AND u.role = ANY(a.approvers))
-RETURNING a.step_id, a.run_id;
+RETURNING a.step_id, a.run_id, a.decided_at;
+
+-- name: ListSameTool :many
+-- Other calls of the tool that were waiting when it was approved for good. Call under LockRun.
+-- $1 run id, $2 agent, $3 tool
+SELECT a.id, a.step_id, s.scope_id, s.path
+FROM approvals a
+JOIN steps s ON s.id = a.step_id
+WHERE a.run_id = $1 AND a.agent = $2 AND a.tool = $3 AND a.status = 'pending' AND a.expires_at > now()
+ORDER BY s.seq;
 
 -- name: ReleaseApprovedStep :one
--- A gated node or tool call goes to the queue. An approval step simply succeeds.
+-- A gated node or tool call goes to the queue. An approval step ends with FinishWaitingStep,
+-- because it has an output.
 -- $1 step id
 UPDATE steps
-SET status      = CASE WHEN kind = 'approval' THEN 'success' ELSE 'queued' END,
-    waiting_for = NULL,
-    run_at      = now(),
-    finished_at = CASE WHEN kind = 'approval' THEN now() END
-WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
+SET status = 'queued', waiting_for = NULL, run_at = now()
+WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval' AND kind IN ('node', 'tool_call')
 RETURNING scope_id, run_id, path, status;
 
 -- name: RejectStep :one
--- $1 step id, $2 error code (denied | timed_out)
+-- $1 step id, $2 error code (denied | timed_out), $3 message
 UPDATE steps
 SET status = 'failed', waiting_for = NULL, finished_at = now(),
-    error = jsonb_build_object('code', $2::text, 'message', 'approval ' || $2::text, 'retryable', false)
+    error = jsonb_build_object('code', $2::text, 'message', $3::text, 'retryable', false)
 WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
 RETURNING scope_id, run_id, path;
 
--- name: ExpireApprovals :many
--- No answer in time counts as a denial. Follow each row with RejectStep(step_id, 'timed_out').
-WITH due AS (
-  SELECT id
-  FROM approvals
-  WHERE status = 'pending' AND expires_at <= now()
-  FOR UPDATE SKIP LOCKED
-)
-UPDATE approvals a
+-- name: DueApprovals :many
+-- No answer in time counts as a denial. Takes no lock, like DueTimers.
+-- $1 batch size
+SELECT a.id, a.step_id, a.run_id, s.scope_id, s.path
+FROM approvals a
+JOIN steps s ON s.id = a.step_id
+WHERE a.status = 'pending' AND a.expires_at <= now()
+ORDER BY a.expires_at
+LIMIT $1;
+
+-- name: ExpireApproval :one
+-- Call after LockRun. No row: it was answered or closed just before, or another clock was faster.
+-- $1 approval id
+UPDATE approvals
 SET status = 'timed_out', decided_at = now()
-FROM due
-WHERE a.id = due.id
-RETURNING a.id, a.step_id, a.run_id;
+WHERE id = $1 AND status = 'pending' AND expires_at <= now()
+RETURNING step_id, run_id;
 
 
 -- =====================================================================
@@ -943,11 +1038,15 @@ RETURNING id, path;
 -- $1 run id
 SELECT count(*) AS running FROM steps WHERE run_id = $1 AND status = 'running';
 
--- name: CancelPendingApprovals :exec
+-- name: CancelPendingApprovals :many
+-- The requests of a run whose steps do not wait any more. Follows every statement that closes
+-- steps: CancelOpenSteps, StopStepsInside, and FinishWaitingStep for a step beside one that failed.
 -- $1 run id
-UPDATE approvals
+UPDATE approvals a
 SET status = 'canceled', decided_at = now()
-WHERE run_id = $1 AND status = 'pending';
+FROM steps s
+WHERE a.run_id = $1 AND a.status = 'pending' AND s.id = a.step_id AND s.status <> 'waiting'
+RETURNING a.id, a.step_id, s.scope_id, s.path;
 
 
 -- =====================================================================

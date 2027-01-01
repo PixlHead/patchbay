@@ -21,6 +21,7 @@ import (
 const (
 	rolesName = "000_roles.sql"
 	initName  = "001_init.sql"
+	asksName  = "002_approvals.sql"
 )
 
 func query[T any](t *testing.T, conn *pgx.Conn, sql string, args ...any) T {
@@ -47,11 +48,11 @@ func sqlState(err error) string {
 	return ""
 }
 
-// specPlus is the real spec with more numbered files.
+// specPlus is the real spec with more numbered files. They begin at 003.
 func specPlus(t *testing.T, more map[string]string) fstest.MapFS {
 	t.Helper()
 	out := fstest.MapFS{}
-	for _, name := range []string{rolesName, initName} {
+	for _, name := range []string{rolesName, initName, asksName} {
 		b, err := fs.ReadFile(spec.FS, "db/"+name)
 		if err != nil {
 			t.Fatal(err)
@@ -77,7 +78,7 @@ func TestRunAppliesEachFileOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{rolesName, initName}; !slices.Equal(applied, want) {
+	if want := []string{rolesName, initName, asksName}; !slices.Equal(applied, want) {
 		t.Errorf("first run applied %v, want %v", applied, want)
 	}
 	again, err := migrate.Run(t.Context(), cfg, spec.FS)
@@ -87,7 +88,7 @@ func TestRunAppliesEachFileOnce(t *testing.T) {
 
 	owner := testdb.Owner(t, cfg)
 	names := query[[]string](t, owner, `SELECT array_agg(name ORDER BY name) FROM schema_migrations`)
-	if want := []string{rolesName, initName}; !slices.Equal(names, want) {
+	if want := []string{rolesName, initName, asksName}; !slices.Equal(names, want) {
 		t.Errorf("recorded %v, want %v", names, want)
 	}
 	if n := query[int](t, owner, `SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tableowner <> 'wf_owner'`); n != 0 {
@@ -127,19 +128,19 @@ func TestFailedMigrationLeavesNothingBehind(t *testing.T) {
 		"is not one transaction":      "BEGIN;\nCREATE TABLE half (x int);\n",
 		"rolls back and says nothing": "CREATE TABLE half (x int); ROLLBACK;",
 	} {
-		_, err := migrate.Run(t.Context(), cfg, specPlus(t, map[string]string{"002_half.sql": sql}))
-		if err == nil || !strings.Contains(err.Error(), "002_half.sql") {
+		_, err := migrate.Run(t.Context(), cfg, specPlus(t, map[string]string{"003_half.sql": sql}))
+		if err == nil || !strings.Contains(err.Error(), "003_half.sql") {
 			t.Errorf("%s: error %v, want one that names the file", name, err)
 		}
 	}
 	owner := testdb.Owner(t, cfg)
 	if !query[bool](t, owner, `SELECT to_regclass('half') IS NULL AND to_regclass('events') IS NOT NULL`) {
-		t.Error("want 001 applied and nothing left of 002")
+		t.Error("want 001 applied and nothing left of 003")
 	}
 
-	fixed := specPlus(t, map[string]string{"002_half.sql": "BEGIN;\nCREATE TABLE half (x int);\nCOMMIT;\n"})
+	fixed := specPlus(t, map[string]string{"003_half.sql": "BEGIN;\nCREATE TABLE half (x int);\nCOMMIT;\n"})
 	applied, err := migrate.Run(t.Context(), cfg, fixed)
-	if err != nil || !slices.Equal(applied, []string{"002_half.sql"}) {
+	if err != nil || !slices.Equal(applied, []string{"003_half.sql"}) {
 		t.Errorf("after the fix: applied %v, error %v", applied, err)
 	}
 	if o := query[string](t, owner, `SELECT tableowner FROM pg_tables WHERE tablename = 'half'`); o != "wf_owner" {
@@ -176,7 +177,7 @@ func TestConcurrentRunsTakeTurns(t *testing.T) {
 	}
 	wg.Wait()
 	slices.Sort(all)
-	if want := []string{rolesName, initName}; !slices.Equal(all, want) {
+	if want := []string{rolesName, initName, asksName}; !slices.Equal(all, want) {
 		t.Errorf("four runs applied %v between them, want %v", all, want)
 	}
 }
@@ -201,7 +202,7 @@ func TestInterruptedRolesFileIsFinished(t *testing.T) {
 	admin := adminConn(t, cfg)
 	exec(t, admin, "CREATE DATABASE "+cfg.Database+" OWNER wf_owner")
 	applied, err := migrate.Run(t.Context(), cfg, spec.FS)
-	if err != nil || !slices.Equal(applied, []string{rolesName, initName}) {
+	if err != nil || !slices.Equal(applied, []string{rolesName, initName, asksName}) {
 		t.Fatalf("applied %v, error %v", applied, err)
 	}
 	if query[bool](t, admin, `SELECT EXISTS (SELECT 1 FROM pg_database, aclexplode(datacl) WHERE datname = $1 AND grantee = 0)`, cfg.Database) {
@@ -218,7 +219,7 @@ func TestRolesFileAppliedByHand(t *testing.T) {
 	byOwner := cfg
 	byOwner.AdminUser, byOwner.AdminPassword, byOwner.EnginePassword = "", "", ""
 	applied, err := migrate.Run(t.Context(), byOwner, spec.FS)
-	if err != nil || !slices.Equal(applied, []string{initName}) {
+	if err != nil || !slices.Equal(applied, []string{initName, asksName}) {
 		t.Errorf("applied %v, error %v", applied, err)
 	}
 }

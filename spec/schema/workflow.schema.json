@@ -278,7 +278,7 @@
         },
         "timeout": {
           "$ref": "#/$defs/duration",
-          "description": "Wall-clock limit for the whole step. For an approval, reaching it counts as a denial."
+          "description": "Wall-clock limit for the whole step. For an approval, reaching it counts as a denial, and left out the engine's approval_timeout applies. For a step that waits for approval before it runs, the time begins when it runs."
         },
         "on_error": {
           "enum": ["fail", "continue"],
@@ -507,7 +507,7 @@
         "require_approval": {
           "type": "boolean",
           "default": false,
-          "description": "true makes every call of this tool wait for a person. false never removes a gate that the engine's policy requires."
+          "description": "true makes a call of this tool wait for a person. Once approved, later calls by the same agent in the same run do not ask again, unless the approver said only this once. false never removes a gate that the engine's policy requires."
         }
       }
     },

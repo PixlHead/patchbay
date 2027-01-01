@@ -1,7 +1,9 @@
 version: "2"
 sql:
   - engine: postgresql
-    schema: ../spec/db/001_init.sql
+    schema:
+      - ../spec/db/001_init.sql
+      - ../spec/db/002_approvals.sql
     queries: ../spec/db/queries.sql
     gen:
       go:

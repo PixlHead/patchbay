@@ -67,7 +67,7 @@ func TestQueuesWithRoom(t *testing.T) {
 		n = must(e.q.CountRunningRuns(e.ctx, workflow))
 		e.check("CountRunningRuns 1: a finished run is not counted", n == db.CountRunningRunsRow{Queued: 1}, n)
 		e.check("1: once a run has ended", has(e.q))
-		must(e.q.StartQueuedRun(e.ctx, first))
+		must(e.q.StartQueuedRun(e.ctx, db.StartQueuedRunParams{ID: first, PolicyVersionID: e.policy}))
 		second := e.runAs("queued")
 		e.check("1: not when the next one has taken the place", !has(e.q))
 		e.limit("two", `"concurrency": {"limit": 2}`)
@@ -90,7 +90,7 @@ func TestQueuesWithRoom(t *testing.T) {
 		done(tx.Commit(e.ctx))
 		e.check("FinishRun 1: a queued run can be cancelled, and never gets a started_at", ended && val[bool](e, e.conn,
 			`SELECT status = 'canceled' AND started_at IS NULL AND finished_at IS NOT NULL FROM runs WHERE id = $1`, second))
-		e.check("FinishRun 2: StartQueuedRun after that gives no row", maybe(e.q.StartQueuedRun(e.ctx, second)) == nil)
+		e.check("FinishRun 2: StartQueuedRun after that gives no row", maybe(e.q.StartQueuedRun(e.ctx, db.StartQueuedRunParams{ID: second, PolicyVersionID: e.policy})) == nil)
 	})
 }
 

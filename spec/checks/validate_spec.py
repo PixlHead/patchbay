@@ -13,11 +13,14 @@ load = lambda p: json.loads((SPEC / p).read_text())
 
 wf_schema = load("schema/workflow.schema.json")
 mf_schema = load("schema/node-manifest.schema.json")
+cf_schema = load("schema/engine-config.schema.json")
 Draft202012Validator.check_schema(wf_schema)
 Draft202012Validator.check_schema(mf_schema)
+Draft202012Validator.check_schema(cf_schema)
 WF = Draft202012Validator(wf_schema)
 MF = Draft202012Validator(mf_schema)
-print("schemas: both valid draft 2020-12")
+CF = Draft202012Validator(cf_schema)
+print("schemas: all three valid draft 2020-12")
 
 fails = 0
 
@@ -51,11 +54,13 @@ full = load("examples/disk-cleanup.workflow.json")
 minimal = load("examples/minimal.workflow.json")
 ssh = load("examples/ssh.manifest.json")
 discord = load("examples/discord.manifest.json")
+config = load("examples/engine-config.json")
 
 expect_valid(WF, minimal, "minimal.workflow.json")
 expect_valid(WF, full, "disk-cleanup.workflow.json")
 expect_valid(MF, ssh, "ssh.manifest.json")
 expect_valid(MF, discord, "discord.manifest.json")
+expect_valid(CF, config, "engine-config.json")
 
 
 def mutated(base, fn):
@@ -130,6 +135,40 @@ neg_wf = {
 }
 for label, fn in neg_wf.items():
     expect_invalid(WF, mutated(full, fn), "workflow: " + label)
+
+neg_cf = {
+    "unknown top-level key": lambda d: d.update(providers={}),
+    "missing config_version": lambda d: d.pop("config_version"),
+    "a capability that does not exist": lambda d: d["policy"]["require_approval"].update({"remote.exce": "always"}),
+    "a rule that does not exist": lambda d: d["policy"]["require_approval"].update({"remote.exec": "never"}),
+    "a rule as true": lambda d: d["policy"]["require_approval"].update({"remote.exec": True}),
+    "approval_timeout of zero": lambda d: d["policy"].update(approval_timeout="0h"),
+    "notifier without credential": lambda d: d["notifier"].pop("credential"),
+    "a webhook URL instead of a credential name": lambda d: d["notifier"].update(credential="https://discord.example/api/webhooks/1/x"),
+    "web_url with a password": lambda d: d["notifier"].update(web_url="https://user:word@patchbay.example.com"),
+    "web_url that is not a web address": lambda d: d["notifier"].update(web_url="javascript:alert(1)"),
+    "catch_up of zero (say none instead)": lambda d: d["defaults"].update(catch_up=0),
+    "restarts below zero": lambda d: d["defaults"].update(restarts=-1),
+    "restarts as a word": lambda d: d["defaults"].update(restarts="unlimited"),
+}
+for label, fn in neg_cf.items():
+    expect_invalid(CF, mutated(config, fn), "config: " + label)
+
+pos_cf = {
+    "nothing but the version": lambda d: [d.pop(k) for k in list(d) if k != "config_version"],
+    "a policy without rules": lambda d: d.update(policy={}),
+    "no restarts": lambda d: d["defaults"].update(restarts=0),
+    "catch_up unlimited": lambda d: d["defaults"].update(catch_up="unlimited"),
+    "web_url with a path": lambda d: d["notifier"].update(web_url="http://ops.internal:8080/patchbay"),
+}
+for label, fn in pos_cf.items():
+    expect_valid(CF, mutated(config, fn), "config: " + label)
+labels = [c["const"] for c in mf_schema["$defs"]["capability"]["oneOf"]]
+if labels == list(cf_schema["$defs"]["policy"]["properties"]["require_approval"]["properties"]):
+    print("ok   the policy knows the same capabilities as the manifests")
+else:
+    fails += 1
+    print("FAIL the policy knows other capabilities than the manifests")
 
 # things that must stay legal
 pos_wf = {

@@ -58,6 +58,24 @@ func (v *env) fill() (started int) {
 	return started
 }
 
+// A run that waited follows the policy of its start. One that has started keeps its own.
+func TestPolicyOfARunThatWaited(t *testing.T) {
+	v := newEnv(t)
+	v.limited("flow", 1, "queue")
+	first := v.startAs("flow", "running")
+	second := v.startAs("flow", "queued")
+	third := v.startAs("flow", "queued")
+	_, err := v.conn.Exec(t.Context(), `INSERT INTO policy_versions (version, document) VALUES (2, '{"approval_timeout": "1h"}')`)
+	v.ok(err)
+	v.complete(v.claim("a"), `{}`) // this starts the second one
+	v.wantStatus(second, "running")
+	for run, want := range map[string]string{first: "1", second: "2", third: "1"} {
+		if got := v.one(`SELECT p.version::text FROM runs r JOIN policy_versions p ON p.id = r.policy_version_id WHERE r.id = $1`, run); got != want {
+			t.Errorf("the run %s follows version %s, want %s", run, got, want)
+		}
+	}
+}
+
 // The sequences in the section "Events" of docs/design/m5-triggers.md.
 
 func TestEventsOfARunThatWaits(t *testing.T) {

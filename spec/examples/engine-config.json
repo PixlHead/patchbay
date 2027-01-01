@@ -1,0 +1,25 @@
+{
+  "config_version": "v1alpha1",
+  "policy": {
+    "require_approval": {
+      "external.delete": "always",
+      "spend": "always",
+      "remote.exec": "agents",
+      "process.exec": "agents",
+      "fs.write": "agents",
+      "external.write": "agents"
+    },
+    "approval_timeout": "24h"
+  },
+  "notifier": {
+    "credential": "ops_pings",
+    "web_url": "https://patchbay.example.com"
+  },
+  "defaults": {
+    "catch_up": 10,
+    "restarts": 3
+  },
+  "webhooks": {
+    "listen": "127.0.0.1:8080"
+  }
+}

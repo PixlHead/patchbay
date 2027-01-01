@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/engine-config.v1alpha1.schema.json",
+  "title": "Engine configuration",
+  "description": "The settings of an installation, in one file. PATCHBAY_CONFIG_FILE names it. Secrets are never in it: it names credentials, and the passwords of the database and the key file stay in environment variables.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["config_version"],
+  "properties": {
+    "config_version": {
+      "const": "v1alpha1",
+      "description": "Version of this file format."
+    },
+    "policy": { "$ref": "#/$defs/policy" },
+    "notifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The engine's own pings. They are never sent by a workflow.",
+      "required": ["credential"],
+      "properties": {
+        "credential": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "description": "The name of a stored credential of the type discord.webhook."
+        },
+        "web_url": {
+          "type": "string",
+          "pattern": "^https?://[^\\s/?#@]+(/[^\\s?#]*)?$",
+          "maxLength": 300,
+          "description": "Where the web interface is reached. A ping about an approval links to it, at /approvals/<id>. Left out, the ping names the command to use instead."
+        }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "What applies when a definition says nothing.",
+      "properties": {
+        "catch_up": {
+          "oneOf": [{ "type": "integer", "minimum": 1 }, { "enum": ["none", "unlimited"] }],
+          "default": 10,
+          "description": "How many missed slots of a schedule are run, in the same form as catch_up in a schedule trigger."
+        },
+        "restarts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 3,
+          "description": "How often a step goes back to the queue because its worker was lost. Only for nodes that are safe or keyed: others never do."
+        }
+      }
+    },
+    "webhooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "listen": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The address that webhooks are received on, such as 127.0.0.1:8080. Left out, none are."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "What needs a person's approval. engine policy apply stores it in the database as a new version, and a run keeps the version that it started with. An empty object has no rules.",
+      "properties": {
+        "require_approval": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "A rule for each capability that has one. A step waits for a person if its node declares any capability with a rule that applies. A flow can add a gate and can never remove one of these.",
+          "properties": {
+            "net.outbound": { "$ref": "#/$defs/rule" },
+            "fs.read": { "$ref": "#/$defs/rule" },
+            "fs.write": { "$ref": "#/$defs/rule" },
+            "process.exec": { "$ref": "#/$defs/rule" },
+            "remote.exec": { "$ref": "#/$defs/rule" },
+            "external.read": { "$ref": "#/$defs/rule" },
+            "external.write": { "$ref": "#/$defs/rule" },
+            "external.delete": { "$ref": "#/$defs/rule" },
+            "message.send": { "$ref": "#/$defs/rule" },
+            "spend": { "$ref": "#/$defs/rule" }
+          }
+        },
+        "approval_timeout": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(ms|s|m|h|d)$",
+          "default": "24h",
+          "description": "How long a request waits for an answer, unless an approval step has a timeout of its own. No answer in time counts as a denial."
+        }
+      }
+    },
+    "rule": {
+      "enum": ["always", "agents"],
+      "description": "always: node steps and the tools of agents. agents: only the tools of agents."
+    }
+  }
+}

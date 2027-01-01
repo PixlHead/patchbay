@@ -159,7 +159,7 @@ func TestRetention(t *testing.T) {
 		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "run.created", RunID: r.id, ScopeID: r.top.id, ActorType: "user", ActorID: text(e.user.String()), Data: []byte(`{}`)}))
 		done(e.q.AppendEvent(e.ctx, db.AppendEventParams{Type: "approval.requested", RunID: r.id, ScopeID: item.id, StepID: df, ActorType: "engine", Data: []byte(`{}`)}))
 		e.decide(ask, "denied", e.user)
-		must(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: df, Column2: "denied"}))
+		e.reject(df, "denied", "denied by admin")
 
 		denied, childFailed, stepFailed := []byte(`{"code": "denied"}`), []byte(`{"code": "child_failed"}`), []byte(`{"code": "step_failed"}`)
 		inner := must(e.q.FinishScope(e.ctx, db.FinishScopeParams{ID: item.id, Status: "failed", Error: denied}))
