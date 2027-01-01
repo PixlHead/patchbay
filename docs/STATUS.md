@@ -1,6 +1,6 @@
 # Status
 
-As of 31 December 2026. Each session writes its own report in `docs/status/` and adds a line here.
+As of 1 January 2027. Each session writes its own report in `docs/status/` and adds a line here.
 
 **Where things stand:** M0 to M5 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too. Runs also start by themselves, from schedules and webhooks, and a workflow can limit how many of its runs there are at once. M5's list has [its named tests](status/m5-webhooks.md#m5s-done-when-list) as well.
 
@@ -35,6 +35,7 @@ As of 31 December 2026. Each session writes its own report in `docs/status/` and
 | M5 | [m5-limit.md](status/m5-limit.md) | Session 1: the SQL for triggers, the limit on runs at once with its queue, and the limit on checking an input |
 | M5 | [m5-schedules.md](status/m5-schedules.md) | Session 2: schedules, catching up missed slots, and the check of a schedule's input on saving |
 | M5 | [m5-webhooks.md](status/m5-webhooks.md) | Session 3: webhooks, and M5's whole "Done when" list |
+| M6 | [m6-design.md](status/m6-design.md) | The design of approvals, policy and the config file, and a patch for `spec/`. Both approved |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
@@ -44,7 +45,9 @@ As of 31 December 2026. Each session writes its own report in `docs/status/` and
 - **`TestAReaperBetweenTwoReports`, at `5605d04`: the engine.** Two workers that report on steps the reaper has just taken could keep it from the run until their retries were used up. The random pause from session 3 of M4 helped only if both workers paused at the same moment. With a second between them, the reaper waited 23 seconds, 4 times out of 4. Now a report that was stopped to end a deadlock asks for the run alone the next time. It waits in line and holds nothing, so each worker loses once at most. The test now has that second between them.
 - **`TestStormOfAllTypes`: a time limit that was too short.** It had 50 seconds, and did not end in time when three suites ran at once. It has 3 minutes now.
 
-**Next:** M6, approvals and policy, or M8, the HTTP API. Both begin with a design note that the owner has to approve. M6 also needs the owner's answer on how long a remembered approval lasts.
+**Next:** [session 1 of M6](design/engine-config.md#the-sessions): the patch, the config file and the policy commands. The design is approved and nothing of it is built. M8, the HTTP API, could also begin, with a design note of its own.
+
+**Decided for M6:** a remembered approval lasts for the rest of that run, and it covers agents' tools only, not a gated step repeated in a `foreach`. The approver is `admin` until there are users. From then on, a decision names the user who made it. [All 19 answers](design/engine-config.md#the-owners-decisions) are in the note.
 
 **Decided for M5:** runs that a trigger starts may use every node, also those with capabilities. See [the first policy](design/m3-running.md#the-first-policy).
 

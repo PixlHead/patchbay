@@ -1,0 +1,1054 @@
+Statements for spec/db/queries.sql, the migration spec/db/002_approvals.sql, the format of the
+engine's config file, the checks in spec/checks that follow from them, and two descriptions in
+spec/schema/workflow.schema.json. All for approvals and policy (M6).
+
+NOT applied yet. The owner approved it as written on 1 January 2027: decision 1 in
+docs/design/engine-config.md, which has the reasons too. Session 1 of the build applies it.
+
+New files:
+  spec/db/002_approvals.sql               three columns of approvals, an index, and two triggers that
+                                          keep what an approver was shown
+  spec/schema/engine-config.schema.json   the config file, and the policy in it
+  spec/examples/engine-config.json        an example, used by the checks. It sets no default
+
+Nine new statements: InsertFirstUser, LockUser, GetPolicy, FindRememberedApproval,
+ListPendingApprovals, GetApproval, ListSameTool, DueApprovals, ExpireApproval.
+
+One removed: ExpireApprovals. DueApprovals and ExpireApproval take its place, because an expiry has
+to lock the run before the approval.
+
+Eight changed ones:
+  ReadRun, LockRun        also return the policy of the run
+  StartQueuedRun          the run gets the policy of the moment when it starts
+  InsertApproval          also stores the agent and the tool, and returns when it expires
+  DecideApproval          also stores whether the answer is remembered, and returns when it was made
+  ReleaseApprovedStep     only for nodes and tool calls. An approval step has an output, so it ends
+                          with FinishWaitingStep
+  RejectStep              takes the message of the error
+  CancelPendingApprovals  closes only the requests of steps that do not wait any more, and returns
+                          them, so that each gets its event
+
+HoldStepForApproval has a new comment only. The header says which statements share a transaction, and
+that an answer needs LockRun. 001_init.sql does not change. The workflow schema accepts and refuses
+the same definitions as before.
+
+These must follow, in the same commit:
+  core/sqlc.yaml                          reads 001 and 002
+  spec/checks/db_test.py                  in this patch: 241 checks instead of 222
+  spec/checks/validate_spec.py            in this patch: also the config
+  core/internal/speccheck                 the same cases in Go
+  core/internal/db                        the scenarios of approvals, cancelling, the queue and
+                                          pruning, as in db_test.py, and the test that calls every
+                                          statement
+  core/migrate/migrate_test.go            there is a second migration, so the trial ones become 003
+  cmd/engine/main_test.go                 "engine migrate" prints one more line
+  core/worker/worker_test.go              TestUnknownNode changes the node of a queued step, which the
+                                          new trigger refuses. It has to do it in another way
+  core/run                                the callers of the changed statements
+
+TEST PLAN
+
+Every test runs on Postgres as wf_engine, in a database of its own. All of them passed on a scratch
+copy with Postgres 16.16: in db_test.py, in the adapted Go tests, or in the trials that the note
+describes.
+
+002_approvals.sql
+  1. On an empty database, after 001.
+  2. An agent without a tool: refused. remember without a tool, or for a denial: refused.
+  3. While a step waits: another input, another node, and going back to pending are all refused.
+  4. While a request waits: another message and another deadline are refused. Once it is answered,
+     another status, time or user is refused.
+
+InsertFirstUser
+  5. The first call gives a row, and the second none.
+
+LockUser
+  6. An unknown name: no row. A disabled user: disabled is true.
+  7. Disabling a user while their answer is being stored waits for it. An answer that comes after the
+     disabling does not count.
+
+GetPolicy, ReadRun, LockRun, StartQueuedRun
+  8. A queued run gets the policy of its start. A run that has started keeps its own.
+
+InsertApproval, ListPendingApprovals, GetApproval
+  9. The list has the request, and the single one shows the input of the step. After its deadline it is
+     not in the list, and GetApproval says overdue.
+
+DecideApproval
+  10. An unknown user, a disabled one, and any word but approved and denied: no row.
+  11. A second answer, and one after the deadline: no row.
+  12. Two at the same instant: one row in all.
+  13. Against a cancel and against a step that fails beside it, 100 times each: no deadlock.
+
+FindRememberedApproval, ListSameTool
+  14. Nothing before an answer, nor after "this once". After an answer for good: that approval.
+  15. Another tool, another agent and another run: nothing.
+  16. Waiting requests for the same tool of the same agent are listed, and no others.
+
+ReleaseApprovedStep, RejectStep
+  17. An approval step: no row from ReleaseApprovedStep.
+  18. The error has the code, the message, and retryable false.
+
+DueApprovals, ExpireApproval
+  19. Before the deadline: nothing. After it: one row, once. The step fails with timed_out.
+
+CancelPendingApprovals
+  20. Only requests whose step does not wait any more, each with its step and its scope.
+
+The two Python scripts
+  21. Both pass on the patched files.
+
+Upgrading
+  22. 002 on a database that has runs in it, while an engine of M5 works. Steps go on.
+
+diff --git a/spec/checks/db_test.py b/spec/checks/db_test.py
+index e0ae513..8eca42e 100644
+--- a/spec/checks/db_test.py
++++ b/spec/checks/db_test.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Applies 000_roles.sql and 001_init.sql to a scratch database and exercises
++"""Applies 000_roles.sql and the migrations to a scratch database and exercises
+ every statement in queries.sql against it, as the roles the engine would use."""
+ 
+ import asyncio, json, re, secrets, subprocess, sys, uuid, time
+@@ -32,10 +32,11 @@ def setup_database():
+     psql_super("-d", "postgres", "-v", f"db={DB}", "-v", f"owner_password={OWNER_PW}",
+                "-v", f"engine_password={ENGINE_PW}", "-f", f"{DB_DIR}/000_roles.sql")
+     env = {"PGPASSWORD": OWNER_PW, "PATH": "/usr/bin:/bin"}
+-    r = subprocess.run(["psql", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "wf_owner",
+-                        "-d", DB, "-f", f"{DB_DIR}/001_init.sql"], capture_output=True, text=True, env=env)
+-    if r.returncode != 0:
+-        raise SystemExit(f"migration failed as wf_owner:\n{r.stdout}\n{r.stderr}")
++    for name in ("001_init.sql", "002_approvals.sql"):
++        r = subprocess.run(["psql", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "wf_owner",
++                            "-d", DB, "-f", f"{DB_DIR}/{name}"], capture_output=True, text=True, env=env)
++        if r.returncode != 0:
++            raise SystemExit(f"{name} failed as wf_owner:\n{r.stdout}\n{r.stderr}")
+ 
+ 
+ def load_queries():
+@@ -105,7 +106,8 @@ class Fx:
+ 
+ 
+ async def fixtures(e):
+-    Fx.user = await e.fetchval("INSERT INTO users (username) VALUES ('admin') RETURNING id")
++    Fx.user = (await q(e, "InsertFirstUser", "admin"))["id"]
++    check("there is a first user only once", await q(e, "InsertFirstUser", "someone") is None)
+     await q(e, "UpsertWorkflow", Fx.wf)
+     async with e.transaction():
+         await q(e, "LockWorkflow", Fx.wf)
+@@ -551,7 +553,7 @@ async def t_approvals(e):
+         async with e.transaction():
+             await q(e, "HoldStepForApproval", gated, inp)
+             await q(e, "InsertApproval", appr, gated, run, True, False, ["remote.exec"], ["admin"],
+-                    "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1))
++                    "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1), None, None)
+             await q(e, "InsertNotification", "approval_requested", {"approval": str(appr)}, appr, run)
+             raise RuntimeError("crash before commit")
+     except RuntimeError:
+@@ -564,7 +566,7 @@ async def t_approvals(e):
+     async with e.transaction():
+         await q(e, "HoldStepForApproval", gated, inp)
+         await q(e, "InsertApproval", appr, gated, run, True, False, ["remote.exec"], ["admin"],
+-                "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1))
++                "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1), None, None)
+         await q(e, "InsertNotification", "approval_requested", {"approval": str(appr)}, appr, run)
+         await q(e, "AppendEvent", "approval.requested", run, run, gated, "engine", None, {"approval": str(appr)})
+     check("step is waiting for approval, and a ping is queued",
+@@ -575,17 +577,37 @@ async def t_approvals(e):
+           await raises(e, "UPDATE steps SET input = '{\"command\": \"rm -rf /\"}' WHERE id=$1", gated) == "23001")
+     check("a second request for the same step refused",
+           await raises(e, Q["InsertApproval"][1], uuid.uuid4(), gated, run, True, False, [], ["admin"], "again", {},
+-                       timedelta(hours=1)) == "23505")
++                       timedelta(hours=1), None, None) == "23505")
+ 
+     stranger = uuid.uuid4()
+-    check("unknown user cannot decide", await q(e, "DecideApproval", appr, "approved", stranger, None) is None)
++    check("unknown user cannot decide", await q(e, "LockUser", "stranger") is None
++          and await q(e, "DecideApproval", appr, "approved", stranger, None, False) is None)
+     off = await e.fetchval("INSERT INTO users (username, disabled_at) VALUES ('old_admin', now()) RETURNING id")
+-    check("disabled user cannot decide", await q(e, "DecideApproval", appr, "approved", off, None) is None)
++    check("disabled user cannot decide", (await q(e, "LockUser", "old_admin"))["disabled"] is True
++          and await q(e, "DecideApproval", appr, "approved", off, None, False) is None)
+     check("only approved or denied are accepted as decisions",
+-          await q(e, "DecideApproval", appr, "canceled", Fx.user, None) is None)
+-    d = await q(e, "DecideApproval", appr, "approved", Fx.user, "looks right")
++          await q(e, "DecideApproval", appr, "canceled", Fx.user, None, False) is None)
++    listed = await q(e, "ListPendingApprovals", 10)
++    shown = await q(e, "GetApproval", appr)
++    check("the request is listed, and shows the input of the step",
++          [r["id"] for r in listed] == [appr] and shown["input"] == inp and shown["node"] == listed[0]["node"]
++          and shown["status"] == "pending" and shown["overdue"] is False and shown["decided_by"] is None)
++    check("nothing that is shown can change while it waits",
++          await raises(e, "UPDATE steps SET node = 'ssh.other' WHERE id=$1", gated) == "23001"
++          and await raises(e, "UPDATE steps SET status = 'pending', waiting_for = NULL WHERE id=$1", gated) == "23001"
++          and await raises(e, "UPDATE approvals SET message = 'harmless' WHERE id=$1", appr) == "23001"
++          and await raises(e, "UPDATE approvals SET expires_at = now() + interval '1 year' WHERE id=$1", appr) == "23001")
++    check("only a tool call can be remembered",
++          await raises(e, Q["DecideApproval"][1], appr, "approved", Fx.user, None, True) == "23514")
++    d = await q(e, "DecideApproval", appr, "approved", Fx.user, "looks right", False)
+     check("admin approves", d is not None and d["step_id"] == gated)
+-    check("a second decision does not count", await q(e, "DecideApproval", appr, "denied", Fx.user, None) is None)
++    check("a second decision does not count", await q(e, "DecideApproval", appr, "denied", Fx.user, None, False) is None)
++    shown = await q(e, "GetApproval", appr)
++    check("the decision names who made it, and cannot be changed",
++          (shown["status"], shown["decided_by"], shown["comment"]) == ("approved", "admin", "looks right")
++          and shown["decided_at"] == d["decided_at"]
++          and await raises(e, "UPDATE approvals SET status = 'denied' WHERE id=$1", appr) == "23001"
++          and await raises(e, "UPDATE approvals SET decided_by = $2 WHERE id=$1", appr, off) == "23001")
+     rel = await q(e, "ReleaseApprovedStep", gated)
+     check("approved node step goes to the queue", rel and rel["status"] == "queued")
+     c = await q(e, "ClaimStep", "w", ["default"])
+@@ -596,24 +618,30 @@ async def t_approvals(e):
+     s2 = await new_step(e, run, "cleanup2", status="pending")
+     a2 = uuid.uuid4()
+     await q(e, "HoldStepForApproval", s2, inp)
+-    await q(e, "InsertApproval", a2, s2, run, False, True, [], ["admin"], "flow gate", {}, timedelta(hours=1))
+-    await q(e, "DecideApproval", a2, "denied", Fx.user, "no")
+-    rj = await q(e, "RejectStep", s2, "denied")
++    await q(e, "InsertApproval", a2, s2, run, False, True, [], ["admin"], "flow gate", {}, timedelta(hours=1), None, None)
++    await q(e, "DecideApproval", a2, "denied", Fx.user, "no", False)
++    rj = await q(e, "RejectStep", s2, "denied", "denied by admin: no")
+     st = await e.fetchrow("SELECT status, error FROM steps WHERE id=$1", s2)
+     check("denied step fails with code denied and never runs", rj is not None and st["status"] == "failed"
+-          and st["error"]["code"] == "denied" and await q(e, "ClaimStep", "w", ["default"]) is None)
++          and st["error"] == {"code": "denied", "message": "denied by admin: no", "retryable": False} and await q(e, "ClaimStep", "w", ["default"]) is None)
+ 
+     # expiry
+     s3 = await new_step(e, run, "cleanup3", status="pending")
+     a3 = uuid.uuid4()
+     await q(e, "HoldStepForApproval", s3, inp)
+-    await q(e, "InsertApproval", a3, s3, run, True, True, ["remote.exec"], ["admin"], "slow", {}, timedelta(hours=1))
+-    check("not expired yet: sweep finds nothing", len(await q(e, "ExpireApprovals")) == 0)
+-    await e.execute("UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id=$1", a3)
+-    check("approving after the deadline does not count", await q(e, "DecideApproval", a3, "approved", Fx.user, None) is None)
+-    ex = await q(e, "ExpireApprovals")
+-    check("sweep marks it timed out", len(ex) == 1 and ex[0]["step_id"] == s3)
+-    await q(e, "RejectStep", s3, "timed_out")
++    await q(e, "InsertApproval", a3, s3, run, True, True, ["remote.exec"], ["admin"], "slow", {}, timedelta(seconds=0.5), None, None)
++    check("not expired yet: the clock finds nothing", len(await q(e, "DueApprovals", 10)) == 0
++          and await q(e, "ExpireApproval", a3) is None)
++    await asyncio.sleep(0.6)
++    check("approving after the deadline does not count",
++          await q(e, "DecideApproval", a3, "approved", Fx.user, None, False) is None
++          and (await q(e, "GetApproval", a3))["overdue"] is True
++          and a3 not in [r["id"] for r in await q(e, "ListPendingApprovals", 10)])
++    due = await q(e, "DueApprovals", 10)
++    ex = await q(e, "ExpireApproval", a3)
++    check("the clock marks it timed out, once", [r["id"] for r in due] == [a3] and ex["step_id"] == s3
++          and await q(e, "ExpireApproval", a3) is None and len(await q(e, "DueApprovals", 10)) == 0)
++    await q(e, "RejectStep", s3, "timed_out", "nobody answered in time")
+     check("timed-out step fails with code timed_out",
+           (await e.fetchval("SELECT error FROM steps WHERE id=$1", s3))["code"] == "timed_out")
+ 
+@@ -621,11 +649,11 @@ async def t_approvals(e):
+     s5 = await new_step(e, run, "cleanup5", status="pending")
+     a5 = uuid.uuid4()
+     await q(e, "HoldStepForApproval", s5, inp)
+-    await q(e, "InsertApproval", a5, s5, run, True, False, [], ["admin"], "race", {}, timedelta(hours=1))
++    await q(e, "InsertApproval", a5, s5, run, True, False, [], ["admin"], "race", {}, timedelta(hours=1), None, None)
+     c1, c2 = await engine(), await engine()
+     t1 = c1.transaction(); await t1.start()
+-    r1 = await q(c1, "DecideApproval", a5, "approved", Fx.user, None)
+-    task = asyncio.create_task(q(c2, "DecideApproval", a5, "denied", Fx.user, None))
++    r1 = await q(c1, "DecideApproval", a5, "approved", Fx.user, None, False)
++    task = asyncio.create_task(q(c2, "DecideApproval", a5, "denied", Fx.user, None, False))
+     await asyncio.sleep(0.3)
+     await t1.commit()
+     r2 = await asyncio.wait_for(task, timeout=3)
+@@ -638,15 +666,59 @@ async def t_approvals(e):
+     s4 = await new_step(e, run, "confirm", kind="approval", status="pending")
+     a4 = uuid.uuid4()
+     await q(e, "HoldStepForApproval", s4, None)
+-    await q(e, "InsertApproval", a4, s4, run, False, True, [], ["admin"], "Send the report?", {}, timedelta(hours=1))
+-    await q(e, "DecideApproval", a4, "approved", Fx.user, None)
+-    rel = await q(e, "ReleaseApprovedStep", s4)
+-    check("an approval step succeeds when approved (it is not queued)", rel["status"] == "success")
++    await q(e, "InsertApproval", a4, s4, run, False, True, [], ["admin"], "Send the report?", {}, timedelta(hours=1), None, None)
++    await q(e, "DecideApproval", a4, "approved", Fx.user, None, False)
++    check("an approval step is never queued", await q(e, "ReleaseApprovedStep", s4) is None)
++    rel = await q(e, "FinishWaitingStep", s4, "approval", "success", {"decision": "approved"}, None)
++    check("an approval step succeeds when approved, with an output", rel is not None
++          and await e.fetchval("SELECT status || ':' || (output->>'decision') FROM steps WHERE id=$1", s4) == "success:approved")
+     check("approval with neither policy nor flow as its reason refused",
+           await raises(e, Q["InsertApproval"][1], uuid.uuid4(), s4, run, False, False, [], ["admin"], "x", {},
+-                       timedelta(hours=1)) in ("23514", "23505"))
++                       timedelta(hours=1), None, None) in ("23514", "23505"))
++    s6 = await new_step(e, run, "nameless", status="pending")
++    a6 = uuid.uuid4()
++    await q(e, "HoldStepForApproval", s6, inp)
++    await q(e, "InsertApproval", a6, s6, run, False, True, [], ["admin"], "who?", {}, timedelta(hours=1), None, None)
+     check("an approved row must name who decided",
+-          await raises(e, "UPDATE approvals SET decided_by = NULL WHERE id=$1", a4) == "23514")
++          await raises(e, "UPDATE approvals SET status = 'approved', decided_at = now() WHERE id=$1", a6) == "23514")
++    await q(e, "DecideApproval", a6, "denied", Fx.user, None, False)
++    await q(e, "RejectStep", s6, "denied", "denied by admin")
++
++
++async def t_remembered(e):
++    print("Remembered approvals (D9)")
++    await clear_queue(e)
++    run = await new_run(e)
++    triage, disk = "each/triage", "run_command"
++
++    async def call(r, n, agent=triage, tool=disk, expires=timedelta(hours=1)):
++        sid = await new_step(e, r, f"{agent}_{n}".replace("/", "_"), kind="tool_call", status="waiting", waiting_for="approval")
++        aid = uuid.uuid4()
++        row = await q(e, "InsertApproval", aid, sid, r, True, False, ["remote.exec"], ["admin"], "m", {}, expires, agent, tool)
++        check(f"call {n} waits, and says until when", row["expires_at"] > datetime.now(timezone.utc))
++        return sid, aid
++
++    s1, a1 = await call(run, 1)
++    s2, a2 = await call(run, 2)
++    s3, a3 = await call(run, 3, tool="other_tool")
++    s4, a4 = await call(run, 4, agent="verify/triage")
++    asked = lambda r=run, agent=triage, tool=disk: q(e, "FindRememberedApproval", r, agent, tool)
++    check("nothing is remembered before an answer", await asked() is None)
++    await q(e, "DecideApproval", a1, "approved", Fx.user, "this once", False)
++    check("this once: the next call asks again", await asked() is None)
++    await q(e, "ReleaseApprovedStep", s1)
++    s5, a5 = await call(run, 5)
++    check("a denial cannot be remembered", await raises(e, Q["DecideApproval"][1], a5, "denied", Fx.user, None, True) == "23514")
++    await q(e, "DecideApproval", a5, "approved", Fx.user, None, True)
++    found = await asked()
++    check("for good: the next call does not ask, and its approval is known", found is not None and found["id"] == a5)
++    check("another tool, another agent and another run still ask", await asked(tool="other_tool") is None
++          and await asked(agent="verify/triage") is None and await asked(r=await new_run(e)) is None)
++    same = await q(e, "ListSameTool", run, triage, disk)
++    check("the calls of that tool that already waited are found, and no others", [r["id"] for r in same] == [a2])
++    check("an agent without a tool refused", await raises(
++        e, Q["InsertApproval"][1], uuid.uuid4(), await new_step(e, run, "odd", status="pending"), run, True, False, [], ["admin"],
++        "m", {}, timedelta(hours=1), triage, None) == "23514")
+ 
+ 
+ async def t_advance(e):
+@@ -879,9 +951,15 @@ async def t_concurrency_slot(e):
+     async with a.transaction():
+         await q(a, "LockWorkflow", "single")
+         nxt = await q(a, "NextQueuedRun", "single")
+-        started = await q(a, "StartQueuedRun", nxt["id"])
++        policy = (await q(a, "InsertPolicyVersion", 2, {"require_approval": {"remote.exec": "always"}}, Fx.user))["id"]
++        started = await q(a, "StartQueuedRun", nxt["id"], policy)
+     check("when the first finishes, the queued run starts", nxt["id"] == queued and started is not None
+           and await e.fetchval("SELECT status FROM runs WHERE id=$1", queued) == "running")
++    check("it follows the policy of now, and runs that had started keep theirs",
++          (await q(e, "ReadRun", queued))["policy_version_id"] == policy
++          and (await q(e, "LockRun", running))["policy_version_id"] == Fx.policy
++          and (await q(e, "CurrentPolicy"))["id"] == policy
++          and (await q(e, "GetPolicy", Fx.policy))["document"] == {})
+     sk = await new_run(e, status="skipped", wf="single")
+     check("a skipped run is recorded as finished",
+           await e.fetchval("SELECT finished_at IS NOT NULL FROM runs WHERE id=$1", sk))
+@@ -894,7 +972,7 @@ async def t_concurrency_slot(e):
+         await q(e, "RequestCancel", waits)
+         ended = await q(e, "FinishRun", waits, "canceled", None, None)
+     check("a queued run that is cancelled ends at once and never starts", ended is not None
+-          and await q(e, "StartQueuedRun", waits) is None and await e.fetchval("SELECT started_at IS NULL FROM runs WHERE id=$1", waits))
++          and await q(e, "StartQueuedRun", waits, Fx.policy) is None and await e.fetchval("SELECT started_at IS NULL FROM runs WHERE id=$1", waits))
+     await a.close(); await b.close()
+ 
+ 
+@@ -927,19 +1005,20 @@ async def t_cancel(e):
+     gated = await new_step(e, run, "gated_one", status="pending")
+     ap = uuid.uuid4()
+     await q(e, "HoldStepForApproval", gated, {})
+-    await q(e, "InsertApproval", ap, gated, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1))
++    await q(e, "InsertApproval", ap, gated, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1), None, None)
+     hb = await q(e, "Heartbeat", running, "w", c["attempt"])
+     check("heartbeat before the request: no cancel flag", hb is not None and hb["cancel_requested"] is False)
+     async with e.transaction():
+         rc = await q(e, "RequestCancel", run)
+         gone = await q(e, "CancelOpenSteps", run)
+-        await q(e, "CancelPendingApprovals", run)
++        shut = await q(e, "CancelPendingApprovals", run)
+         await q(e, "CancelOpenScopes", run)
+     check("everything not yet started is cancelled at once",
+           rc is not None and {r["id"] for r in gone} == {queued, pending, gated})
+     check("the pending approval is closed and can no longer be approved",
+-          await e.fetchval("SELECT status FROM approvals WHERE id=$1", ap) == "canceled"
+-          and await q(e, "DecideApproval", ap, "approved", Fx.user, None) is None)
++          [(r["id"], r["step_id"]) for r in shut] == [(ap, gated)]
++          and await e.fetchval("SELECT status FROM approvals WHERE id=$1", ap) == "canceled"
++          and await q(e, "DecideApproval", ap, "approved", Fx.user, None, False) is None)
+     hb = await q(e, "Heartbeat", running, "w", c["attempt"])
+     check("the running step is told at its next heartbeat", hb is not None and hb["cancel_requested"] is True
+           and (await q(e, "CountRunningSteps", run))["running"] == 1)
+@@ -1104,13 +1183,13 @@ async def t_retention(e):
+     cs = await new_step(e, child, "df", path="each[0]/df", status="pending")
+     ap = uuid.uuid4()
+     await q(e, "HoldStepForApproval", cs, {})
+-    await q(e, "InsertApproval", ap, cs, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1))
++    await q(e, "InsertApproval", ap, cs, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1), None, None)
+     await q(e, "InsertNotification", "approval_requested", {}, ap, run)
+     await e.execute("INSERT INTO step_logs (step_id, attempt, stream, line) VALUES ($1, 1, 'stdout', 'hello')", cs)
+     await q(e, "AppendEvent", "run.created", run, run, None, "user", str(Fx.user), {})
+     await q(e, "AppendEvent", "approval.requested", run, child, cs, "engine", None, {})
+-    await q(e, "DecideApproval", ap, "denied", Fx.user, None)
+-    await q(e, "RejectStep", cs, "denied")
++    await q(e, "DecideApproval", ap, "denied", Fx.user, None, False)
++    await q(e, "RejectStep", cs, "denied", "denied by admin")
+     fs = await q(e, "FinishScope", child, "failed", None, {"code": "denied"})
+     cf = await q(e, "ChildFinished", cont, True)
+     fw = await q(e, "FinishWaitingStep", cont, "children", "failed", None, {"code": "child_failed"})
+@@ -1209,6 +1288,7 @@ async def main():
+     await t_constraints(e)
+     await t_no_reopen_and_frozen_input(e)
+     await t_approvals(e)
++    await t_remembered(e)
+     await t_advance(e)
+     await t_fan_in(e)
+     await t_timers(e)
+diff --git a/spec/checks/validate_spec.py b/spec/checks/validate_spec.py
+index fd0ed25..6238e6f 100644
+--- a/spec/checks/validate_spec.py
++++ b/spec/checks/validate_spec.py
+@@ -13,11 +13,14 @@ load = lambda p: json.loads((SPEC / p).read_text())
+ 
+ wf_schema = load("schema/workflow.schema.json")
+ mf_schema = load("schema/node-manifest.schema.json")
++cf_schema = load("schema/engine-config.schema.json")
+ Draft202012Validator.check_schema(wf_schema)
+ Draft202012Validator.check_schema(mf_schema)
++Draft202012Validator.check_schema(cf_schema)
+ WF = Draft202012Validator(wf_schema)
+ MF = Draft202012Validator(mf_schema)
+-print("schemas: both valid draft 2020-12")
++CF = Draft202012Validator(cf_schema)
++print("schemas: all three valid draft 2020-12")
+ 
+ fails = 0
+ 
+@@ -51,11 +54,13 @@ full = load("examples/disk-cleanup.workflow.json")
+ minimal = load("examples/minimal.workflow.json")
+ ssh = load("examples/ssh.manifest.json")
+ discord = load("examples/discord.manifest.json")
++config = load("examples/engine-config.json")
+ 
+ expect_valid(WF, minimal, "minimal.workflow.json")
+ expect_valid(WF, full, "disk-cleanup.workflow.json")
+ expect_valid(MF, ssh, "ssh.manifest.json")
+ expect_valid(MF, discord, "discord.manifest.json")
++expect_valid(CF, config, "engine-config.json")
+ 
+ 
+ def mutated(base, fn):
+@@ -131,6 +136,40 @@ neg_wf = {
+ for label, fn in neg_wf.items():
+     expect_invalid(WF, mutated(full, fn), "workflow: " + label)
+ 
++neg_cf = {
++    "unknown top-level key": lambda d: d.update(providers={}),
++    "missing config_version": lambda d: d.pop("config_version"),
++    "a capability that does not exist": lambda d: d["policy"]["require_approval"].update({"remote.exce": "always"}),
++    "a rule that does not exist": lambda d: d["policy"]["require_approval"].update({"remote.exec": "never"}),
++    "a rule as true": lambda d: d["policy"]["require_approval"].update({"remote.exec": True}),
++    "approval_timeout of zero": lambda d: d["policy"].update(approval_timeout="0h"),
++    "notifier without credential": lambda d: d["notifier"].pop("credential"),
++    "a webhook URL instead of a credential name": lambda d: d["notifier"].update(credential="https://discord.example/api/webhooks/1/x"),
++    "web_url with a password": lambda d: d["notifier"].update(web_url="https://user:word@patchbay.example.com"),
++    "web_url that is not a web address": lambda d: d["notifier"].update(web_url="javascript:alert(1)"),
++    "catch_up of zero (say none instead)": lambda d: d["defaults"].update(catch_up=0),
++    "restarts below zero": lambda d: d["defaults"].update(restarts=-1),
++    "restarts as a word": lambda d: d["defaults"].update(restarts="unlimited"),
++}
++for label, fn in neg_cf.items():
++    expect_invalid(CF, mutated(config, fn), "config: " + label)
++
++pos_cf = {
++    "nothing but the version": lambda d: [d.pop(k) for k in list(d) if k != "config_version"],
++    "a policy without rules": lambda d: d.update(policy={}),
++    "no restarts": lambda d: d["defaults"].update(restarts=0),
++    "catch_up unlimited": lambda d: d["defaults"].update(catch_up="unlimited"),
++    "web_url with a path": lambda d: d["notifier"].update(web_url="http://ops.internal:8080/patchbay"),
++}
++for label, fn in pos_cf.items():
++    expect_valid(CF, mutated(config, fn), "config: " + label)
++labels = [c["const"] for c in mf_schema["$defs"]["capability"]["oneOf"]]
++if labels == list(cf_schema["$defs"]["policy"]["properties"]["require_approval"]["properties"]):
++    print("ok   the policy knows the same capabilities as the manifests")
++else:
++    fails += 1
++    print("FAIL the policy knows other capabilities than the manifests")
++
+ # things that must stay legal
+ pos_wf = {
+     "credential name of 63 characters": lambda d: step(d, "report")["credentials"].update(webhook="a" * 63),
+diff --git a/spec/db/002_approvals.sql b/spec/db/002_approvals.sql
+new file mode 100644
+index 0000000..b078410
+--- /dev/null
++++ b/spec/db/002_approvals.sql
+@@ -0,0 +1,76 @@
++-- 002_approvals.sql
++-- Approvals (M6). Run as wf_owner, after 001_init.sql.
++--
++--   * Remembered approvals (D9): once a person has approved an agent's use of a tool, later
++--     calls of that tool by that agent in the same run do not ask again.
++--   * What the approver was shown is what runs: a step keeps its node and its input once it has
++--     left pending, and a request and its answer never change.
++--
++-- Engines that are running may stay up while this is applied. It takes short locks on steps and
++-- approvals, and fills in nothing.
++
++BEGIN;
++
++-- =====================================================================
++-- Remembered approvals
++-- The approval itself is the memory, so there is no second table that could
++-- disagree with it. It ends with the run, and is removed with it.
++-- =====================================================================
++
++ALTER TABLE approvals
++  ADD COLUMN agent    text,    -- tool calls only: the path of the agent in the definition, so without
++                               -- the numbers of a run: each/triage, and not each[2]/triage
++  ADD COLUMN tool     text,    -- tool calls only: the name the agent knows it by. One node can be two tools
++  ADD COLUMN remember boolean NOT NULL DEFAULT false, -- later calls of this tool by this agent do not ask
++  ADD CONSTRAINT approvals_tool_has_agent CHECK ((agent IS NULL) = (tool IS NULL)),
++  ADD CONSTRAINT approvals_remember_tools CHECK (NOT remember OR (status = 'approved' AND tool IS NOT NULL));
++
++-- For the memory, for closing the requests of a run, and for pruning runs.
++CREATE INDEX approvals_by_run ON approvals (run_id);
++
++-- =====================================================================
++-- What was shown is what runs
++-- =====================================================================
++
++-- Replaces the function of 001, which kept the input only. The node could still be changed, and
++-- a step could go back to pending and get another input there.
++CREATE OR REPLACE FUNCTION freeze_step_input() RETURNS trigger
++LANGUAGE plpgsql AS $$
++BEGIN
++  IF OLD.status <> 'pending'
++     AND (NEW.status = 'pending' OR NEW.input IS DISTINCT FROM OLD.input
++          OR NEW.kind <> OLD.kind OR NEW.node IS DISTINCT FROM OLD.node) THEN
++    RAISE EXCEPTION 'what step % runs is fixed once it leaves pending', OLD.id
++      USING ERRCODE = 'restrict_violation';
++  END IF;
++  RETURN NEW;
++END
++$$;
++
++DROP TRIGGER steps_freeze_input ON steps;
++CREATE TRIGGER steps_freeze_input
++  BEFORE UPDATE OF status, kind, node, input ON steps
++  FOR EACH ROW EXECUTE FUNCTION freeze_step_input();
++
++-- A request is answered once, and is never changed besides that.
++CREATE FUNCTION freeze_approval() RETURNS trigger
++LANGUAGE plpgsql AS $$
++BEGIN
++  IF OLD.status <> 'pending'
++     OR (NEW.id, NEW.step_id, NEW.run_id, NEW.by_policy, NEW.by_flow, NEW.capabilities, NEW.approvers,
++         NEW.message, NEW.details, NEW.requested_at, NEW.expires_at, NEW.agent, NEW.tool)
++        IS DISTINCT FROM
++        (OLD.id, OLD.step_id, OLD.run_id, OLD.by_policy, OLD.by_flow, OLD.capabilities, OLD.approvers,
++         OLD.message, OLD.details, OLD.requested_at, OLD.expires_at, OLD.agent, OLD.tool) THEN
++    RAISE EXCEPTION 'approval % can only be answered, and only once', OLD.id
++      USING ERRCODE = 'restrict_violation';
++  END IF;
++  RETURN NEW;
++END
++$$;
++
++CREATE TRIGGER approvals_freeze
++  BEFORE UPDATE ON approvals
++  FOR EACH ROW EXECUTE FUNCTION freeze_approval();
++
++COMMIT;
+diff --git a/spec/db/queries.sql b/spec/db/queries.sql
+index a1b737d..c2369f0 100644
+--- a/spec/db/queries.sql
++++ b/spec/db/queries.sql
+@@ -1,5 +1,6 @@
+ -- queries.sql
+--- The statements the engine runs against 001_init.sql. Reference, not a migration.
++-- The statements the engine runs against 001_init.sql and 002_approvals.sql. Reference, not a
++-- migration.
+ --
+ -- Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec").
+ -- "make generate" writes the Go functions in core/internal/db from this file.
+@@ -15,6 +16,8 @@
+ --                      One AppendEvent per change, except the layout.
+ --   First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
+ --                      then CurrentPolicy
++--   Change the policy  CurrentPolicy, InsertPolicyVersion with the next version, AppendEvent. If
++--                      it returned no row, begin again
+ --   Start a run        GetWorkflow, and the check of the input, before the transaction. Then
+ --                      LockWorkflow, GetWorkflow again, CurrentPolicy, CountRunningRuns and
+ --                      CreateRun with the status that the limit leaves it. If it runs: ReadRun,
+@@ -23,13 +26,13 @@
+ --                      change. If CreateRun returns no row, FindRun says which run it was.
+ --   Start a queued     In a transaction of its own, after the one that ended a run, and whenever
+ --   run                QueuesWithRoom names the workflow: LockWorkflow, GetWorkflow,
+---                      CountRunningRuns, NextQueuedRun, StartQueuedRun, ReadRun, CreateScope,
+---                      and so on as above
++--                      CountRunningRuns, NextQueuedRun, CurrentPolicy, StartQueuedRun, ReadRun,
++--                      CreateScope, and so on as above
+ --   Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
+ --                      runs outside any transaction, with Heartbeat every few seconds.
+ --   Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
+ --                      EnclosingScopes, and whatever follows from the definition: QueueStep,
+---                      SkipStep, FailPendingStep, HoldStepForApproval, StartTimer, or
++--                      SkipStep, FailPendingStep, "Ask for approval", StartTimer, or
+ --                      StartContainer with CreateScope and InsertStep for what it opens.
+ --                      ReadResults first, for the steps that an expression names. When the scope
+ --                      has no open steps left: FinishScope, then ChildFinished on the step that
+@@ -38,21 +41,30 @@
+ --                      in one transaction. ReapLostSteps and ExpireOverdueSteps are followed up
+ --                      the same way, with ReadRun after them.
+ --   When a step fails  SkipStep for the pending steps of its scope, StopQueuedSteps, and
+---   its scope          FinishWaitingStep for the timers and containers. For each container,
+---                      StopStepsInside and CloseScopesInside, under LockRun. The scope ends when
++--   its scope          FinishWaitingStep for the timers, the containers and the steps that wait
++--                      for approval. For each container, StopStepsInside and CloseScopesInside,
++--                      under LockRun. CancelPendingApprovals after either. The scope ends when
+ --                      ListRunningInside is empty. FailuresInScope says which step was first.
+---   A container ends   StopStepsInside and CloseScopesInside if anything in it is still open,
+---   early              under LockRun: an item of a foreach has failed, or OverdueContainers
+---                      named it. The step after it waits until ListRunningInside is empty.
++--   A container ends   StopStepsInside, CancelPendingApprovals and CloseScopesInside if anything
++--   early              in it is still open, under LockRun: an item of a foreach has failed, or
++--                      OverdueContainers named it. The step after it waits until
++--                      ListRunningInside is empty.
+ --   Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
+ --                      CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
+ --                      The same for a queued run, which has no scope and no step.
+ --                      A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
+ --                      FinishRun if it was the last. One AppendEvent per change.
+---   Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
+---                      InsertNotification, AppendEvent
+---   Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
+---                      and the same follow-up as "Report a result"
++--   Ask for approval   HoldStepForApproval, InsertApproval, InsertNotification, AppendEvent. For a
++--                      tool call, FindRememberedApproval first. If there is one, InsertStep as
++--                      queued. Otherwise InsertStep as waiting, and then the same
++--   Decide             GetApproval, on its own. Then LockRun, LockUser and DecideApproval. If the
++--                      answer is yes, ReleaseApprovedStep for a node or a tool call, and
++--                      FinishWaitingStep for an approval step. If it is no, RejectStep. If it is
++--                      remembered, the same for each row of ListSameTool. One AppendEvent per
++--                      change, and the same follow-up as "Report a result"
++--   Expiry             DueApprovals, on its own. Then one transaction for each row: LockRun,
++--                      ExpireApproval, RejectStep, AppendEvent, and the same follow-up
++--   First user         InsertFirstUser, and AppendEvent if it returned a row
+ --   Clock              DueSchedules on its own. Then one transaction for each slot that is run:
+ --                      LockWorkflow, LockSchedule, "Start a run" without its first lines, and
+ --                      AdvanceSchedule. One for each batch of slots that are skipped:
+@@ -83,6 +95,9 @@
+ --     is the only one counting.
+ --   * Closing what is inside a container takes locks from the outside in. So it needs LockRun
+ --     too: roll back and begin again when it turns out that there is something to close.
++--   * Answering an approval needs LockRun too, and so does its expiry. Approvals have no place in
++--     the order of the locks: whoever closes one holds its run, and LockRun keeps those out. It
++--     also keeps out a tool call that asks while the first answer for its tool is on its way.
+ --   * For a timer, take the scope of the step before the step. A scope that fails holds that lock
+ --     while it closes its timers. Nothing is open inside a container that waits for a timer.
+ --   * Then take locks from the inside out: a scope, then the step that opened it, then that
+@@ -198,6 +213,29 @@ FROM trigger_state
+ WHERE type = 'webhook' AND webhook_method = $1 AND webhook_path = $2;
+ 
+ 
++-- =====================================================================
++-- Users
++-- =====================================================================
++
++-- name: InsertFirstUser :one
++-- The admin, if there is no user yet. No row: there is one.
++-- $1 username
++INSERT INTO users (username)
++SELECT $1::text
++WHERE NOT EXISTS (SELECT 1 FROM users)
++ON CONFLICT (username) DO NOTHING
++RETURNING id;
++
++-- name: LockUser :one
++-- Who decides. Whoever disables the user at this moment waits until the decision is stored, or
++-- this waits for them.
++-- $1 username
++SELECT id, role, (disabled_at IS NOT NULL)::boolean AS disabled
++FROM users
++WHERE username = $1
++FOR SHARE;
++
++
+ -- =====================================================================
+ -- Policy
+ -- =====================================================================
+@@ -209,6 +247,13 @@ FROM policy_versions
+ ORDER BY version DESC
+ LIMIT 1;
+ 
++-- name: GetPolicy :one
++-- The policy that a run follows. It never changes, so a process may keep what it has read.
++-- $1 policy version id
++SELECT version, document
++FROM policy_versions
++WHERE id = $1;
++
+ -- name: InsertPolicyVersion :one
+ -- No row means that this version exists already: another engine was faster. Read
+ -- CurrentPolicy again.
+@@ -315,8 +360,8 @@ WHERE dedupe_key = $1;
+ -- transaction that moves a run along. The lock lets others do the same at the same time,
+ -- and keeps LockRun out until commit. db_now is the time that now() gives in expressions.
+ -- $1 run id
+-SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
+-       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
++SELECT workflow_id, version_id, policy_version_id, status, lane, priority, trigger_id,
++       scheduled_for, input, started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+        now()::timestamptz AS db_now
+ FROM runs
+ WHERE id = $1
+@@ -326,8 +371,8 @@ FOR KEY SHARE;
+ -- The same, for a transaction that cancels the run or part of it. It waits until no other
+ -- transaction is moving the run along, and none can start to before commit.
+ -- $1 run id
+-SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
+-       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
++SELECT workflow_id, version_id, policy_version_id, status, lane, priority, trigger_id,
++       scheduled_for, input, started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+        now()::timestamptz AS db_now
+ FROM runs
+ WHERE id = $1
+@@ -365,8 +410,9 @@ LIMIT 1
+ FOR UPDATE SKIP LOCKED;
+ 
+ -- name: StartQueuedRun :one
+--- $1 run id
+-UPDATE runs SET status = 'running', started_at = now()
++-- The run follows the policy of now, and not that of the time when it began to wait.
++-- $1 run id, $2 policy version id
++UPDATE runs SET status = 'running', started_at = now(), policy_version_id = $2
+ WHERE id = $1 AND status = 'queued'
+ RETURNING id;
+ 
+@@ -801,28 +847,66 @@ WHERE scope_id = $1;
+ -- =====================================================================
+ 
+ -- name: HoldStepForApproval :one
+--- The input is written here and cannot change afterwards (trigger steps_freeze_input),
+--- so what the approver is shown is what will run.
+--- $1 step id, $2 input with expressions resolved
++-- The input is written here and cannot change afterwards, nor can the node (trigger
++-- steps_freeze_input), so what the approver is shown is what will run.
++-- $1 step id, $2 input with expressions resolved. NULL for an approval step, which runs nothing
+ UPDATE steps
+ SET status = 'waiting', waiting_for = 'approval', input = $2, started_at = now()
+ WHERE id = $1 AND status = 'pending'
+ RETURNING id;
+ 
+--- name: InsertApproval :exec
++-- name: InsertApproval :one
+ -- $1 id, $2 step id, $3 run id, $4 by policy, $5 by flow, $6 capabilities,
+--- $7 approvers, $8 message, $9 details, $10 how long until it expires
++-- $7 approvers, $8 message, $9 details, for an approval step: otherwise the input of the step is
++-- what the approver is shown, $10 how long until it expires, $11 agent and $12 tool, for a tool call
+ INSERT INTO approvals (id, step_id, run_id, by_policy, by_flow, capabilities,
+-                       approvers, message, details, expires_at)
++                       approvers, message, details, expires_at, agent, tool)
+ VALUES ($1, $2, $3, $4, $5, $6,
+-        $7, $8, $9, now() + $10::interval);
++        $7, $8, $9, now() + $10::interval, $11, $12)
++RETURNING expires_at;
++
++-- name: FindRememberedApproval :one
++-- The answer that lets this call run without asking. No row: ask.
++-- $1 run id, $2 agent, $3 tool
++SELECT id
++FROM approvals
++WHERE run_id = $1 AND agent = $2 AND tool = $3 AND remember
++LIMIT 1;
++
++-- name: ListPendingApprovals :many
++-- What waits for an answer, the most urgent first. Without what will run: see GetApproval.
++-- $1 most rows
++SELECT a.id, r.workflow_id, a.run_id, s.path, s.kind, s.node, a.by_policy, a.by_flow,
++       a.capabilities, a.tool, a.requested_at, a.expires_at
++FROM approvals a
++JOIN runs r  ON r.id = a.run_id
++JOIN steps s ON s.id = a.step_id
++WHERE a.status = 'pending' AND a.expires_at > now()
++ORDER BY a.expires_at, a.id
++LIMIT $1;
++
++-- name: GetApproval :one
++-- One request with what will run, which is the input of the step itself and no copy of it. Takes
++-- no lock: DecideApproval says whether an answer still counts.
++-- $1 approval id
++SELECT a.id, r.workflow_id, a.run_id, a.step_id, s.scope_id, s.path, s.kind, s.node, s.input,
++       a.by_policy, a.by_flow, a.capabilities, a.agent, a.tool, a.message, a.details, a.status,
++       a.requested_at, a.expires_at, (a.expires_at <= now())::boolean AS overdue,
++       a.decided_at, u.username AS decided_by, a.comment
++FROM approvals a
++JOIN runs r  ON r.id = a.run_id
++JOIN steps s ON s.id = a.step_id
++LEFT JOIN users u ON u.id = a.decided_by
++WHERE a.id = $1;
+ 
+ -- name: DecideApproval :one
+--- No row means the decision did not count: already decided, expired, or this user
+--- is disabled or does not hold a role that may decide.
+--- $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment
++-- Call after LockRun and LockUser. No row means the decision did not count: already decided,
++-- expired, or this user is disabled or does not hold a role that may decide. The time that counts
++-- is when the transaction began.
++-- $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment, $5 whether later calls of
++-- the same tool do not ask. Only for a tool call, and only if approved
+ UPDATE approvals a
+-SET status = $2, decided_at = now(), decided_by = $3, comment = $4
++SET status = $2, decided_at = now(), decided_by = $3, comment = $4, remember = $5
+ WHERE a.id = $1
+   AND a.status = 'pending'
+   AND a.expires_at > now()
+@@ -830,40 +914,51 @@ WHERE a.id = $1
+   AND EXISTS (SELECT 1
+               FROM users u
+               WHERE u.id = $3 AND u.disabled_at IS NULL AND u.role = ANY(a.approvers))
+-RETURNING a.step_id, a.run_id;
++RETURNING a.step_id, a.run_id, a.decided_at;
++
++-- name: ListSameTool :many
++-- Other calls of the tool that were waiting when it was approved for good. Call under LockRun.
++-- $1 run id, $2 agent, $3 tool
++SELECT a.id, a.step_id, s.scope_id, s.path
++FROM approvals a
++JOIN steps s ON s.id = a.step_id
++WHERE a.run_id = $1 AND a.agent = $2 AND a.tool = $3 AND a.status = 'pending' AND a.expires_at > now()
++ORDER BY s.seq;
+ 
+ -- name: ReleaseApprovedStep :one
+--- A gated node or tool call goes to the queue. An approval step simply succeeds.
++-- A gated node or tool call goes to the queue. An approval step ends with FinishWaitingStep,
++-- because it has an output.
+ -- $1 step id
+ UPDATE steps
+-SET status      = CASE WHEN kind = 'approval' THEN 'success' ELSE 'queued' END,
+-    waiting_for = NULL,
+-    run_at      = now(),
+-    finished_at = CASE WHEN kind = 'approval' THEN now() END
+-WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
++SET status = 'queued', waiting_for = NULL, run_at = now()
++WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval' AND kind IN ('node', 'tool_call')
+ RETURNING scope_id, run_id, path, status;
+ 
+ -- name: RejectStep :one
+--- $1 step id, $2 error code (denied | timed_out)
++-- $1 step id, $2 error code (denied | timed_out), $3 message
+ UPDATE steps
+ SET status = 'failed', waiting_for = NULL, finished_at = now(),
+-    error = jsonb_build_object('code', $2::text, 'message', 'approval ' || $2::text, 'retryable', false)
++    error = jsonb_build_object('code', $2::text, 'message', $3::text, 'retryable', false)
+ WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
+ RETURNING scope_id, run_id, path;
+ 
+--- name: ExpireApprovals :many
+--- No answer in time counts as a denial. Follow each row with RejectStep(step_id, 'timed_out').
+-WITH due AS (
+-  SELECT id
+-  FROM approvals
+-  WHERE status = 'pending' AND expires_at <= now()
+-  FOR UPDATE SKIP LOCKED
+-)
+-UPDATE approvals a
++-- name: DueApprovals :many
++-- No answer in time counts as a denial. Takes no lock, like DueTimers.
++-- $1 batch size
++SELECT a.id, a.step_id, a.run_id, s.scope_id, s.path
++FROM approvals a
++JOIN steps s ON s.id = a.step_id
++WHERE a.status = 'pending' AND a.expires_at <= now()
++ORDER BY a.expires_at
++LIMIT $1;
++
++-- name: ExpireApproval :one
++-- Call after LockRun. No row: it was answered or closed just before, or another clock was faster.
++-- $1 approval id
++UPDATE approvals
+ SET status = 'timed_out', decided_at = now()
+-FROM due
+-WHERE a.id = due.id
+-RETURNING a.id, a.step_id, a.run_id;
++WHERE id = $1 AND status = 'pending' AND expires_at <= now()
++RETURNING step_id, run_id;
+ 
+ 
+ -- =====================================================================
+@@ -943,11 +1038,15 @@ RETURNING id, path;
+ -- $1 run id
+ SELECT count(*) AS running FROM steps WHERE run_id = $1 AND status = 'running';
+ 
+--- name: CancelPendingApprovals :exec
++-- name: CancelPendingApprovals :many
++-- The requests of a run whose steps do not wait any more. Follows every statement that closes
++-- steps: CancelOpenSteps, StopStepsInside, and FinishWaitingStep for a step beside one that failed.
+ -- $1 run id
+-UPDATE approvals
++UPDATE approvals a
+ SET status = 'canceled', decided_at = now()
+-WHERE run_id = $1 AND status = 'pending';
++FROM steps s
++WHERE a.run_id = $1 AND a.status = 'pending' AND s.id = a.step_id AND s.status <> 'waiting'
++RETURNING a.id, a.step_id, s.scope_id, s.path;
+ 
+ 
+ -- =====================================================================
+diff --git a/spec/examples/engine-config.json b/spec/examples/engine-config.json
+new file mode 100644
+index 0000000..c67c4dd
+--- /dev/null
++++ b/spec/examples/engine-config.json
+@@ -0,0 +1,25 @@
++{
++  "config_version": "v1alpha1",
++  "policy": {
++    "require_approval": {
++      "external.delete": "always",
++      "spend": "always",
++      "remote.exec": "agents",
++      "process.exec": "agents",
++      "fs.write": "agents",
++      "external.write": "agents"
++    },
++    "approval_timeout": "24h"
++  },
++  "notifier": {
++    "credential": "ops_pings",
++    "web_url": "https://patchbay.example.com"
++  },
++  "defaults": {
++    "catch_up": 10,
++    "restarts": 3
++  },
++  "webhooks": {
++    "listen": "127.0.0.1:8080"
++  }
++}
+diff --git a/spec/schema/engine-config.schema.json b/spec/schema/engine-config.schema.json
+new file mode 100644
+index 0000000..ad4a4b2
+--- /dev/null
++++ b/spec/schema/engine-config.schema.json
+@@ -0,0 +1,101 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://example.invalid/schemas/engine-config.v1alpha1.schema.json",
++  "title": "Engine configuration",
++  "description": "The settings of an installation, in one file. PATCHBAY_CONFIG_FILE names it. Secrets are never in it: it names credentials, and the passwords of the database and the key file stay in environment variables.",
++  "type": "object",
++  "additionalProperties": false,
++  "required": ["config_version"],
++  "properties": {
++    "config_version": {
++      "const": "v1alpha1",
++      "description": "Version of this file format."
++    },
++    "policy": { "$ref": "#/$defs/policy" },
++    "notifier": {
++      "type": "object",
++      "additionalProperties": false,
++      "description": "The engine's own pings. They are never sent by a workflow.",
++      "required": ["credential"],
++      "properties": {
++        "credential": {
++          "type": "string",
++          "pattern": "^[a-z][a-z0-9_]{0,62}$",
++          "description": "The name of a stored credential of the type discord.webhook."
++        },
++        "web_url": {
++          "type": "string",
++          "pattern": "^https?://[^\\s/?#@]+(/[^\\s?#]*)?$",
++          "maxLength": 300,
++          "description": "Where the web interface is reached. A ping about an approval links to it, at /approvals/<id>. Left out, the ping names the command to use instead."
++        }
++      }
++    },
++    "defaults": {
++      "type": "object",
++      "additionalProperties": false,
++      "description": "What applies when a definition says nothing.",
++      "properties": {
++        "catch_up": {
++          "oneOf": [{ "type": "integer", "minimum": 1 }, { "enum": ["none", "unlimited"] }],
++          "default": 10,
++          "description": "How many missed slots of a schedule are run, in the same form as catch_up in a schedule trigger."
++        },
++        "restarts": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 20,
++          "default": 3,
++          "description": "How often a step goes back to the queue because its worker was lost. Only for nodes that are safe or keyed: others never do."
++        }
++      }
++    },
++    "webhooks": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "listen": {
++          "type": "string",
++          "minLength": 1,
++          "description": "The address that webhooks are received on, such as 127.0.0.1:8080. Left out, none are."
++        }
++      }
++    }
++  },
++  "$defs": {
++    "policy": {
++      "type": "object",
++      "additionalProperties": false,
++      "description": "What needs a person's approval. engine policy apply stores it in the database as a new version, and a run keeps the version that it started with. An empty object has no rules.",
++      "properties": {
++        "require_approval": {
++          "type": "object",
++          "additionalProperties": false,
++          "description": "A rule for each capability that has one. A step waits for a person if its node declares any capability with a rule that applies. A flow can add a gate and can never remove one of these.",
++          "properties": {
++            "net.outbound": { "$ref": "#/$defs/rule" },
++            "fs.read": { "$ref": "#/$defs/rule" },
++            "fs.write": { "$ref": "#/$defs/rule" },
++            "process.exec": { "$ref": "#/$defs/rule" },
++            "remote.exec": { "$ref": "#/$defs/rule" },
++            "external.read": { "$ref": "#/$defs/rule" },
++            "external.write": { "$ref": "#/$defs/rule" },
++            "external.delete": { "$ref": "#/$defs/rule" },
++            "message.send": { "$ref": "#/$defs/rule" },
++            "spend": { "$ref": "#/$defs/rule" }
++          }
++        },
++        "approval_timeout": {
++          "type": "string",
++          "pattern": "^[1-9][0-9]*(ms|s|m|h|d)$",
++          "default": "24h",
++          "description": "How long a request waits for an answer, unless an approval step has a timeout of its own. No answer in time counts as a denial."
++        }
++      }
++    },
++    "rule": {
++      "enum": ["always", "agents"],
++      "description": "always: node steps and the tools of agents. agents: only the tools of agents."
++    }
++  }
++}
+diff --git a/spec/schema/workflow.schema.json b/spec/schema/workflow.schema.json
+index 58b471f..8b3d5af 100644
+--- a/spec/schema/workflow.schema.json
++++ b/spec/schema/workflow.schema.json
+@@ -278,7 +278,7 @@
+         },
+         "timeout": {
+           "$ref": "#/$defs/duration",
+-          "description": "Wall-clock limit for the whole step. For an approval, reaching it counts as a denial."
++          "description": "Wall-clock limit for the whole step. For an approval, reaching it counts as a denial, and left out the engine's approval_timeout applies. For a step that waits for approval before it runs, the time begins when it runs."
+         },
+         "on_error": {
+           "enum": ["fail", "continue"],
+@@ -507,7 +507,7 @@
+         "require_approval": {
+           "type": "boolean",
+           "default": false,
+-          "description": "true makes every call of this tool wait for a person. false never removes a gate that the engine's policy requires."
++          "description": "true makes a call of this tool wait for a person. Once approved, later calls by the same agent in the same run do not ask again, unless the approver said only this once. false never removes a gate that the engine's policy requires."
+         }
+       }
+     },
