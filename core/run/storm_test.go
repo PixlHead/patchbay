@@ -145,15 +145,15 @@ func TestStormOfLimits(t *testing.T) {
 }
 
 // The same with steps that wait for a person, with and without a reaper: gates of the policy and of the
-// workflow, approval steps, in and beside containers and in on_failure. Three people say yes and no
+// workflow, approval steps, in and beside containers and in on_failure. Six people say yes and no
 // while many requests run out of time. Without a reaper nobody takes a step before its run, so then
 // there is no deadlock at all.
 func TestStormOfApprovals(t *testing.T) {
 	for _, calm := range []bool{false, true} {
 		t.Run(map[bool]string{false: "with a reaper", true: "without one"}[calm], func(t *testing.T) {
 			v := newEnv(t)
-			v.policy(`{"require_approval": {"external.delete": "always"}, "approval_timeout": "80ms"}`)
-			deadlocks := storm(v, weather{runs: 120, canceled: 25, broken: 1, busy: 2, clocks: 2, people: 3, calm: calm}, steps(
+			v.policy(`{"require_approval": {"external.delete": "always"}, "approval_timeout": "150ms"}`)
+			deadlocks := storm(v, weather{runs: 120, canceled: 25, broken: 1, busy: 2, clocks: 2, people: 6, calm: calm}, steps(
 				node("a", ""),
 				node("g1", `"needs": ["a"], "node": "t.delete", "retry": {"max_attempts": 3}, "on_error": "continue"`),
 				node("g2", `"needs": ["a"], "node": "t.unsafe", "require_approval": true, "on_error": "continue"`),

@@ -833,13 +833,17 @@ func TestAnswersAgainstOthers(t *testing.T) {
 						v.ok(err)
 					}
 					// An answer reads the request before it locks the run, and a failure outside has to begin
-					// again when it finds the container. So these two get a start of a few milliseconds.
+					// again when it finds the container. So these two get a start of a few milliseconds, and
+					// more against the clock, which reads nothing first.
 					ours, theirs := rand.N(8*time.Millisecond), rand.N(8*time.Millisecond)
 					if !late {
 						theirs += 8 * time.Millisecond
 					}
 					if tc.path != "ask" {
 						ours += 8 * time.Millisecond
+					}
+					if late && tc.path != "ask" {
+						ours += 14 * time.Millisecond
 					}
 					done := make(chan error, 2)
 					go func() {
