@@ -88,15 +88,10 @@ func TestRunAndCancelCommands(t *testing.T) {
 			t.Errorf("%v printed %q, error %v", tc.args, out, err)
 		}
 	}
-	// It names each step and field that this version cannot do.
+	// It names the step and the field that this version cannot do.
 	out, err = engine("run", "disk_cleanup", "--input", `{"hosts": ["a"]}`)
-	for _, want := range []string{"triage: type: ", "confirm_report: type: "} {
-		if !strings.Contains(out, want) {
-			t.Errorf("%q is missing in %q", want, out)
-		}
-	}
-	if err == nil || !strings.HasPrefix(err.Error(), "disk_cleanup was not started: ") {
-		t.Errorf("error %v", err)
+	if want := `disk_cleanup was not started: triage: type: this version of the engine cannot run a step of the type "agent"`; out != "" || err == nil || err.Error() != want {
+		t.Errorf("printed %q, error %v, want %s", out, err, want)
 	}
 
 	// A limit on runs at once. Only the id goes to standard output, also of a run that waits.

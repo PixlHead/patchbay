@@ -30,6 +30,8 @@ func TestPingText(t *testing.T) {
 			"**A step of `flow` lost its worker** and is in the queue again\nRun: `1-2`\nStep: `a`, attempt 2\nError: `worker_lost`\n```\ngone\n```"},
 		{runs.Ping{Kind: "worker_lost", Workflow: "flow", Run: "1-2", Step: "a", Attempt: 1, Code: "worker_lost", Message: "a ``` b"},
 			"**A step of `flow` lost its worker** and has failed\nRun: `1-2`\nStep: `a`, attempt 1\nError: `worker_lost`\n```\na ''' b\n```"},
+		{runs.Ping{Kind: "approval_requested", Workflow: "flow", Run: "1-2", Step: "a", Approval: "3-4", Until: time.Date(2027, 1, 2, 15, 3, 59, 0, time.FixedZone("somewhere", 3600))},
+			"**`flow` needs your approval**\nRun: `1-2`\nStep: `a`\nUntil: 2027-01-02 14:03 UTC\n`engine approvals show 3-4`"},
 	} {
 		if got := pingText(tc.ping); got != tc.want {
 			t.Errorf("got\n%s\nwant\n%s", got, tc.want)

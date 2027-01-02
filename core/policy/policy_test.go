@@ -2,12 +2,14 @@ package policy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/PixlHead/patchbay/core/testdb"
+	"github.com/PixlHead/patchbay/sdk/manifest"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -45,6 +47,30 @@ func TestReadAndSame(t *testing.T) {
 		if p, err := Read([]byte(document)); err == nil {
 			t.Errorf("%s was read as %+v", document, p)
 		}
+	}
+}
+
+// What a policy asks for a step, by the capabilities of its node. One that this build cannot read asks
+// for all of them.
+func TestForStep(t *testing.T) {
+	const rules = `{"require_approval": {"spend": "always", "fs.read": "always", "remote.exec": "agents"}}`
+	for _, tc := range []struct {
+		document   string
+		able, want []manifest.Capability
+	}{
+		{`{}`, []manifest.Capability{"spend", "remote.exec"}, nil},
+		{rules, nil, nil},
+		{rules, []manifest.Capability{"remote.exec", "fs.write"}, nil},
+		{rules, []manifest.Capability{"spend", "remote.exec", "fs.read"}, []manifest.Capability{"spend", "fs.read"}},
+		{`{"require_approval": {"made.up": "always"}}`, []manifest.Capability{"spend", "remote.exec"}, []manifest.Capability{"spend", "remote.exec"}},
+		{`{"require_approval": {"made.up": "always"}}`, nil, nil},
+	} {
+		if got := FromStored([]byte(tc.document)).ForStep(tc.able); !slices.Equal(got, tc.want) {
+			t.Errorf("%s with %v: %v, want %v", tc.document, tc.able, got, tc.want)
+		}
+	}
+	if p := FromStored([]byte(`{"forbid": []}`)); p.ApprovalTimeout != DefaultTimeout {
+		t.Errorf("a policy that cannot be read waits %v", p.ApprovalTimeout)
 	}
 }
 

@@ -143,7 +143,7 @@ func (m *move) taken(ctx context.Context, s Taken) error {
 		if err := m.ping(ctx, Ping{
 			Kind: "worker_lost", Step: s.Path, Attempt: s.Number, Requeued: s.Requeued,
 			Code: s.code, Message: fmt.Sprintf("worker %s stopped responding", s.Worker),
-		}); err != nil {
+		}, pgtype.UUID{}); err != nil {
 			return err
 		}
 	}

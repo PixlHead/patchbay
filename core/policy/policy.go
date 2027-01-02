@@ -34,6 +34,8 @@ type Policy struct {
 	Document        []byte // the JSON that it was read from
 	RequireApproval map[manifest.Capability]Rule
 	ApprovalTimeout time.Duration
+
+	unknown bool // this build cannot read it
 }
 
 // Read reads a policy. Its errors do not quote a value.
@@ -56,7 +58,29 @@ func Read(document []byte) (*Policy, error) {
 	if p.ApprovalTimeout == 0 {
 		p.ApprovalTimeout = manifest.Duration(DefaultTimeout)
 	}
-	return &Policy{document, p.RequireApproval, time.Duration(p.ApprovalTimeout)}, nil
+	return &Policy{Document: document, RequireApproval: p.RequireApproval, ApprovalTimeout: time.Duration(p.ApprovalTimeout)}, nil
+}
+
+// FromStored reads the policy of a run. One that this build cannot read, maybe because a newer engine has
+// stored it, needs approval for every capability.
+func FromStored(document []byte) *Policy {
+	p, err := Read(document)
+	if err != nil {
+		return &Policy{Document: document, ApprovalTimeout: DefaultTimeout, unknown: true}
+	}
+	return p
+}
+
+// ForStep returns those of a node's capabilities because of which a step with this node needs
+// approval.
+func (p *Policy) ForStep(able []manifest.Capability) []manifest.Capability {
+	var found []manifest.Capability
+	for _, c := range able {
+		if p.unknown || p.RequireApproval[c] == Always {
+			found = append(found, c)
+		}
+	}
+	return found
 }
 
 // Same says whether two policies mean the same, however they are written.

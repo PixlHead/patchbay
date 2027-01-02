@@ -1,7 +1,7 @@
 // Package upkeep is what "engine serve" does besides carrying out steps, as
 // docs/design/m3-running.md and m4-containers.md describe: it finds the steps of workers that
 // died and those past their time limit, sends the engine's own pings, and is the clock for
-// timers and for the time limits of containers. It also starts the runs of schedules, and runs
+// timers, for the time limits of containers and for requests that nobody answers. It also starts the runs of schedules, and runs
 // that wait for a place, if whoever made that place did not. docs/design/m5-triggers.md has the
 // reasons. Any number of processes can do so at once.
 package upkeep
@@ -145,11 +145,11 @@ func (u *Upkeep) repeat(ctx context.Context, pause time.Duration, looks ...look)
 	}
 }
 
-// mostDue is how many timers, and how many containers, one look of the clock takes.
+// mostDue is how many timers, how many containers and how many requests one look of the clock takes.
 const mostDue = 100
 
 // lookAtClock lets the waits go on whose time has come, and fails the containers past their
-// time limit. It returns true if there may be more to do at once. Each one has its own
+// time limit and the steps that nobody has approved in time. It returns true if there may be more to do at once. Each one has its own
 // transaction, so that a run with a fault does not hold up the others.
 func (u *Upkeep) lookAtClock(ctx context.Context) (more bool, err error) {
 	asking, cancel := context.WithTimeout(ctx, u.times.answer)
@@ -176,8 +176,11 @@ func (u *Upkeep) wake(ctx context.Context, d run.Due) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, u.times.answer)
 	defer cancel()
 	woken, err := u.engine.Wake(ctx, u.Pool, d)
-	if woken && d.Late {
+	switch {
+	case woken && d.Late:
 		u.Say("step %s/%s: its time limit was reached, and the step failed", d.Run, d.Path)
+	case woken && d.Unanswered:
+		u.Say("step %s/%s: nobody answered its request for approval in time, and the step failed", d.Run, d.Path)
 	}
 	return woken, err
 }

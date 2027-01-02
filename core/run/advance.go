@@ -71,6 +71,9 @@ func (m *move) stop(ctx context.Context) (running int, err error) {
 			return 0, err
 		}
 	}
+	if err := m.closeRequests(ctx); err != nil {
+		return 0, err
+	}
 	scopes, err := m.q.CancelOpenScopes(ctx, m.run)
 	if err != nil {
 		return 0, err
@@ -358,6 +361,8 @@ func (m *move) begin(ctx context.Context, s *scope, step *step) error {
 		return m.beginForeach(ctx, s, step, r)
 	case definition.LoopStep:
 		return m.beginLoop(ctx, s, step)
+	case definition.ApprovalStep:
+		return m.beginApproval(ctx, s, step, r)
 	case definition.WaitStep:
 		return m.beginWait(ctx, s, step, r)
 	}
@@ -372,7 +377,8 @@ func (m *move) condition(ctx context.Context, s *scope, r *definition.Resolver, 
 	return r.Condition(field, text)
 }
 
-// queue hands a node step to the workers.
+// queue hands a node step to the workers, or first asks a person if it needs approval. No other way
+// leads a step from a definition into the queue for its first attempt.
 func (m *move) queue(ctx context.Context, s *scope, step *step, r *definition.Resolver) error {
 	if err := m.readSteps(ctx, s, step.def.With); err != nil {
 		return err
@@ -388,6 +394,13 @@ func (m *move) queue(ctx context.Context, s *scope, step *step, r *definition.Re
 	input, err := written("with", stored)
 	if err != nil {
 		return err
+	}
+	why, err := m.gate(ctx, step)
+	if err != nil {
+		return err
+	}
+	if why != nil {
+		return m.ask(ctx, s, step, input, why)
 	}
 	if _, err := m.q.QueueStep(ctx, db.QueueStepParams{ID: step.ID, Input: input}); err != nil {
 		return err
@@ -477,11 +490,18 @@ func (m *move) failScope(ctx context.Context, s *scope) error {
 			return err
 		}
 	}
+	asked := false
 	for _, step := range s.steps {
 		if step.Status == "waiting" {
+			asked = asked || step.WaitingFor.String == forApproval
 			if err := m.cancelWaiting(ctx, s, step); err != nil {
 				return err
 			}
+		}
+	}
+	if asked {
+		if err := m.closeRequests(ctx); err != nil {
+			return err
 		}
 	}
 	// This also finds one that was queued and has not been stopped: a worker was claiming it.
@@ -640,7 +660,7 @@ func (m *move) tellEnd(ctx context.Context, status string, why *failure) error {
 		if why.Step != nil {
 			p.Step = *why.Step
 		}
-		if err := m.ping(ctx, p); err != nil {
+		if err := m.ping(ctx, p, pgtype.UUID{}); err != nil {
 			return err
 		}
 	}

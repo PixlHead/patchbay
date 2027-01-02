@@ -144,6 +144,58 @@ func TestStormOfLimits(t *testing.T) {
 	})
 }
 
+// The same with steps that wait for a person, with and without a reaper: gates of the policy and of the
+// workflow, approval steps, in and beside containers and in on_failure. Three people say yes and no
+// while many requests run out of time. Without a reaper nobody takes a step before its run, so then
+// there is no deadlock at all.
+func TestStormOfApprovals(t *testing.T) {
+	for _, calm := range []bool{false, true} {
+		t.Run(map[bool]string{false: "with a reaper", true: "without one"}[calm], func(t *testing.T) {
+			v := newEnv(t)
+			v.policy(`{"require_approval": {"external.delete": "always"}, "approval_timeout": "80ms"}`)
+			deadlocks := storm(v, weather{runs: 120, canceled: 25, broken: 1, busy: 2, clocks: 2, people: 3, calm: calm}, steps(
+				node("a", ""),
+				node("g1", `"needs": ["a"], "node": "t.delete", "retry": {"max_attempts": 3}, "on_error": "continue"`),
+				node("g2", `"needs": ["a"], "node": "t.unsafe", "require_approval": true, "on_error": "continue"`),
+				approval("ask", `"needs": ["a"], "timeout": "50ms", "on_error": "continue"`),
+				foreach("f", `"needs": ["a"], "items": [1, 2, 3, 4], "concurrency": 2, "timeout": "300ms", "on_error": "continue"`,
+					node("g", `"node": "t.delete", "if": "${item != 2}"`), wait("w", `"for": "2ms"`), approval("ask", `"timeout": "40ms", "on_error": "continue"`)),
+				choice("s", `"needs": ["a"]`, when("one", "steps.a.output.n == 2",
+					approval("ask", `"needs": [], "on_error": "continue"`), node("g", `"needs": [], "node": "t.delete", "on_error": "continue"`), node("y", `"needs": ["ask", "g"]`)),
+					otherwise(node("y", ""))),
+				// In a quarter of the runs, the step after this wait fails while the rest is going on.
+				wait("w", `"needs": ["a"], "for": "30ms"`),
+				node("breaks", `"needs": ["w"], "if": "${run.id matches '[0-3]$'}", "with": {"x": "${1 / 0}"}`),
+				node("z", `"needs": ["g1", "g2", "ask", "f", "s", "breaks"]`),
+			)+onFailure(approval("ask", `"timeout": "30ms", "on_error": "continue"`), node("g", `"node": "t.delete"`)))
+			if calm && deadlocks > 0 {
+				t.Errorf("%d deadlocks without a reaper", deadlocks)
+			}
+
+			nothingAfterTheEnd(v, `^(f\[|s/)`)
+			const gated = `(s.node = 't.delete' OR s.step_key = 'g2')`
+			none(v, map[string]string{
+				"gated steps that ran without a yes": `SELECT count(*) FROM steps s WHERE ` + gated + ` AND attempt > 0 AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.step_id = s.id AND a.status = 'approved')`,
+				"gated steps that were in the queue before the yes": `SELECT count(*) FROM steps s JOIN events q ON q.step_id = s.id AND q.type IN ('step.queued', 'step.claimed') WHERE ` + gated + `
+					AND NOT EXISTS (SELECT 1 FROM events d WHERE d.step_id = s.id AND d.id < q.id AND d.type = 'approval.decided' AND d.data->>'decision' = 'approved')`,
+				"approval steps that succeeded without a yes": `SELECT count(*) FROM steps s WHERE kind = 'approval' AND status = 'success' AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.step_id = s.id AND a.status = 'approved')`,
+				"approval steps that a worker had":            `SELECT count(*) FROM steps WHERE kind = 'approval' AND attempt > 0`,
+				"requests of steps that need none":            `SELECT count(*) FROM approvals a JOIN steps s ON s.id = a.step_id WHERE kind <> 'approval' AND NOT ` + gated,
+			})
+			sawAll(v, map[string]string{
+				"runs that succeeded":                        `SELECT count(*) FROM runs WHERE status = 'success'`,
+				"requests that were approved":                `SELECT count(*) FROM approvals WHERE status = 'approved'`,
+				"requests that were denied":                  `SELECT count(*) FROM approvals WHERE status = 'denied'`,
+				"requests that nobody answered":              `SELECT count(*) FROM approvals WHERE status = 'timed_out'`,
+				"requests closed by a cancel":                `SELECT count(*) FROM approvals a JOIN runs r ON r.id = a.run_id WHERE a.status = 'canceled' AND r.status = 'canceled'`,
+				"requests closed by a step beside them":      `SELECT count(*) FROM events e JOIN approvals a ON a.step_id = e.step_id WHERE e.type = 'step.canceled' AND e.data->>'reason' = 'scope_failed'`,
+				"requests closed with their container":       `SELECT count(*) FROM events e JOIN approvals a ON a.step_id = e.step_id WHERE e.type = 'step.canceled' AND e.data->>'reason' = 'scope_closed'`,
+				"approved steps that were stopped or failed": `SELECT count(*) FROM approvals a JOIN steps s ON s.id = a.step_id WHERE a.status = 'approved' AND s.status <> 'success'`,
+			})
+		})
+	}
+}
+
 const resultsInClosedScopes = `SELECT count(*) FROM events c JOIN events e ON e.scope_id = c.scope_id AND e.id > c.id WHERE c.type = 'scope.canceled' AND e.type IN ('step.succeeded', 'step.failed')`
 
 // nothingAfterTheEnd checks that what comes after a container waits for everything inside it.
@@ -189,6 +241,8 @@ type weather struct {
 	broken, busy int // of 20 attempts: those that fail, and those that may be tried again
 	clocks       int
 	reapers      int           // one if it is not set
+	calm         bool          // no reaper at all
+	people       int           // who answer requests for approval
 	slots        int           // that the schedule of each of these workflows has missed. All are caught up
 	limited      int           // workflows with a limit that changes between 1 and 2. If it is 0, there is one without
 	pause        time.Duration // before each statement, at most. One in 50 is 20 times as long
@@ -210,8 +264,8 @@ func (s slowly) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQue
 
 func (slowly) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// storm runs a workflow many times and checks what is left.
-func storm(v *env, w weather, body string) {
+// storm runs a workflow many times and checks what is left. It returns how many deadlocks there were.
+func storm(v *env, w weather, body string) int {
 	t := v.t
 	const workers = 8
 	names := []string{"storm"}
@@ -310,7 +364,11 @@ func storm(v *env, w weather, body string) {
 		})
 	}
 	// The reaper takes steps from workers that are only slow.
-	for range max(w.reapers, 1) {
+	reapers := max(w.reapers, 1)
+	if w.calm {
+		reapers = 0
+	}
+	for range reapers {
 		conn, e := connect(), New(v.e.nodes)
 		others.Go(func() {
 			for ctx.Err() == nil && active.Load() != 0 {
@@ -329,6 +387,23 @@ func storm(v *env, w weather, body string) {
 				for _, d := range due {
 					_, err := e.Wake(ctx, conn, d)
 					check("wake "+d.Path, err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	// Three of four say yes.
+	for i := range w.people {
+		conn, e, random := connect(), New(v.e.nodes), rand.New(rand.NewPCG(uint64(i), 4))
+		others.Go(func() {
+			for ctx.Err() == nil && active.Load() != 0 {
+				list, err := ListApprovals(ctx, conn, 20)
+				check("look at the requests", err)
+				if len(list) > 0 {
+					err := e.Decide(ctx, conn, list[random.IntN(len(list))].ID, Answer{Approve: random.IntN(4) > 0, Comment: "why not", Via: "test"})
+					if _, late := errors.AsType[*Refused](err); !late {
+						check("answer", err)
+					}
 				}
 				time.Sleep(time.Millisecond)
 			}
@@ -379,17 +454,31 @@ func storm(v *env, w weather, body string) {
 		})
 	}
 	// After every commit, a run that is not over has a step that a worker, the reaper or the
-	// clock picks up.
+	// clock picks up, or an open request. And a request and its step agree.
 	watcher := testdb.Engine(t, v.cfg)
 	looks := 0
 	others.Go(func() {
 		for ; ctx.Err() == nil && active.Load() != 0; looks++ {
 			var stuck int
 			check("watch", watcher.QueryRow(ctx, `SELECT count(*) FROM runs r WHERE status = 'running'
-				AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = r.id AND (s.status IN ('queued', 'running') OR s.waiting_for = 'timer'))`).Scan(&stuck))
+				AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = r.id AND (s.status IN ('queued', 'running') OR s.waiting_for = 'timer'))
+				AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.run_id = r.id AND a.status = 'pending')`).Scan(&stuck))
 			if stuck > 0 {
 				t.Errorf("%d runs have nothing that would move them along", stuck)
 				return
+			}
+			if w.people > 0 {
+				var disagree int
+				check("watch", watcher.QueryRow(ctx, `SELECT count(*) FROM steps s LEFT JOIN approvals a ON a.step_id = s.id WHERE (s.waiting_for = 'approval') IS DISTINCT FROM (a.status = 'pending')
+					AND (s.waiting_for = 'approval' OR a.status = 'pending') OR NOT CASE a.status
+					WHEN 'approved' THEN s.status NOT IN ('pending', 'waiting') AND COALESCE(s.error->>'code', '') NOT IN ('denied', 'timed_out')
+					WHEN 'denied' THEN s.status = 'failed' AND s.error->>'code' = 'denied'
+					WHEN 'timed_out' THEN s.status = 'failed' AND s.error->>'code' = 'timed_out'
+					WHEN 'canceled' THEN s.status = 'canceled' ELSE true END`).Scan(&disagree))
+				if disagree > 0 {
+					t.Errorf("%d requests disagree with their steps", disagree)
+					return
+				}
 			}
 			if w.limited > 0 {
 				var most int
@@ -448,7 +537,7 @@ func storm(v *env, w weather, body string) {
 			<> CASE status WHEN 'success' THEN 'run.succeeded' ELSE 'run.' || status END`,
 		"steps whose events disagree with their state": `SELECT count(*) FROM steps s
 			WHERE 1 <> (SELECT count(*) FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id AND e.type IN ('step.succeeded', 'step.failed', 'step.skipped', 'step.canceled'))
-			   OR (SELECT type FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id ORDER BY id DESC LIMIT 1) <> CASE status WHEN 'success' THEN 'step.succeeded' ELSE 'step.' || status END
+			   OR (SELECT type FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id AND e.type LIKE 'step.%' ORDER BY id DESC LIMIT 1) <> CASE status WHEN 'success' THEN 'step.succeeded' ELSE 'step.' || status END
 			   OR attempt <> (SELECT count(*) FROM events e WHERE e.run_id = s.run_id AND e.step_id = s.id AND e.type = 'step.claimed')`,
 		"scopes whose events disagree with their state": `SELECT count(*) FROM scopes s
 			WHERE (SELECT string_agg(type, ',' ORDER BY id) FROM events e WHERE e.run_id = s.run_id AND e.scope_id = s.id AND e.type LIKE 'scope.%')
@@ -456,7 +545,12 @@ func storm(v *env, w weather, body string) {
 		"losses without exactly one ping": `SELECT count(*) FROM events e WHERE type = 'worker.lost' AND 1 <> (SELECT count(*) FROM notifications n
 			WHERE n.kind = 'worker_lost' AND n.run_id = e.run_id AND n.payload->>'step' = e.data->>'path' AND n.payload->'attempt' = e.data->'attempt')`,
 		"runs without the ping they should have": `SELECT count(*) FROM runs r WHERE (status = 'failed')::int <> (SELECT count(*) FROM notifications n WHERE n.kind = 'run_failed' AND n.run_id = r.id)`,
-		"unsafe steps that ran twice":            `SELECT count(*) FROM steps WHERE node = 't.unsafe' AND attempt > 1`,
+		"requests that are open":                 `SELECT count(*) FROM approvals WHERE status = 'pending'`,
+		"requests whose events disagree with them": `SELECT count(*) FROM approvals a WHERE (SELECT string_agg(type, ',' ORDER BY id) FROM events e WHERE e.run_id = a.run_id AND e.step_id = a.step_id AND e.type LIKE 'approval.%')
+			<> 'approval.requested,approval.' || CASE WHEN status IN ('approved', 'denied') THEN 'decided' ELSE status END`,
+		"answers whose event says something else": `SELECT count(*) FROM events e JOIN approvals a ON a.id::text = e.data->>'approval_id' WHERE e.type = 'approval.decided' AND (e.data->>'decision' <> a.status OR e.actor_id <> a.decided_by::text)`,
+		"requests without exactly one ping":       `SELECT count(*) FROM approvals a WHERE 1 <> (SELECT count(*) FROM notifications n WHERE n.kind = 'approval_requested' AND n.approval_id = a.id)`,
+		"unsafe steps that ran twice":             `SELECT count(*) FROM steps WHERE node = 't.unsafe' AND attempt > 1`,
 	})
 	if n := ofWorkflows.Load(); n > 0 {
 		t.Errorf("%d deadlocks with the lock of a workflow", n)
@@ -469,8 +563,9 @@ func storm(v *env, w weather, body string) {
 		t.Errorf("runs of schedules, and their slots: %s, want %s", got, want)
 	}
 	lost := v.one(`SELECT count(*)::text FROM events WHERE type = 'worker.lost'`)
-	if int(canceled.Load()) < w.runs*w.canceled/400 || lost == "0" || looks < 10 {
+	if int(canceled.Load()) < w.runs*w.canceled/400 || lost == "0" != w.calm || looks < 10 {
 		t.Errorf("only %d runs were cancelled, %s steps lost, and %d looks taken", canceled.Load(), lost, looks)
 	}
 	t.Logf("%d of %d runs cancelled, %s steps lost, %d looks, %d deadlocks", canceled.Load(), w.runs, lost, looks, deadlocks.Load())
+	return int(deadlocks.Load())
 }

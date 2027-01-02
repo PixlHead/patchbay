@@ -53,11 +53,8 @@ func readConfig(getenv func(string) string) (*config.Config, error) {
 	return c, nil
 }
 
-// notYetAsked is for a policy with rules. Someone who wrote one would rely on it.
-const notYetAsked = "the policy has rules, but this version of the engine does not ask for approval yet: no step waits because of them"
-
 // runPolicy shows the policy in force, or puts the one of the config file in force.
-func runPolicy(ctx context.Context, args []string, getenv func(string) string, out, notes io.Writer) error {
+func runPolicy(ctx context.Context, args []string, getenv func(string) string, out io.Writer) error {
 	switch {
 	case len(args) == 0:
 		return withDatabase(ctx, getenv, func(conn *pgx.Conn) error { return showPolicy(ctx, conn, out) })
@@ -85,9 +82,6 @@ func runPolicy(ctx context.Context, args []string, getenv func(string) string, o
 			fmt.Fprintf(out, "policy: version %d is in force\n", version)
 		default:
 			fmt.Fprintf(out, "policy: version %d is in force (was version %d)\n", version, previous)
-		}
-		if len(c.Policy.RequireApproval) > 0 {
-			fmt.Fprintln(notes, notYetAsked)
 		}
 		return nil
 	})

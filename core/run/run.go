@@ -18,6 +18,7 @@ import (
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/definition"
 	"github.com/PixlHead/patchbay/core/internal/db"
+	"github.com/PixlHead/patchbay/core/policy"
 	"github.com/PixlHead/patchbay/sdk/manifest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -34,12 +35,13 @@ type Engine struct {
 	nodes *catalog.Catalog
 
 	mu       sync.Mutex
-	versions map[int64]*version // a version never changes, so each is read once
+	versions map[int64]*version       // a version never changes, so each is read once
+	policies map[int64]*policy.Policy // the same
 }
 
 // New makes an Engine for the nodes of this build.
 func New(nodes *catalog.Catalog) *Engine {
-	return &Engine{nodes: nodes, versions: map[int64]*version{}}
+	return &Engine{nodes: nodes, versions: map[int64]*version{}, policies: map[int64]*policy.Policy{}}
 }
 
 // version is a definition that runs were started with.
@@ -78,6 +80,25 @@ func (e *Engine) version(ctx context.Context, q *db.Queries, id int64) (*version
 	defer e.mu.Unlock()
 	e.versions[id] = v
 	return v, nil
+}
+
+// policy returns the policy with this id in the database.
+func (e *Engine) policy(ctx context.Context, q *db.Queries, id int64) (*policy.Policy, error) {
+	e.mu.Lock()
+	p := e.policies[id]
+	e.mu.Unlock()
+	if p != nil {
+		return p, nil
+	}
+	row, err := q.GetPolicy(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	p = policy.FromStored(row.Document)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.policies[id] = p
+	return p, nil
 }
 
 // mostRetries is how often a transaction is run again after a deadlock.
@@ -277,8 +298,7 @@ func (v *version) missing() []string {
 	return unsupported(v.workflow)
 }
 
-// unsupported lists what a definition uses that the engine cannot do yet. Leaving it out
-// without a word could run a step that its author wanted a person to see first (D7).
+// unsupported lists what a definition uses that the engine cannot do yet.
 func unsupported(w *definition.Workflow) []string {
 	var found []string
 	var check func(steps []definition.Step, scope string)
@@ -286,12 +306,9 @@ func unsupported(w *definition.Workflow) []string {
 		for _, s := range steps {
 			path := pathOf(scope, s.ID) // as in the messages of the checks, so without a number
 			switch s.Type {
-			case definition.NodeStep, definition.SwitchStep, definition.ForeachStep, definition.LoopStep, definition.WaitStep:
+			case definition.NodeStep, definition.SwitchStep, definition.ForeachStep, definition.LoopStep, definition.ApprovalStep, definition.WaitStep:
 			default:
 				found = append(found, fmt.Sprintf("%s: type: this version of the engine cannot run a step of the type %q", path, s.Type))
-			}
-			if s.RequireApproval {
-				found = append(found, path+": require_approval: this version of the engine cannot ask for approval")
 			}
 			for _, c := range s.Cases {
 				check(c.Steps, pathOf(path, c.ID))

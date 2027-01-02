@@ -69,6 +69,9 @@ func TestProcesses(t *testing.T) {
 		"a flood of calls":    testFloodOfCalls,
 		"no restarts":         testNoRestarts,
 		"another policy":      testAnotherPolicy,
+		"an approval":         testApproval,
+		"kill while it waits": testKillWhileItWaits,
+		"yes against no":      testYesAgainstNo,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -968,8 +971,7 @@ func testAnotherPolicy(s *system) {
 	if got := s.one(`SELECT status || (SELECT count(*) FROM events WHERE type LIKE 'worker.%') FROM steps`); got != "queued0" {
 		s.Errorf("the step, and events of workers: %s", got)
 	}
-	const note = "\nthe policy has rules, but this version of the engine does not ask for approval yet: no step waits because of them"
-	if got := s.engine("policy", "apply"); got != "policy: version 2 is in force (was version 1)"+note {
+	if got := s.engine("policy", "apply"); got != "policy: version 2 is in force (was version 1)" {
 		s.Errorf("printed %q", got)
 	}
 	s.stop(s.launchUntil("serve", run))
@@ -990,4 +992,161 @@ func (s *system) launchUntil(command, run string) *started {
 	p := s.launch(command)
 	s.ends(run, "success")
 	return p
+}
+
+// request waits until a step of a run has asked, and returns the id of its request.
+func (s *system) request(run, path string) string {
+	s.Helper()
+	s.until("waiting", `SELECT status FROM steps WHERE run_id = $1 AND path = $2`, run, path)
+	return s.one(`SELECT a.id::text FROM approvals a JOIN steps s ON s.id = a.step_id WHERE a.run_id = $1 AND s.path = $2`, run, path)
+}
+
+// The policy asks before any message is sent. What "show" showed is what goes out after a yes, and
+// nothing does after a no. The engine's own ping about a request goes out without asking anyone.
+func testApproval(s *system) {
+	var mu sync.Mutex
+	got := map[string][]string{} // by the path of the webhook
+	discord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			s.Error(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		got[r.URL.Path] = append(got[r.URL.Path], body.Content)
+		fmt.Fprint(w, `{"id": "1"}`)
+	}))
+	s.Cleanup(discord.Close)
+	for _, name := range []string{"news", "ops"} {
+		s.engineWith(`{"url": "`+discord.URL+"/"+name+`"}`, "credentials", "add", name, "--type", "discord.webhook")
+	}
+	s.config(object{"policy": object{"require_approval": object{"message.send": "always"}}, "notifier": object{"credential": "ops"}})
+	if out := s.engine("policy", "apply"); out != "policy: version 1 is in force" {
+		s.Errorf("printed %q", out)
+	}
+	p := s.launch("serve")
+	flow := workflow(object{"id": "a", "type": "node", "node": "testkit.echo", "with": object{"disk": "/dev/sda\u202e"}},
+		object{"id": "tell", "type": "node", "node": "discord.send_message", "require_approval": false,
+			"with": object{"content": "${steps.a.output.disk} is full"}, "credentials": object{"webhook": "news"}})
+	yes, no := s.start(flow), s.engine("run", "flow")
+	idYes, idNo := s.request(yes, "tell"), s.request(no, "tell")
+
+	shown := s.engine("approvals", "show", idYes)
+	_, will, _ := strings.Cut(shown, "What will run:\n")
+	if !strings.Contains(will, `"/dev/sda\u202e is full"`) || strings.ContainsRune(shown, 0x202e) {
+		s.Errorf("shown:\n%s", shown)
+	}
+	if list := s.engine("approvals", "list"); strings.Count(list, "\n") != 2 || !strings.Contains(list, idYes) || !strings.Contains(list, idNo) || !strings.Contains(list, "the policy (message.send)") {
+		s.Errorf("the list:\n%s", list)
+	}
+	if out := s.engine("approvals", "approve", idYes); out != idYes+": approved" {
+		s.Errorf("printed %q", out)
+	}
+	if out := s.engine("approvals", "deny", idNo, "--comment", "too loud"); out != idNo+": denied" {
+		s.Errorf("printed %q", out)
+	}
+	s.ends(yes, "success")
+	s.ends(no, "failed")
+	s.wantEvents(yes, "run.created, scope.opened, step.queued, step.claimed, step.succeeded, step.waiting, approval.requested, approval.decided, step.queued, step.claimed, step.succeeded, scope.succeeded, run.succeeded")
+	if want := s.one(`SELECT ($2::text::jsonb->'with' = input->'with')::text FROM steps WHERE run_id = $1 AND path = 'tell'`, yes, will); want != "true" {
+		s.Error("another input was shown than the one that ran")
+	}
+	if got := s.one(`SELECT concat_ws(' ', error->>'code', error->>'message') FROM runs WHERE id = $1`, no); got != "denied denied by admin: too loud" {
+		s.Errorf("the run ended with %s", got)
+	}
+	s.until("sent 3", `SELECT string_agg(DISTINCT status, ' ') || ' ' || count(*) FROM notifications`)
+	s.stop(p)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(got["/news"], []string{"/dev/sda\u202e is full"}) {
+		s.Errorf("the channel got %q", got["/news"])
+	}
+	for run, id := range map[string]string{yes: idYes, no: idNo} {
+		want := "**`flow` needs your approval**\nRun: `" + run + "`\nStep: `tell`\nUntil: " +
+			s.one(`SELECT to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI "UTC"') FROM approvals WHERE id = $1`, id) + "\n`engine approvals show " + id + "`"
+		if !slices.Contains(got["/ops"], want) {
+			s.Errorf("the pings %q lack %q", got["/ops"], want)
+		}
+	}
+}
+
+// Both engines are killed while three runs wait for a person. One is approved while nothing runs, the
+// time of the second ends, and the third is answered later. The next engine goes on with all three,
+// and a late answer is refused even while there is none.
+func testKillWhileItWaits(s *system) {
+	first := []*started{s.launch("serve"), s.launch("serve")}
+	s.until("2", `SELECT count(*)::text FROM events WHERE type = 'worker.started'`)
+	gated := workflow(object{"id": "g", "type": "node", "node": "testkit.echo", "with": object{"n": 5}, "require_approval": true})
+	approved, later := s.start(gated), s.engine("run", "flow")
+	late := s.start(workflow(object{"id": "ask", "type": "approval", "message": "Go on?", "timeout": "4s"}))
+	idApproved, idLater, idLate := s.request(approved, "g"), s.request(later, "g"), s.request(late, "ask")
+	for _, p := range first {
+		s.kill(p)
+	}
+	if got := s.one(`SELECT string_agg(DISTINCT status, ' ') FROM approvals`); got != "pending" {
+		s.Fatalf("the requests are %s after the kill", got)
+	}
+	s.engine("approvals", "approve", idApproved)
+	s.until("true", `SELECT (expires_at <= now())::text FROM approvals WHERE id = $1`, idLate)
+	cmd := exec.CommandContext(s.Context(), s.binary, "approvals", "approve", idLate)
+	cmd.Env = s.env
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.HasPrefix(string(out), "engine: approval "+idLate+" could be answered until ") {
+		s.Errorf("a late answer printed %q, error %v", out, err)
+	}
+	if got := s.one(`SELECT string_agg(status, ' ' ORDER BY created_at) FROM runs`); got != "running running running" {
+		s.Errorf("the runs are %s while nothing is there", got)
+	}
+	s.launch("serve")
+	s.launch("serve")
+	s.ends(approved, "success")
+	s.ends(late, "failed")
+	if got := s.one(`SELECT error->>'code' FROM runs WHERE id = $1`, late); got != "timed_out" {
+		s.Errorf("the run that nobody answered: %s", got)
+	}
+	s.engine("approvals", "approve", idLater)
+	s.ends(later, "success")
+	if got := s.one(`SELECT string_agg(DISTINCT attempt || ' ' || output::text, ', ') FROM steps WHERE kind = 'node'`); got != `1 {"n": 5}` {
+		s.Errorf("the gated steps: %s", got)
+	}
+	s.wantEvents(late, "run.created, scope.opened, step.waiting, approval.requested, approval.timed_out, step.failed, scope.failed, run.failed")
+}
+
+// Two people answer the same request at the same moment, one yes and one no, 20 times. One of them
+// counts, and the other one is told.
+func testYesAgainstNo(s *system) {
+	s.apply(workflow(object{"id": "ask", "type": "approval", "message": "Go on?"}))
+	for range 20 {
+		run := s.engine("run", "flow")
+		id := s.request(run, "ask")
+		type result struct{ command, out string }
+		results := make(chan result, 2)
+		for _, command := range []string{"approve", "deny"} {
+			go func() {
+				cmd := exec.Command(s.binary, "approvals", command, id)
+				cmd.Env = s.env
+				out, _ := cmd.CombinedOutput()
+				results <- result{command, strings.TrimSpace(string(out))}
+			}()
+		}
+		both := map[string]string{}
+		for range 2 {
+			r := <-results
+			both[r.command] = r.out
+		}
+		decision := s.one(`SELECT status FROM approvals WHERE id = $1`, id)
+		closed := "engine: approval " + id + " is closed already: " + decision
+		want := map[string]map[string]string{
+			"approved": {"approve": id + ": approved", "deny": closed},
+			"denied":   {"approve": closed, "deny": id + ": denied"},
+		}[decision]
+		if !maps.Equal(both, want) {
+			s.Errorf("the request is %s, and they were told %q", decision, both)
+		}
+		s.ends(run, map[string]string{"approved": "success", "denied": "failed"}[decision])
+	}
+	if got := s.one(`SELECT (SELECT count(*) FROM users) || ' ' || (SELECT count(*) FROM events WHERE type = 'approval.decided')`); got != "1 20" {
+		s.Errorf("users, and events about answers: %s", got)
+	}
 }

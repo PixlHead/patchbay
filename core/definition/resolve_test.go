@@ -142,6 +142,21 @@ func TestValueOfAnyShape(t *testing.T) {
 	failsWith(t, err, "bad_expression", "output.a[1].b: gives a number that is not finite, such as a division by zero, in ${1 / 0}")
 }
 
+// A field that is always a text: what an expression that fills it gives is written as JSON.
+func TestText(t *testing.T) {
+	r := resolver(t, facts())
+	for in, want := range map[string]string{
+		"plain $${x}": "plain ${x}", "${input.host}": "a.example", "${input.n}": "5", "${input.half}": "0.5", "${input.id}": "9007199254740993", "${input.none}": "null",
+		"${input.list}": `[1,"x",null]`, "${input.object}": `{"a":"<é>","b":1}`, "on ${input.host}: ${input.list}": `on a.example: [1,"x",null]`, "${''}": "",
+	} {
+		if got, err := r.Text("message", in); err != nil || got != want {
+			t.Errorf("%s: %q, %v, want %q", in, got, err, want)
+		}
+	}
+	_, err := r.Text("message", "${1 / 0}")
+	failsWith(t, err, "bad_expression", "message: gives a number that is not finite, such as a division by zero, in ${1 / 0}")
+}
+
 func TestCondition(t *testing.T) {
 	manual, scheduled := facts(), facts()
 	scheduled.TriggerID, scheduled.TriggerType, scheduled.ScheduledFor = "nightly", "schedule", began

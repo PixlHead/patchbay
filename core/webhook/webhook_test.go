@@ -716,9 +716,7 @@ func TestFaultsOfOurs(t *testing.T) {
 	v.want("the example, with a wrong signature", alert("00"), 401, `{"error":"bad_signature"}`)
 	v.want("the example", alert(sign(secret, `{}`)), 503, `{"error":"cannot_start"}`)
 	v.until("why", func() bool {
-		return slices.ContainsFunc(v.said(), func(s string) bool {
-			return strings.HasPrefix(s, `webhook disk_alert of workflow disk_cleanup: refused 1 call: cannot_start: triage: type: this version of the engine cannot run a step of the type "agent"; `)
-		})
+		return slices.Contains(v.said(), `webhook disk_alert of workflow disk_cleanup: refused 1 call: cannot_start: triage: type: this version of the engine cannot run a step of the type "agent"`)
 	})
 	v.runs(0)
 }

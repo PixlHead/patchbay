@@ -235,6 +235,23 @@ func kindOf(v any) string {
 	return "an object"
 }
 
+// Text gives the text in a field. If one expression fills it and gives something else, this is
+// written as JSON.
+func (r *Resolver) Text(field, s string) (string, error) {
+	v, err := r.Value(field, s)
+	if err != nil {
+		return "", err
+	}
+	if text, ok := v.(string); ok {
+		return text, nil
+	}
+	written, err := appendCanonical(nil, v)
+	if err != nil {
+		return "", badExpression(field, "%v, in %s", err, s)
+	}
+	return string(written), nil
+}
+
 // Value evaluates the expressions at any depth of a JSON value. The result is a JSON
 // value again, with its numbers as json.Number. field names the value in errors.
 func (r *Resolver) Value(field string, v any) (any, error) {

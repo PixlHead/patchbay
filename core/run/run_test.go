@@ -33,6 +33,9 @@ const manifestOfNodes = `{
     {"name": "safe", "title": "Safe", "description": "Takes anything.", "params": {"type": "object"}, "capabilities": [], "idempotency": "safe"},
     {"name": "keyed", "title": "Keyed", "description": "Has a time limit.", "params": {"type": "object"}, "capabilities": [], "idempotency": "keyed", "default_timeout": "90s"},
     {"name": "unsafe", "title": "Unsafe", "description": "Runs once.", "params": {"type": "object"}, "capabilities": [], "idempotency": "unsafe"},
+    {"name": "delete", "title": "Delete", "description": "Has one capability.", "params": {"type": "object"}, "capabilities": ["external.delete"], "idempotency": "safe"},
+    {"name": "spend", "title": "Spend", "description": "Has two, and a default.", "capabilities": ["net.outbound", "spend"], "idempotency": "safe",
+     "params": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}},
     {"name": "typed", "title": "Typed", "description": "Has a default.", "capabilities": [], "idempotency": "safe",
      "params": {"type": "object", "additionalProperties": false, "properties": {"n": {"type": "integer"}, "port": {"type": "integer", "default": 22}}}}
   ]
@@ -40,7 +43,7 @@ const manifestOfNodes = `{
 
 func nodes(t testing.TB) *catalog.Catalog {
 	idle := testnodes.Idle[sdk.None]()
-	return testnodes.Catalog(t, sdk.Module{Manifest: []byte(manifestOfNodes), Nodes: map[string]sdk.Node{"safe": idle, "keyed": idle, "unsafe": idle, "typed": idle}})
+	return testnodes.Catalog(t, sdk.Module{Manifest: []byte(manifestOfNodes), Nodes: map[string]sdk.Node{"safe": idle, "keyed": idle, "unsafe": idle, "delete": idle, "spend": idle, "typed": idle}})
 }
 
 // env is a database with an engine and one worker, which the test plays.
@@ -238,6 +241,11 @@ func node(id, more string) string {
 		return `{"id": "` + id + `", "type": "node"` + more + `}`
 	}
 	return `{"id": "` + id + `", "type": "node", "node": ` + node + more + `}`
+}
+
+// agent is a step that this version cannot run.
+func agent(id string) string {
+	return `{"id": "` + id + `", "type": "agent", "model": {"provider": "p", "name": "m"}, "prompt": "?", "budget": {"max_turns": 1}}`
 }
 
 func steps(list ...string) string     { return `"steps": [` + strings.Join(list, ", ") + `]` }
@@ -674,10 +682,10 @@ func TestHowAStepIsStored(t *testing.T) {
 
 func TestStartRefuses(t *testing.T) {
 	v := newEnv(t)
-	v.save("later", `"concurrency": {"limit": 1}, `+steps(node("a", `"require_approval": true`), `{"id": "w", "type": "wait", "for": "1s"}`,
-		choice("s", "", when("yes", "true", foreach("each", `"items": [1]`, node("x", `"require_approval": true`), loop("l", `"max_iterations": 1`, `{"id": "ask", "type": "approval", "message": "?", "timeout": "1h"}`))),
-			otherwise(choice("deep", "", otherwise(`{"id": "ask", "type": "approval", "message": "?", "timeout": "1h"}`), when("no", "false", node("fine", ""))))))+
-		onFailure(`{"id": "ask", "type": "approval", "message": "?", "timeout": "1h"}`, node("b", `"require_approval": true`)))
+	v.save("later", `"concurrency": {"limit": 1}, `+steps(agent("a"), approval("ask", ""), wait("w", `"for": "1s"`),
+		choice("s", "", when("yes", "true", foreach("each", `"items": [1]`, node("x", `"require_approval": true`), loop("l", `"max_iterations": 1`, agent("b")))),
+			otherwise(choice("deep", "", otherwise(agent("c")), when("no", "false", node("fine", ""))))))+
+		onFailure(agent("d"), node("tell", `"require_approval": true`)))
 	v.save("off", steps(node("a", "")))
 	_, err := v.conn.Exec(t.Context(), `UPDATE workflows SET enabled = false WHERE id = 'off'`)
 	v.ok(err)
@@ -687,12 +695,10 @@ func TestStartRefuses(t *testing.T) {
 		{"nope", `{}`, `there is no workflow "nope"`},
 		{"empty", `{}`, `there is no workflow "empty"`},
 		{"off", `{}`, `workflow off is switched off`},
-		{"later", `{}`, "a: require_approval: this version of the engine cannot ask for approval\n" +
-			"s/yes/each/x: require_approval: this version of the engine cannot ask for approval\n" +
-			"s/yes/each/l/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
-			"s/default/deep/default/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
-			"@on_failure/ask: type: this version of the engine cannot run a step of the type \"approval\"\n" +
-			"@on_failure/b: require_approval: this version of the engine cannot ask for approval"},
+		{"later", `{}`, "a: type: this version of the engine cannot run a step of the type \"agent\"\n" +
+			"s/yes/each/l/b: type: this version of the engine cannot run a step of the type \"agent\"\n" +
+			"s/default/deep/default/c: type: this version of the engine cannot run a step of the type \"agent\"\n" +
+			"@on_failure/d: type: this version of the engine cannot run a step of the type \"agent\""},
 		{"typed", `{}`, `input: schema: "steps" is missing`},
 		{"typed", `{"steps": ["x", 5], "n": "y", "m": 1}`, "input: schema: \"m\" is not allowed here\ninput: schema: n: got string, want integer\ninput: schema: steps[1]: got number, want string"},
 		{"typed", `{"steps": ["\u0000"]}`, `input: storable: steps[0]: contains \u0000, which the database cannot store`},

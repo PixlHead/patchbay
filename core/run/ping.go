@@ -15,14 +15,18 @@ import (
 // Ping is a message of the engine itself to the people who run it (D8). It is stored with
 // the change it announces, and sent later.
 type Ping struct {
-	Kind     string `json:"-"` // worker_lost or run_failed
+	Kind     string `json:"-"` // worker_lost, run_failed or approval_requested
 	Workflow string `json:"workflow"`
 	Run      string `json:"run"`
 	Step     string `json:"step,omitempty"`     // its path. Empty if the output of the run was wrong
 	Attempt  int32  `json:"attempt,omitempty"`  // for worker_lost
 	Requeued bool   `json:"requeued,omitempty"` // for worker_lost: the step runs again. Otherwise it has failed
-	Code     string `json:"code"`
-	Message  string `json:"message"` // the beginning of it
+	Code     string `json:"code,omitempty"`
+	Message  string `json:"message,omitempty"` // the beginning of it
+
+	// For approval_requested, which has no code and no message.
+	Approval string    `json:"approval,omitempty"` // the id of the request
+	Until    time.Time `json:"until,omitzero"`
 }
 
 const (
@@ -33,8 +37,8 @@ const (
 	longestReason = 1 << 10 // bytes of why a ping was not sent
 )
 
-// ping stores a ping about the run.
-func (m *move) ping(ctx context.Context, p Ping) error {
+// ping stores a ping about the run, and about a request for approval if that is valid.
+func (m *move) ping(ctx context.Context, p Ping, approval pgtype.UUID) error {
 	p.Workflow, p.Run = m.row.WorkflowID, m.run.String()
 	if long := []rune(p.Message); len(long) > longestPing {
 		p.Message = string(long[:longestPing]) + "…"
@@ -43,7 +47,7 @@ func (m *move) ping(ctx context.Context, p Ping) error {
 	if err != nil {
 		return err
 	}
-	return m.q.InsertNotification(ctx, db.InsertNotificationParams{Kind: p.Kind, Payload: payload, RunID: m.run})
+	return m.q.InsertNotification(ctx, db.InsertNotificationParams{Kind: p.Kind, Payload: payload, ApprovalID: approval, RunID: m.run})
 }
 
 // ClaimedPing is a ping that this process has to send.

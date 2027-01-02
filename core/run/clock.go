@@ -10,15 +10,18 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// Due is a timer whose time has come, or a container past its time limit.
+// Due is a timer whose time has come, a container past its time limit, or a request for approval
+// that nobody has answered in time.
 type Due struct {
-	Run  pgtype.UUID
-	Path string // of the step
-	Late bool   // a container past its time limit
+	Run        pgtype.UUID
+	Path       string // of the step
+	Late       bool   // a container past its time limit
+	Unanswered bool   // a request
 
 	step, scope pgtype.UUID
-	kind        string // not set if it is late
+	kind        string // only for a timer
 	waitingFor  string
+	approval    pgtype.UUID // only for a request
 }
 
 // ListDue returns what is due now, at most this many of each kind. It locks nothing, so
@@ -26,13 +29,20 @@ type Due struct {
 func ListDue(ctx context.Context, conn Database, most int32) (list []Due, err error) {
 	err = transact(ctx, conn, func(q *db.Queries) error {
 		list = nil
-		// These come first, so that no timer starts a step that is stopped a moment later.
+		// These come first, so that nothing starts a step that is stopped a moment later.
 		late, err := q.OverdueContainers(ctx, most)
 		if err != nil {
 			return err
 		}
 		for _, s := range late {
 			list = append(list, Due{Run: s.RunID, Path: s.Path, Late: true, step: s.ID, scope: s.ScopeID, waitingFor: s.WaitingFor.String})
+		}
+		requests, err := q.DueApprovals(ctx, most)
+		if err != nil {
+			return err
+		}
+		for _, a := range requests {
+			list = append(list, Due{Run: a.RunID, Path: a.Path, Unanswered: true, step: a.StepID, scope: a.ScopeID, waitingFor: forApproval, approval: a.ID})
 		}
 		timers, err := q.DueTimers(ctx, most)
 		for _, s := range timers {
@@ -43,12 +53,13 @@ func ListDue(ctx context.Context, conn Database, most int32) (list []Due, err er
 	return list, err
 }
 
-// Wake ends a wait whose time has come, lets a container open its next scopes, or fails one
-// that is late, and moves the run along. It returns false if the step does not wait for this
-// any more, as after a cancel.
+// Wake ends a wait whose time has come, lets a container open its next scopes, fails one that is
+// late, or fails a step that nobody has approved in time, and moves the run along. It returns false
+// if the step does not wait for this any more, as after a cancel or an answer.
 func (e *Engine) Wake(ctx context.Context, conn Database, d Due) (woken bool, err error) {
-	// Failing a container closes what is inside, so that needs the run alone from the start.
-	err = e.moving(ctx, conn, d.Run, d.Late, func(m *move) error {
+	// Failing a container closes what is inside, so that needs the run alone from the start. So does
+	// closing a request.
+	err = e.moving(ctx, conn, d.Run, d.Late || d.Unanswered, func(m *move) error {
 		woken = false
 		// The scope before the step, because a scope that fails closes its timers.
 		locked, err := m.q.LockScope(ctx, d.scope)
@@ -58,6 +69,8 @@ func (e *Engine) Wake(ctx context.Context, conn Database, d Due) (woken bool, er
 		switch {
 		case d.Late:
 			woken, err = m.expire(ctx, locked, d)
+		case d.Unanswered:
+			woken, err = m.expireRequest(ctx, d)
 		case opensScopes(d.kind):
 			woken, err = m.resume(ctx, d)
 			if err != nil || !woken {

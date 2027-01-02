@@ -40,6 +40,14 @@ commands:
   policy apply     put the policy of the config file in force, for the runs that start from
                    then on
 
+  approvals list   show which steps wait for a person's approval, the most urgent first
+  approvals show <id>
+                   show one request: what will run, why it needs approval, and until when
+  approvals approve <id> [--comment <text>]
+                   let the step run, or let the run go on if it is an approval step
+  approvals deny <id> [--comment <text>]
+                   refuse it, which fails the step. So does no answer in time
+
   credentials add <name> --type <type>
                    store a new credential, such as one of the type ssh.key
   credentials rotate <name>
@@ -93,7 +101,9 @@ func run(ctx context.Context, modules []sdk.Module, args []string, getenv func(s
 	case "worker":
 		return runWorker(ctx, modules, args, getenv, out)
 	case "policy":
-		return runPolicy(ctx, args, getenv, out, notes)
+		return runPolicy(ctx, args, getenv, out)
+	case "approvals":
+		return runApprovals(ctx, modules, args, getenv, out, notes)
 	case "credentials":
 		return runCredentials(ctx, modules, args, getenv, in, out)
 	}

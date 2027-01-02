@@ -331,8 +331,8 @@ func TestTheNextRunCannotStart(t *testing.T) {
 func TestAQueuedRunInAnotherBuild(t *testing.T) {
 	for name, tc := range map[string]struct{ definition, message string }{
 		"that cannot read it": {`{"steps": 5}`, "version 1 of workflow flow cannot be read by this build of the engine: "},
-		"that cannot ask for approval": {`{` + steps(node("a", `"require_approval": true`)) + `, "priority": 50}`,
-			"a: require_approval: this version of the engine cannot ask for approval"},
+		"that cannot run an agent": {`{` + steps(agent("a")) + `, "priority": 50}`,
+			`a: type: this version of the engine cannot run a step of the type "agent"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newEnv(t)

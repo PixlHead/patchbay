@@ -68,9 +68,6 @@ func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv f
 	if err := checkPolicy(ctx, p.pool, settings.Policy); err != nil {
 		return err
 	}
-	if settings.Policy != nil && len(settings.Policy.RequireApproval) > 0 {
-		p.say(notYetAsked)
-	}
 	c := upkeep.Config{Pool: p.pool, Nodes: p.nodes, CatchUp: settings.CatchUp, Restarts: settings.Restarts, Say: p.say}
 	if n := settings.Notifier; n != nil {
 		c.Sender = pingSender(&credentials.Store{Conn: p.pool, Nodes: p.nodes, Keys: p.keys}, p.nodes, n.Credential)
@@ -140,6 +137,8 @@ const longestCode = 100
 func pingText(p runs.Ping) string {
 	var b strings.Builder
 	switch {
+	case p.Kind == "approval_requested":
+		fmt.Fprintf(&b, "**`%s` needs your approval**\n", p.Workflow)
 	case p.Kind == "run_failed":
 		fmt.Fprintf(&b, "**A run of `%s` failed**\n", p.Workflow)
 	case p.Requeued:
@@ -154,6 +153,10 @@ func pingText(p runs.Ping) string {
 			fmt.Fprintf(&b, ", attempt %d", p.Attempt)
 		}
 		b.WriteByte('\n')
+	}
+	if p.Kind == "approval_requested" {
+		fmt.Fprintf(&b, "Until: %s\n`engine approvals show %s`", p.Until.UTC().Format(toTheMinute), p.Approval)
+		return b.String()
 	}
 	code := p.Code
 	if len(code) > longestCode { // it has only letters, digits and underscores

@@ -332,8 +332,8 @@ func TestSlotThatCannotStart(t *testing.T) {
 	for name, tc := range map[string]struct{ body, code, message, input string }{
 		"the input does not fit": {needsHost + schedule(line, `"input": {"port": 22}`) + steps(node("a", "")) + onFailure(node("tell", "")),
 			"bad_input", `input: schema: "host" is missing`, `{"port": 22}`},
-		"it needs a person": {schedule(line) + steps(node("a", `"require_approval": true`)),
-			"cannot_start", "a: require_approval: this version of the engine cannot ask for approval", `{}`},
+		"it needs an agent": {schedule(line) + steps(agent("a")),
+			"cannot_start", `a: type: this version of the engine cannot run a step of the type "agent"`, `{}`},
 		"this build cannot read it": {schedule(line) + `"steps": 5`, "cannot_start", "version 2 of workflow flow cannot be read by this build of the engine: ", `{}`},
 		// It never starts, so it needs no place.
 		"with a limit": {`"concurrency": {"limit": 1, "on_limit": "fail"}, ` + needsHost + schedule(line) + steps(node("a", "")), "bad_input", `input: schema: "host" is missing`, `{}`},

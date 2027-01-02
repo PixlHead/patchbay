@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/testdb"
 )
@@ -37,6 +38,23 @@ func TestClock(t *testing.T) {
 	id = e.run("late", `{"id": "s", "type": "switch", "timeout": "50ms", "cases": [{"id": "one", "when": "${true}", "steps": [{"id": "w", "type": "wait", "for": "1h"}]}]}`)
 	e.until("failed", statusOfRun, id)
 	want := "step " + id + "/s: its time limit was reached, and the step failed"
+	e.hear(s, want)
+	if got := s.says(); got != want {
+		t.Errorf("said %q, want %q", got, want)
+	}
+}
+
+// A request that nobody answers fails its step, and one that was answered does not.
+func TestClockOfRequests(t *testing.T) {
+	e := newEnv(t)
+	s := e.upkeep(nil, nil)
+	id := e.run("asks", `{"id": "yes", "type": "approval", "message": "?", "timeout": "1h"}, {"id": "late", "type": "approval", "message": "?", "timeout": "50ms"}`)
+	e.ok(e.engine.Decide(t.Context(), e.conn, e.one(`SELECT id::text FROM approvals`), run.Answer{Approve: true}))
+	e.until("failed", statusOfRun, id)
+	if got := e.one(`SELECT string_agg(a.status || ' ' || s.status || ' ' || (a.decided_at >= a.expires_at), ', ' ORDER BY s.seq) FROM approvals a JOIN steps s ON s.id = a.step_id`); got != "approved success false, timed_out failed true" {
+		t.Errorf("requests and their steps: %s", got)
+	}
+	want := "step " + id + "/late: nobody answered its request for approval in time, and the step failed"
 	e.hear(s, want)
 	if got := s.says(); got != want {
 		t.Errorf("said %q, want %q", got, want)

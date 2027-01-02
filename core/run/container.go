@@ -17,12 +17,13 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// This file has the steps that no worker carries out, as docs/design/m4-containers.md
-// describes them: a container waits for the scopes it opens, and a wait for a timer.
+// This file has the containers and the wait, as docs/design/m4-containers.md describes them: a
+// container waits for the scopes it opens, and a wait for a timer. No worker carries them out.
 
 const (
 	forChildren = "children"
 	forTimer    = "timer"
+	forApproval = "approval"
 )
 
 const (
@@ -384,7 +385,7 @@ func (m *move) collect(ctx context.Context, c *container) ([]byte, *stepError, e
 	return all.Output, nil, nil
 }
 
-// endWaiting ends a container or a wait. It returns false if the step was not waiting for
+// endWaiting ends a container, a wait, or an approval step that was approved. It returns false if the step was not waiting for
 // this any more.
 func (m *move) endWaiting(ctx context.Context, id pgtype.UUID, what string, output []byte, failed *stepError) (bool, error) {
 	p := db.FinishWaitingStepParams{ID: id, WaitingFor: text(what), Status: "success", Output: output}
@@ -417,7 +418,8 @@ func (m *move) lastOutput(ctx context.Context, s *scope) ([]byte, error) {
 	return rows[0].Output, nil
 }
 
-// cancelWaiting ends a container or a wait whose scope has failed, and closes what is inside.
+// cancelWaiting ends a step that waits while its scope has failed, and closes what is inside. If it
+// waits for approval, its request is left to the caller.
 func (m *move) cancelWaiting(ctx context.Context, s *scope, step *step) error {
 	waited := step.WaitingFor.String
 	if waited == forChildren && !m.alone {
@@ -456,6 +458,9 @@ func (m *move) closeInside(ctx context.Context, prefix string) error {
 		if err := m.stopped(ctx, s, "scope_closed"); err != nil {
 			return err
 		}
+	}
+	if err := m.closeRequests(ctx); err != nil {
+		return err
 	}
 	scopes, err := m.q.CloseScopesInside(ctx, db.CloseScopesInsideParams{RunID: m.run, StartsWith: prefix})
 	if err != nil {
