@@ -131,7 +131,7 @@ func cancelRun(ctx context.Context, q *db.Queries, run pgtype.UUID, lock bool) e
 	if _, err := q.CancelOpenSteps(ctx, run); err != nil {
 		return err
 	}
-	if err := q.CancelPendingApprovals(ctx, run); err != nil {
+	if _, err := q.CancelPendingApprovals(ctx, run); err != nil {
 		return err
 	}
 	_, err := q.CancelOpenScopes(ctx, run)

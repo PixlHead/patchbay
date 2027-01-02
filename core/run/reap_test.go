@@ -52,18 +52,18 @@ func (v *env) wantPings(want ...string) {
 func TestReap(t *testing.T) {
 	v := newEnv(t)
 	run := v.run(steps(node("a", "")))
-	if taken, err := v.e.Reap(t.Context(), v.conn, time.Minute); err != nil || len(taken) != 0 {
+	if taken, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts); err != nil || len(taken) != 0 {
 		t.Fatalf("nobody is lost, but: %v, %v", taken, err)
 	}
 	var want []string
 	for i := range 4 {
 		a := v.claim("a")
-		if taken, err := v.e.Reap(t.Context(), v.conn, time.Minute); err != nil || len(taken) != 0 {
+		if taken, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts); err != nil || len(taken) != 0 {
 			t.Fatalf("a worker that is there was reaped: %v, %v", taken, err)
 		}
 		_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '61 seconds'`)
 		v.ok(err)
-		taken, err := v.e.Reap(t.Context(), v.conn, time.Minute)
+		taken, err := v.e.Reap(t.Context(), v.conn, time.Minute, DefaultRestarts)
 		v.ok(err)
 		requeued := i < 3
 		if len(taken) != 1 || taken[0].Key() != run+"/a" || taken[0].Number != a.Number || taken[0].Worker != "w1" || taken[0].Requeued != requeued {
@@ -80,6 +80,42 @@ func TestReap(t *testing.T) {
 	if got := v.one(`SELECT count(*)::text FROM notifications WHERE run_id = $1`, run); got != "5" {
 		t.Errorf("%s pings have the run", got)
 	}
+}
+
+// The setting says how often, and not how often more: a step that was lost once fails when it becomes 1.
+func TestReapWithAnotherLimit(t *testing.T) {
+	v := newEnv(t)
+	lose := func(restarts int32) bool {
+		t.Helper()
+		v.claim("a")
+		_, err := v.conn.Exec(t.Context(), `UPDATE steps SET last_ping = now() - interval '61 seconds' WHERE status = 'running'`)
+		v.ok(err)
+		taken, err := v.e.Reap(t.Context(), v.conn, time.Minute, restarts)
+		v.ok(err)
+		if len(taken) != 1 {
+			t.Fatalf("taken: %+v", taken)
+		}
+		return taken[0].Requeued
+	}
+	run := v.run(steps(node("a", "")))
+	if lose(0) {
+		t.Error("with 0 the step went back to the queue")
+	}
+	v.wantStatus(run, "failed")
+	run = v.start("flow", `{}`)
+	for i := range 5 {
+		if !lose(5) {
+			t.Fatalf("with 5 it failed after %d restarts", i)
+		}
+	}
+	if lose(5) {
+		t.Error("with 5 it went back a sixth time")
+	}
+	run = v.start("flow", `{}`)
+	if !lose(5) || lose(1) {
+		t.Error("lost once under 5, it should fail under 1")
+	}
+	v.wantStatus(run, "failed")
 }
 
 // A step that no worker reported on ends for good, whatever its node and its retry policy

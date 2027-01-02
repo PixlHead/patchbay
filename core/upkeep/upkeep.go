@@ -36,6 +36,10 @@ type Config struct {
 	// CatchUp is how many missed slots are run for a schedule that does not say so itself.
 	CatchUp definition.CatchUp
 
+	// Restarts is how often a step goes back to the queue because its worker was lost. With 0 it
+	// always fails.
+	Restarts int32
+
 	// Say takes one line at a time for the operator, from any goroutine.
 	Say func(format string, args ...any)
 }
@@ -276,7 +280,9 @@ func (u *Upkeep) takeSteps(ctx context.Context, c *calm) error {
 		return nil
 	}
 	// In this order: the step of a dead worker can be past its time limit as well.
-	lost, err := u.transact(ctx, u.engine.Reap, u.times.silent)
+	lost, err := u.transact(ctx, func(ctx context.Context) ([]run.Taken, error) {
+		return u.engine.Reap(ctx, u.Pool, u.times.silent, u.Restarts)
+	})
 	for _, s := range lost {
 		what := "failed"
 		if s.Requeued {
@@ -287,17 +293,19 @@ func (u *Upkeep) takeSteps(ctx context.Context, c *calm) error {
 	if err != nil {
 		return err
 	}
-	late, err := u.transact(ctx, u.engine.Expire, u.times.grace)
+	late, err := u.transact(ctx, func(ctx context.Context) ([]run.Taken, error) {
+		return u.engine.Expire(ctx, u.Pool, u.times.grace)
+	})
 	for _, s := range late {
 		u.Say("step %s, attempt %d: no worker reported on it in time, and the step failed", s.Key(), s.Number)
 	}
 	return err
 }
 
-func (u *Upkeep) transact(ctx context.Context, f func(context.Context, run.Database, time.Duration) ([]run.Taken, error), after time.Duration) ([]run.Taken, error) {
+func (u *Upkeep) transact(ctx context.Context, f func(context.Context) ([]run.Taken, error)) ([]run.Taken, error) {
 	ctx, cancel := context.WithTimeout(ctx, u.times.answer)
 	defer cancel()
-	return f(ctx, u.Pool, after)
+	return f(ctx)
 }
 
 // sendPings sends what is due. After a ping that did not go out it stops for now: the others

@@ -32,7 +32,7 @@ func TestMigrateCommand(t *testing.T) {
 	}
 
 	out, err := migrate()
-	if want := "applied 000_roles.sql to " + cfg.Database + "\napplied 001_init.sql to " + cfg.Database + "\n"; err != nil || out != want {
+	if want := "applied 000_roles.sql to " + cfg.Database + "\napplied 001_init.sql to " + cfg.Database + "\napplied 002_approvals.sql to " + cfg.Database + "\n"; err != nil || out != want {
 		t.Errorf("first run printed %q, error %v", out, err)
 	}
 	out, err = migrate()

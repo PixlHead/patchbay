@@ -100,13 +100,19 @@ func TestEveryStatement(t *testing.T) {
 
 	// Definitions
 	const wf = "disk_cleanup"
-	var user pgtype.UUID
-	ok(conn.QueryRow(ctx, `INSERT INTO users (username) VALUES ('admin') RETURNING id`).Scan(&user))
+	user, err := q.InsertFirstUser(ctx, "admin")
+	ok(err)
+	admin, err := q.LockUser(ctx, "admin")
+	ok(err)
+	equal("user", admin, db.LockUserRow{ID: user, Role: "admin"})
 	policy, err := q.InsertPolicyVersion(ctx, db.InsertPolicyVersionParams{Version: 1, Document: []byte(`{}`), CreatedBy: user})
 	ok(err)
 	rules, err := q.CurrentPolicy(ctx)
 	ok(err)
 	equal("current policy", rules, db.CurrentPolicyRow{ID: policy, Version: 1, Document: []byte(`{}`)})
+	ruled, err := q.GetPolicy(ctx, policy)
+	ok(err)
+	equal("policy by id", ruled, db.GetPolicyRow{Version: 1, Document: []byte(`{}`)})
 	ok(q.UpsertWorkflow(ctx, wf))
 	ok(q.LockWorkflow(ctx, wf))
 	version, err := q.InsertWorkflowVersion(ctx, db.InsertWorkflowVersionParams{
@@ -175,7 +181,7 @@ func TestEveryStatement(t *testing.T) {
 	}
 	sameJSON("run input", started.Input, `{"n": 1}`)
 	started.Input, started.ScheduledFor, started.StartedAt, started.DbNow = nil, pgtype.Timestamptz{}, pgtype.Timestamptz{}, pgtype.Timestamptz{}
-	equal("run", started, db.ReadRunRow{WorkflowID: wf, VersionID: version.ID, Status: "running", Lane: "default", Priority: 50, TriggerID: text("nightly")})
+	equal("run", started, db.ReadRunRow{WorkflowID: wf, VersionID: version.ID, PolicyVersionID: policy, Status: "running", Lane: "default", Priority: 50, TriggerID: text("nightly")})
 	newScope := func(run, parent pgtype.UUID, path string, vars []byte) pgtype.UUID {
 		t.Helper()
 		id := newID()
@@ -337,32 +343,71 @@ func TestEveryStatement(t *testing.T) {
 	equal("closed inside", shut, []db.CloseScopesInsideRow{{ID: round, Path: "long[0]"}})
 
 	// Approvals and pings
-	hold := func(run, scope pgtype.UUID, key string) (step, approval pgtype.UUID) {
+	hold := func(run, scope pgtype.UUID, key, tool string, expires time.Duration) (step, approval pgtype.UUID) {
 		t.Helper()
 		step, approval = newStep(run, scope, key, "node", "pending", nil), newID()
+		agent := text("each/triage")
+		agent.Valid = tool != ""
 		_, err := q.HoldStepForApproval(ctx, db.HoldStepForApprovalParams{ID: step, Input: []byte(`{}`)})
 		ok(err)
-		ok(q.InsertApproval(ctx, db.InsertApprovalParams{
+		until, err := q.InsertApproval(ctx, db.InsertApprovalParams{
 			ID: approval, StepID: step, RunID: run, ByPolicy: true, Capabilities: []string{"remote.exec"}, Approvers: []string{"admin"},
-			Message: "Run it?", Details: []byte(`{"node": "ssh.exec"}`), Column10: span(time.Hour),
-		}))
+			Message: "Run it?", Details: []byte(`{"node": "ssh.exec"}`), Column10: span(expires),
+			Agent: agent, Tool: pgtype.Text{String: tool, Valid: tool != ""},
+		})
+		ok(err)
+		equal("the request has a deadline", until.Valid && !until.Time.IsZero(), true)
 		return step, approval
 	}
-	gated, yes := hold(run, top, "gated")
-	decided, err := q.DecideApproval(ctx, db.DecideApprovalParams{ID: yes, Status: "approved", DecidedBy: user, Comment: text("fine")})
+	gated, yes := hold(run, top, "gated", "run_command", time.Hour)
+	same, other := hold(run, top, "same", "run_command", 2*time.Hour)
+	waitingFor, err := q.ListPendingApprovals(ctx, 1)
 	ok(err)
-	equal("decided", decided, db.DecideApprovalRow{StepID: gated, RunID: run})
+	if len(waitingFor) != 1 || !waitingFor[0].RequestedAt.Valid || !waitingFor[0].ExpiresAt.Valid {
+		t.Fatalf("pending approvals: %+v", waitingFor)
+	}
+	waitingFor[0].RequestedAt, waitingFor[0].ExpiresAt = pgtype.Timestamptz{}, pgtype.Timestamptz{}
+	equal("the most urgent approval", waitingFor[0], db.ListPendingApprovalsRow{
+		ID: yes, WorkflowID: wf, RunID: run, Path: "gated", Kind: "node", Node: text("ssh.exec"), ByPolicy: true, Capabilities: []string{"remote.exec"}, Tool: text("run_command"),
+	})
+	tool := db.FindRememberedApprovalParams{RunID: run, Agent: text("each/triage"), Tool: text("run_command")}
+	_, err = q.FindRememberedApproval(ctx, tool)
+	equal("nothing is remembered yet", err, pgx.ErrNoRows)
+	decided, err := q.DecideApproval(ctx, db.DecideApprovalParams{ID: yes, Status: "approved", DecidedBy: user, Comment: text("fine"), Remember: true})
+	ok(err)
+	equal("decided", []any{decided.StepID, decided.RunID, decided.DecidedAt.Valid}, []any{gated, run, true})
+	remembered, err := q.FindRememberedApproval(ctx, tool)
+	ok(err)
+	equal("remembered approval", remembered, yes)
+	covered, err := q.ListSameTool(ctx, db.ListSameToolParams(tool))
+	ok(err)
+	equal("the same tool", covered, []db.ListSameToolRow{{ID: other, StepID: same, ScopeID: top, Path: "same"}})
+	one, err := q.GetApproval(ctx, yes)
+	ok(err)
+	sameJSON("input that was shown", one.Input, `{}`)
+	sameJSON("details", one.Details, `{"node": "ssh.exec"}`)
+	equal("time of the decision", one.DecidedAt, decided.DecidedAt)
+	one.Input, one.Details, one.RequestedAt, one.ExpiresAt, one.DecidedAt = nil, nil, pgtype.Timestamptz{}, pgtype.Timestamptz{}, pgtype.Timestamptz{}
+	equal("approval", one, db.GetApprovalRow{
+		ID: yes, WorkflowID: wf, RunID: run, StepID: gated, ScopeID: top, Path: "gated", Kind: "node", Node: text("ssh.exec"), ByPolicy: true,
+		Capabilities: []string{"remote.exec"}, Agent: text("each/triage"), Tool: text("run_command"), Message: "Run it?", Status: "approved",
+		DecidedBy: text("admin"), Comment: text("fine"),
+	})
 	released, err := q.ReleaseApprovedStep(ctx, gated)
 	ok(err)
 	equal("released step", released.Status, "queued")
 	claim(gated)
-	slow, late := hold(run, top, "slow")
-	raw(`UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = $1`, late)
-	expired, err := q.ExpireApprovals(ctx)
+	slow, late := hold(run, top, "slow", "", time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	overtime, err := q.DueApprovals(ctx, 10)
 	ok(err)
-	equal("expired approvals", expired, []db.ExpireApprovalsRow{{ID: late, StepID: slow, RunID: run}})
-	_, err = q.RejectStep(ctx, db.RejectStepParams{ID: slow, Column2: "timed_out"})
+	equal("due approvals", overtime, []db.DueApprovalsRow{{ID: late, StepID: slow, RunID: run, ScopeID: top, Path: "slow"}})
+	expired, err := q.ExpireApproval(ctx, late)
 	ok(err)
+	equal("expired approval", expired, db.ExpireApprovalRow{StepID: slow, RunID: run})
+	rejected, err := q.RejectStep(ctx, db.RejectStepParams{ID: slow, Column2: "timed_out", Column3: "nobody answered"})
+	ok(err)
+	equal("rejected step", rejected, db.RejectStepRow{ScopeID: top, RunID: run, Path: "slow"})
 	for _, approval := range []pgtype.UUID{yes, {}} {
 		ok(q.InsertNotification(ctx, db.InsertNotificationParams{Kind: "worker_lost", Payload: []byte(`{"n": 1}`), ApprovalID: approval, RunID: run}))
 	}
@@ -419,15 +464,15 @@ func TestEveryStatement(t *testing.T) {
 	nextRun, err := q.NextQueuedRun(ctx, wf)
 	ok(err)
 	equal("next queued run", nextRun, second)
-	_, err = q.StartQueuedRun(ctx, second)
+	_, err = q.StartQueuedRun(ctx, db.StartQueuedRunParams{ID: second, PolicyVersionID: policy})
 	ok(err)
 	secondTop := newScope(second, pgtype.UUID{}, "", nil)
 	busy := newStep(second, secondTop, "busy", "node", "queued", nil)
 	claim(busy)
-	open, _ := hold(second, secondTop, "open")
+	open, request := hold(second, secondTop, "open", "", time.Hour)
 	held, err := q.LockRun(ctx, second)
 	ok(err)
-	equal("locked run", []any{held.WorkflowID, held.VersionID, held.Status, held.CancelRequested}, []any{wf, version.ID, "running", false})
+	equal("locked run", []any{held.WorkflowID, held.VersionID, held.PolicyVersionID, held.Status, held.CancelRequested}, []any{wf, version.ID, policy, "running", false})
 	onFailure := newScope(second, pgtype.UUID{}, "@on_failure", nil)
 	never := newStep(second, onFailure, "never", "node", "queued", nil)
 	stopped, err := q.StopQueuedSteps(ctx, onFailure)
@@ -438,7 +483,9 @@ func TestEveryStatement(t *testing.T) {
 	canceled, err := q.CancelOpenSteps(ctx, second)
 	ok(err)
 	equal("canceled steps", canceled, []db.CancelOpenStepsRow{{ID: open, ScopeID: secondTop, Path: "open", Kind: "node"}})
-	ok(q.CancelPendingApprovals(ctx, second))
+	dropped, err := q.CancelPendingApprovals(ctx, second)
+	ok(err)
+	equal("canceled approvals", dropped, []db.CancelPendingApprovalsRow{{ID: request, StepID: open, ScopeID: secondTop, Path: "open"}})
 	closed, err := q.CancelOpenScopes(ctx, second)
 	ok(err)
 	equal("canceled scopes", len(closed), 2)

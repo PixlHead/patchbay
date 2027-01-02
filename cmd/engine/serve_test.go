@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/PixlHead/patchbay/core/credentials"
-	"github.com/PixlHead/patchbay/core/definition"
 	runs "github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/testdb"
 )
@@ -44,38 +43,27 @@ func TestPingText(t *testing.T) {
 	}
 }
 
-func TestCatchUpFrom(t *testing.T) {
-	for value, want := range map[string]definition.CatchUp{"": {Max: 10}, "3": {Max: 3}, "none": {}, "unlimited": {Unlimited: true}} {
-		if got, err := catchUpFrom(func(string) string { return value }); err != nil || got != want {
-			t.Errorf("%q: %v, %v", value, got, err)
-		}
-	}
-	// It is looked at before anything else, so that a mistake cannot drop a run.
-	err := run(t.Context(), nil, []string{"serve"}, func(name string) string { return map[string]string{"PATCHBAY_CATCH_UP": "0"}[name] }, nil, &strings.Builder{}, io.Discard)
-	if want := `PATCHBAY_CATCH_UP: "0" must be a whole number above 0, none or unlimited`; err == nil || err.Error() != want {
-		t.Errorf("error %v, want %s", err, want)
-	}
-}
-
-func TestListenFrom(t *testing.T) {
-	at := func(address string) func(string) string {
-		return func(name string) string { return map[string]string{"PATCHBAY_LISTEN": address}[name] }
-	}
-	if l, err := listenFrom(t.Context(), noEnv); err != nil || l != nil {
+func TestListenOn(t *testing.T) {
+	if l, err := listenOn(t.Context(), ""); err != nil || l != nil {
 		t.Errorf("without an address: %v, %v", l, err)
 	}
-	l, err := listenFrom(t.Context(), at("127.0.0.1:0"))
+	l, err := listenOn(t.Context(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	// A wrong address, or one that is taken, stops the engine before it does anything.
+	// A wrong address, or one that is taken, stops the engine before it does anything. The error does
+	// not quote it.
 	for address, want := range map[string]string{
-		"8080":              "PATCHBAY_LISTEN: listen tcp: address 8080: missing port in address",
-		l.Addr().String():   "PATCHBAY_LISTEN: listen tcp " + l.Addr().String() + ": bind: address already in use",
-		"127.0.0.1:nowhere": "PATCHBAY_LISTEN: listen tcp: lookup tcp/nowhere: unknown port",
+		"8080":              "missing port in address",
+		l.Addr().String():   "bind: address already in use",
+		"127.0.0.1:nowhere": "unknown port",
+		"127.0.0.1:70000":   "invalid port",
 	} {
-		if err := run(t.Context(), nil, []string{"serve"}, at(address), nil, &strings.Builder{}, io.Discard); err == nil || err.Error() != want {
+		file := writeFile(t, t.TempDir(), "config.json", []byte(`{"config_version": "v1alpha1", "webhooks": {"listen": "`+address+`"}}`))
+		env := map[string]string{"PATCHBAY_CONFIG_FILE": file}
+		err := run(t.Context(), nil, []string{"serve"}, func(name string) string { return env[name] }, nil, &strings.Builder{}, io.Discard)
+		if want = "webhooks.listen in the config file: cannot listen there: " + want; err == nil || err.Error() != want {
 			t.Errorf("%s: error %v, want %s", address, err, want)
 		}
 	}
@@ -104,7 +92,7 @@ func TestPingSender(t *testing.T) {
 			t.Errorf("error %v, want %s", err, want)
 		}
 	}
-	wantError(`PATCHBAY_PING_CREDENTIAL: the credential "ops" for the slot "webhook": it does not exist`)
+	wantError(`notifier.credential in the config file: the credential "ops" for the slot "webhook": it does not exist`)
 	add := func(kind, value string) {
 		t.Helper()
 		_, _ = store.Delete(t.Context(), "ops")
@@ -113,7 +101,7 @@ func TestPingSender(t *testing.T) {
 		}
 	}
 	add("ssh.key", `{"private_key": "made-up", "known_hosts": "made-up"}`)
-	wantError(`PATCHBAY_PING_CREDENTIAL: the credential "ops" for the slot "webhook": it has the type ssh.key, and the slot takes discord.webhook`)
+	wantError(`notifier.credential in the config file: the credential "ops" for the slot "webhook": it has the type ssh.key, and the slot takes discord.webhook`)
 
 	var got []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

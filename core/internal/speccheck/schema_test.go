@@ -1,6 +1,7 @@
 package speccheck
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,11 +12,13 @@ import (
 const (
 	workflowSchema = "schema/workflow.schema.json"
 	manifestSchema = "schema/node-manifest.schema.json"
+	configSchema   = "schema/engine-config.schema.json"
 
 	minimal     = "examples/minimal.workflow.json"
 	diskCleanup = "examples/disk-cleanup.workflow.json"
 	sshManifest = "examples/ssh.manifest.json"
 	discord     = "examples/discord.manifest.json"
+	config      = "examples/engine-config.json"
 )
 
 type (
@@ -123,6 +126,7 @@ func TestExamplesAreValid(t *testing.T) {
 	accepts(t, workflows, diskCleanup, []variant{{"disk-cleanup.workflow.json", same}})
 	accepts(t, manifests, sshManifest, []variant{{"ssh.manifest.json", same}})
 	accepts(t, manifests, discord, []variant{{"discord.manifest.json", same}})
+	accepts(t, compile(t, load(t, configSchema)), config, []variant{{"engine-config.json", same}})
 }
 
 func TestBrokenWorkflowsAreRejected(t *testing.T) {
@@ -256,4 +260,49 @@ func TestBrokenManifestsAreRejected(t *testing.T) {
 			set(node(d), "idempotency", "safe")
 		}},
 	})
+}
+
+func TestConfigs(t *testing.T) {
+	s := compile(t, load(t, configSchema))
+	rules := func(d object) object { return in(in(d, "policy"), "require_approval") }
+	rejects(t, s, config, []variant{
+		{"config: unknown top-level key", func(d object) { set(d, "providers", object{}) }},
+		{"config: missing config_version", func(d object) { remove(d, "config_version") }},
+		{"config: a capability that does not exist", func(d object) { set(rules(d), "remote.exce", "always") }},
+		{"config: a rule that does not exist", func(d object) { set(rules(d), "remote.exec", "never") }},
+		{"config: a rule as true", func(d object) { set(rules(d), "remote.exec", true) }},
+		{"config: approval_timeout of zero", func(d object) { set(in(d, "policy"), "approval_timeout", "0h") }},
+		{"config: notifier without credential", func(d object) { remove(in(d, "notifier"), "credential") }},
+		{"config: a webhook URL instead of a credential name", func(d object) { set(in(d, "notifier"), "credential", "https://discord.example/api/webhooks/1/x") }},
+		{"config: web_url with a password", func(d object) { set(in(d, "notifier"), "web_url", "https://user:word@patchbay.example.com") }},
+		{"config: web_url that is not a web address", func(d object) { set(in(d, "notifier"), "web_url", "javascript:alert(1)") }},
+		{"config: catch_up of zero (say none instead)", func(d object) { set(in(d, "defaults"), "catch_up", 0) }},
+		{"config: restarts below zero", func(d object) { set(in(d, "defaults"), "restarts", -1) }},
+		{"config: restarts as a word", func(d object) { set(in(d, "defaults"), "restarts", "unlimited") }},
+	})
+	accepts(t, s, config, []variant{
+		{"config: nothing but the version", func(d object) {
+			for _, key := range keys(d) {
+				if key != "config_version" {
+					remove(d, key)
+				}
+			}
+		}},
+		{"config: a policy without rules", func(d object) { set(d, "policy", object{}) }},
+		{"config: no restarts", func(d object) { set(in(d, "defaults"), "restarts", 0) }},
+		{"config: catch_up unlimited", func(d object) { set(in(d, "defaults"), "catch_up", "unlimited") }},
+		{"config: web_url with a path", func(d object) { set(in(d, "notifier"), "web_url", "http://ops.internal:8080/patchbay") }},
+	})
+}
+
+// A capability that the policy does not know could have no rule.
+func TestPolicyKnowsEveryCapability(t *testing.T) {
+	var labels []string
+	for _, c := range in(in(load(t, manifestSchema), "$defs"), "capability")["oneOf"].(list) {
+		labels = append(labels, c.(object)["const"].(string))
+	}
+	slices.Sort(labels)
+	if known := keys(in(in(in(in(in(load(t, configSchema), "$defs"), "policy"), "properties"), "require_approval"), "properties")); !slices.Equal(known, labels) {
+		t.Errorf("the policy knows %v, and the manifests %v", known, labels)
+	}
 }

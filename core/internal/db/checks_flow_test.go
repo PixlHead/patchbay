@@ -104,16 +104,18 @@ func TestApprovals(t *testing.T) {
 		e.check("its input cannot be swapped while it waits",
 			e.raises(e.conn, `UPDATE steps SET input = '{"command": "rm -rf /"}' WHERE id = $1`, gated) == restrict)
 		e.check("a second request for the same step refused",
-			code(e.q.InsertApproval(e.ctx, approval(gated, r))) == uniqueViolation)
+			codeOf(e.q.InsertApproval(e.ctx, approval(gated, r))) == uniqueViolation)
 
 		e.check("unknown user cannot decide", e.decide(first, "approved", uuid()) == nil)
 		off := val[pgtype.UUID](e, e.conn, `INSERT INTO users (username, disabled_at) VALUES ('old_admin', now()) RETURNING id`)
 		e.check("disabled user cannot decide", e.decide(first, "approved", off) == nil)
 		others := approval(e.step(e.q, r.top, "for_others", pending), r)
 		others.Approvers = []string{"operator"}
-		done(e.q.InsertApproval(e.ctx, others))
+		must(e.q.InsertApproval(e.ctx, others))
 		e.check("a user whose role is not among the approvers cannot decide", e.decide(others.ID, "approved", e.user) == nil)
 		e.check("only approved or denied are accepted as decisions", e.decide(first, "canceled", e.user) == nil)
+		// "Nothing that is shown can change while it waits" and the rest of what 002 adds is in
+		// approvals_test.go.
 		d := e.decide(first, "approved", e.user)
 		e.check("admin approves", d != nil && d.StepID == gated)
 		e.check("a second decision does not count", e.decide(first, "denied", e.user) == nil)
@@ -126,19 +128,26 @@ func TestApprovals(t *testing.T) {
 		// Denial
 		s2 := e.step(e.q, r.top, "cleanup2", pending)
 		e.decide(e.hold(e.q, s2, r, []byte(input)), "denied", e.user)
-		rejected := maybe(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: s2, Column2: "denied"}))
-		e.check("denied step fails with code denied and never runs", rejected != nil &&
-			e.stepStatus(s2) == "failed" && e.stepError(s2) == "denied" && e.claim("w") == nil)
+		rejected := e.reject(s2, "denied", "denied by admin: no")
+		e.check("denied step fails with code denied and never runs", rejected != nil && e.stepStatus(s2) == "failed" &&
+			sameJSON(val[[]byte](e, e.conn, `SELECT error FROM steps WHERE id = $1`, s2), `{"code": "denied", "message": "denied by admin: no", "retryable": false}`) &&
+			e.claim("w") == nil)
 
 		// Expiry
 		s3 := e.step(e.q, r.top, "cleanup3", pending)
-		slow := e.hold(e.q, s3, r, []byte(input))
-		e.check("not expired yet: sweep finds nothing", len(must(e.q.ExpireApprovals(e.ctx))) == 0)
-		e.exec(e.conn, `UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = $1`, slow)
-		e.check("approving after the deadline does not count", e.decide(slow, "approved", e.user) == nil)
-		expired := must(e.q.ExpireApprovals(e.ctx))
-		e.check("sweep marks it timed out", len(expired) == 1 && expired[0].StepID == s3, expired)
-		must(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: s3, Column2: "timed_out"}))
+		slow := e.requested(s3, r, func(p *db.InsertApprovalParams) { p.Column10 = span(500 * time.Millisecond) })
+		e.check("not expired yet: the clock finds nothing",
+			len(must(e.q.DueApprovals(e.ctx, 10))) == 0 && maybe(e.q.ExpireApproval(e.ctx, slow)) == nil)
+		time.Sleep(600 * time.Millisecond)
+		listed := slices.ContainsFunc(must(e.q.ListPendingApprovals(e.ctx, 10)), func(a db.ListPendingApprovalsRow) bool { return a.ID == slow })
+		e.check("approving after the deadline does not count", e.decide(slow, "approved", e.user) == nil &&
+			must(e.q.GetApproval(e.ctx, slow)).Overdue && !listed, listed)
+		due := must(e.q.DueApprovals(e.ctx, 10))
+		expired := maybe(e.q.ExpireApproval(e.ctx, slow))
+		e.check("the clock marks it timed out, once", slices.Equal(due, []db.DueApprovalsRow{{ID: slow, StepID: s3, RunID: r.id, ScopeID: r.top.id, Path: "cleanup3"}}) &&
+			expired != nil && *expired == db.ExpireApprovalRow{StepID: s3, RunID: r.id} &&
+			maybe(e.q.ExpireApproval(e.ctx, slow)) == nil && len(must(e.q.DueApprovals(e.ctx, 10))) == 0, due, expired)
+		e.reject(s3, "timed_out", "nobody answered in time")
 		e.check("timed-out step fails with code timed_out", e.stepError(s3) == "timed_out")
 
 		// Approve and deny clicked at the same instant
@@ -162,16 +171,21 @@ func TestApprovals(t *testing.T) {
 		s4 := e.step(e.q, r.top, "confirm", kind("approval"), pending)
 		confirm := e.hold(e.q, s4, r, nil)
 		e.decide(confirm, "approved", e.user)
-		e.check("an approval step succeeds when approved (it is not queued)",
-			must(e.q.ReleaseApprovedStep(e.ctx, s4)).Status == "success")
+		e.check("an approval step is never queued", maybe(e.q.ReleaseApprovedStep(e.ctx, s4)) == nil)
+		finished := maybe(e.q.FinishWaitingStep(e.ctx, db.FinishWaitingStepParams{
+			ID: s4, WaitingFor: text("approval"), Status: "success", Output: []byte(`{"decision": "approved"}`),
+		}))
+		e.check("an approval step succeeds when approved, with an output", finished != nil &&
+			val[string](e, e.conn, `SELECT status || ':' || (output->>'decision') FROM steps WHERE id = $1`, s4) == "success:approved")
 		// The original asks this for a step that already has a request, which could
 		// be refused for that reason instead.
 		noReason := approval(e.step(e.q, r.top, "no_reason", pending), r)
 		noReason.ByPolicy = false
 		e.check("approval with neither policy nor flow as its reason refused",
-			code(e.q.InsertApproval(e.ctx, noReason)) == checkViolation)
+			codeOf(e.q.InsertApproval(e.ctx, noReason)) == checkViolation)
+		nameless := e.hold(e.q, e.step(e.q, r.top, "nameless", pending), r, []byte(input))
 		e.check("an approved row must name who decided",
-			e.raises(e.conn, `UPDATE approvals SET decided_by = NULL WHERE id = $1`, confirm) == checkViolation)
+			e.raises(e.conn, `UPDATE approvals SET status = 'approved', decided_at = now() WHERE id = $1`, nameless) == checkViolation)
 	})
 }
 
@@ -482,10 +496,15 @@ func TestConcurrencySlot(t *testing.T) {
 		tx, q := e.begin(a)
 		done(q.LockWorkflow(e.ctx, single))
 		next := must(q.NextQueuedRun(e.ctx, single))
-		moved := maybe(q.StartQueuedRun(e.ctx, next))
+		stricter := must(q.InsertPolicyVersion(e.ctx, db.InsertPolicyVersionParams{Version: 2, Document: []byte(`{"require_approval": {"remote.exec": "always"}}`), CreatedBy: e.user}))
+		moved := maybe(q.StartQueuedRun(e.ctx, db.StartQueuedRunParams{ID: next, PolicyVersionID: stricter}))
 		done(tx.Commit(e.ctx))
 		e.check("when the first finishes, the queued run starts", next == s2.id && moved != nil &&
 			val[string](e, e.conn, `SELECT status FROM runs WHERE id = $1`, s2.id) == "running")
+		first := must(e.q.GetPolicy(e.ctx, e.policy))
+		e.check("it follows the policy of now, and runs that had started keep theirs",
+			must(e.q.ReadRun(e.ctx, s2.id)).PolicyVersionID == stricter && must(e.q.LockRun(e.ctx, s1.id)).PolicyVersionID == e.policy &&
+				must(e.q.CurrentPolicy(e.ctx)).ID == stricter && first.Version == 1 && sameJSON(first.Document, `{}`), first)
 		skipped := must(e.tryRun(e.q, as("skipped")))
 		e.check("a skipped run is recorded as finished",
 			val[bool](e, e.conn, `SELECT finished_at IS NOT NULL FROM runs WHERE id = $1`, skipped.id))
@@ -498,7 +517,7 @@ func TestConcurrencySlot(t *testing.T) {
 		must(q.RequestCancel(e.ctx, waits.id))
 		ended := maybe(q.FinishRun(e.ctx, db.FinishRunParams{ID: waits.id, Status: "canceled"}))
 		done(tx.Commit(e.ctx))
-		e.check("a queued run that is cancelled ends at once and never starts", ended != nil && maybe(e.q.StartQueuedRun(e.ctx, waits.id)) == nil &&
+		e.check("a queued run that is cancelled ends at once and never starts", ended != nil && maybe(e.q.StartQueuedRun(e.ctx, db.StartQueuedRunParams{ID: waits.id, PolicyVersionID: e.policy})) == nil &&
 			val[bool](e, e.conn, `SELECT started_at IS NULL FROM runs WHERE id = $1`, waits.id))
 	})
 }
@@ -558,7 +577,7 @@ func TestCancel(t *testing.T) {
 		over := e.step(e.q, r.top, "denied_one", pending)
 		denied := e.hold(e.q, over, r, []byte(`{}`))
 		must(e.q.DecideApproval(e.ctx, db.DecideApprovalParams{ID: denied, Status: "denied", DecidedBy: e.user}))
-		must(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: over, Column2: "denied"}))
+		e.reject(over, "denied", "denied by admin")
 		loop := e.step(e.q, r.top, "loop", kind("loop"), pending)
 		must(e.q.StartContainer(e.ctx, db.StartContainerParams{ID: loop}))
 		round := e.scope(e.q, r, loop, "loop[0]", nil)
@@ -572,13 +591,14 @@ func TestCancel(t *testing.T) {
 		for _, s := range must(q.CancelOpenSteps(e.ctx, r.id)) {
 			gone[s.ID] = true
 		}
-		done(q.CancelPendingApprovals(e.ctx, r.id))
+		shut := must(q.CancelPendingApprovals(e.ctx, r.id))
 		must(q.CancelOpenScopes(e.ctx, r.id))
 		done(tx.Commit(e.ctx))
 		e.check("everything not yet started is cancelled at once",
 			requested != nil && len(gone) == 3 && gone[queued] && gone[waits] && gone[gated], gone)
 		e.check("the pending approval is closed and can no longer be approved",
-			val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, ask) == "canceled" && e.decide(ask, "approved", e.user) == nil)
+			slices.Equal(shut, []db.CancelPendingApprovalsRow{{ID: ask, StepID: gated, ScopeID: r.top.id, Path: "gated_one"}}) &&
+				e.approvalStatus(ask) == "canceled" && e.decide(ask, "approved", e.user) == nil, shut)
 		e.check("a decided approval and a finished scope stay as they are",
 			val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, denied) == "denied" &&
 				val[string](e, e.conn, `SELECT status FROM scopes WHERE id = $1`, round.id) == "success")

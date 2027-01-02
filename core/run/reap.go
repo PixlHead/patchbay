@@ -14,8 +14,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// mostRestarts is how often a step goes back to the queue because its worker was lost (D13).
-const mostRestarts = 3
+// DefaultRestarts is how often a step goes back to the queue because its worker was lost, unless
+// the engine is told otherwise (D13).
+const DefaultRestarts = 3
 
 // Taken is a step that the engine took from its worker.
 type Taken struct {
@@ -27,16 +28,16 @@ type Taken struct {
 }
 
 // Reap takes the steps whose workers have been silent for this long, and moves their runs
-// along. A step goes back to the queue if its node can run twice and it was not lost too
-// often before. Otherwise it fails (D13). There is a ping for each one.
+// along. A step goes back to the queue if its node can run twice and it was lost fewer than
+// this many times before. Otherwise it fails (D13). There is a ping for each one.
 //
 // Call it only when the workers had time for a heartbeat since the database was last away.
-func (e *Engine) Reap(ctx context.Context, conn Database, silence time.Duration) ([]Taken, error) {
-	return e.take(ctx, conn, func(q *db.Queries) ([]Taken, error) { return lostSteps(ctx, q, silence) })
+func (e *Engine) Reap(ctx context.Context, conn Database, silence time.Duration, restarts int32) ([]Taken, error) {
+	return e.take(ctx, conn, func(q *db.Queries) ([]Taken, error) { return lostSteps(ctx, q, silence, restarts) })
 }
 
-func lostSteps(ctx context.Context, q *db.Queries, silence time.Duration) ([]Taken, error) {
-	rows, err := q.ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: interval(silence), Column2: mostRestarts})
+func lostSteps(ctx context.Context, q *db.Queries, silence time.Duration, restarts int32) ([]Taken, error) {
+	rows, err := q.ReapLostSteps(ctx, db.ReapLostStepsParams{Column1: interval(silence), Column2: restarts})
 	steps := make([]Taken, len(rows))
 	for i, s := range rows {
 		steps[i] = Taken{

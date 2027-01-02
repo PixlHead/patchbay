@@ -23,6 +23,7 @@ import (
 	"github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/testdb"
+	"github.com/PixlHead/patchbay/core/testnodes"
 	"github.com/PixlHead/patchbay/sdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,7 +70,12 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	t.Parallel()
-	e := &env{T: t, cfg: testdb.New(t), does: map[string]func(context.Context, safeCall) (object, error){}}
+	return newEnvOn(t, testdb.New(t))
+}
+
+func newEnvOn(t *testing.T, cfg migrate.Config) *env {
+	t.Helper()
+	e := &env{T: t, cfg: cfg, does: map[string]func(context.Context, safeCall) (object, error){}}
 	e.conn = testdb.Engine(t, e.cfg)
 	does := sdk.New(func(ctx context.Context, call safeCall) (object, error) {
 		_, path, _ := strings.Cut(call.Key, "/")
@@ -421,12 +427,17 @@ func TestFailures(t *testing.T) {
 // Another build started the run.
 func TestUnknownNode(t *testing.T) {
 	e := newEnv(t)
-	run := e.start(steps(node("a", "")))
-	_, err := e.conn.Exec(t.Context(), `UPDATE steps SET node = 'x.y'`)
+	other := testnodes.Catalog(t, sdk.Module{
+		Manifest: []byte(strings.Replace(manifestOfNodes, `"module": "t"`, `"module": "x"`, 1)),
+		Nodes:    map[string]sdk.Node{"safe": testnodes.Idle[sdk.None](), "unsafe": testnodes.Idle[sdk.None](), "secret": testnodes.Idle[key]()},
+	})
+	_, err := save.Definition(t.Context(), e.conn, []byte(`{"schema_version": "v1alpha1", "id": "flow", "steps": [{"id": "a", "type": "node", "node": "x.safe"}]}`), other, "tester")
+	e.ok(err)
+	started, err := run.New(other).Start(t.Context(), e.conn, "flow", []byte(`{}`), "wf_engine")
 	e.ok(err)
 	e.worker(1, nil)
-	e.ends(run, "failed")
-	e.wantError(run, "a", "unknown_node", `this build of the engine has no node "x.y"`, false)
+	e.ends(started.ID, "failed")
+	e.wantError(started.ID, "a", "unknown_node", `this build of the engine has no node "x.safe"`, false)
 }
 
 // Go cannot stop a node that does not look at its context. The step ends without it, and

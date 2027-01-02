@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/testdb"
 	"github.com/PixlHead/patchbay/sdk"
 )
@@ -65,7 +66,7 @@ func TestStormOfOutages(t *testing.T) {
 	reaper := testdb.Engine(t, e.cfg)
 	others.Go(func() {
 		for sleep(ctx, 20*time.Millisecond) {
-			if _, err := e.engine.Reap(t.Context(), reaper, 500*time.Millisecond); err != nil {
+			if _, err := e.engine.Reap(t.Context(), reaper, 500*time.Millisecond, run.DefaultRestarts); err != nil {
 				t.Errorf("the reaper: %v", err)
 			}
 		}

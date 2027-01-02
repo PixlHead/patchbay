@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 
 	"github.com/PixlHead/patchbay/core/catalog"
 	"github.com/PixlHead/patchbay/core/credentials"
-	"github.com/PixlHead/patchbay/core/definition"
 	runs "github.com/PixlHead/patchbay/core/run"
 	"github.com/PixlHead/patchbay/core/save"
 	"github.com/PixlHead/patchbay/core/upkeep"
@@ -22,49 +22,38 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// pingVariable names the credential of the type discord.webhook that the pings go to.
-const pingVariable = "PATCHBAY_PING_CREDENTIAL"
-
-// catchUpVariable says how many missed slots are run for a schedule that has no catch_up.
-const catchUpVariable = "PATCHBAY_CATCH_UP"
-
-// listenVariable is the address that webhooks are received on, such as 127.0.0.1:8080.
-const listenVariable = "PATCHBAY_LISTEN"
-
-// listenFrom opens it, or returns nil if there is none. Calls that come before the engine is ready
-// wait.
-func listenFrom(ctx context.Context, getenv func(string) string) (net.Listener, error) {
-	address := getenv(listenVariable)
+// listenOn opens the address that webhooks are received on, or returns nil if there is none. Calls
+// that come before the engine is ready wait. The error does not quote the address, like those of the
+// config.
+func listenOn(ctx context.Context, address string) (net.Listener, error) {
 	if address == "" {
 		return nil, nil
 	}
 	l, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", listenVariable, err)
+	if err == nil {
+		return l, nil
 	}
-	return l, nil
-}
-
-// catchUpFrom reads it (D16).
-func catchUpFrom(getenv func(string) string) (definition.CatchUp, error) {
-	value := getenv(catchUpVariable)
-	if value == "" {
-		return definition.DefaultCatchUp, nil
+	reason := "it is no address to listen on"
+	if system, ok := errors.AsType[*os.SyscallError](err); ok {
+		reason = system.Error()
+	} else if a, ok := errors.AsType[*net.AddrError](err); ok {
+		reason = a.Err
+	} else if d, ok := errors.AsType[*net.DNSError](err); ok {
+		reason = d.Err
 	}
-	c, err := definition.ParseCatchUp(value)
-	if err != nil {
-		return c, fmt.Errorf("%s: %w", catchUpVariable, err)
-	}
-	return c, nil
+	return nil, fmt.Errorf("webhooks.listen in the config file: cannot listen there: %s", reason)
 }
 
 // runServe is a worker, the upkeep and the receiver of webhooks, until ctx ends.
 func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv func(string) string, out io.Writer) error {
-	catchUp, err := catchUpFrom(getenv)
+	if err := refuseMoved(getenv); err != nil {
+		return err
+	}
+	settings, err := readConfig(getenv)
 	if err != nil {
 		return err
 	}
-	listener, err := listenFrom(ctx, getenv)
+	listener, err := listenOn(ctx, settings.Listen)
 	if err != nil {
 		return err
 	}
@@ -76,11 +65,17 @@ func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv f
 		return err
 	}
 	defer p.pool.Close()
-	c := upkeep.Config{Pool: p.pool, Nodes: p.nodes, CatchUp: catchUp, Say: p.say}
-	if name := getenv(pingVariable); name != "" {
-		c.Sender = pingSender(&credentials.Store{Conn: p.pool, Nodes: p.nodes, Keys: p.keys}, p.nodes, name)
+	if err := checkPolicy(ctx, p.pool, settings.Policy); err != nil {
+		return err
+	}
+	if settings.Policy != nil && len(settings.Policy.RequireApproval) > 0 {
+		p.say(notYetAsked)
+	}
+	c := upkeep.Config{Pool: p.pool, Nodes: p.nodes, CatchUp: settings.CatchUp, Restarts: settings.Restarts, Say: p.say}
+	if n := settings.Notifier; n != nil {
+		c.Sender = pingSender(&credentials.Store{Conn: p.pool, Nodes: p.nodes, Keys: p.keys}, p.nodes, n.Credential)
 	} else {
-		p.say("%s is not set, so no pings are sent. They wait until it is", pingVariable)
+		p.say("the config has no notifier, so no pings are sent. They wait until it has one")
 	}
 	var receiver *webhook.Receiver
 	if listener != nil {
@@ -91,7 +86,7 @@ func runServe(ctx context.Context, modules []sdk.Module, args []string, getenv f
 		defer pool.Close()
 		receiver = webhook.New(webhook.Config{Pool: pool, Nodes: p.nodes, Keys: p.keys, Say: p.say})
 	} else {
-		p.say("%s is not set, so no webhooks are received", listenVariable)
+		p.say("the config has no webhooks.listen, so no webhooks are received")
 	}
 	// These two write events too, maybe before the worker has prepared their table.
 	if err := save.Prepare(ctx, p.pool); err != nil {
@@ -120,13 +115,13 @@ func pingSender(store *credentials.Store, nodes *catalog.Catalog, name string) f
 		}
 		slots, filter, err := store.Read(ctx, node, map[string]string{"webhook": name})
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", pingVariable, err)
+			return nil, fmt.Errorf("notifier.credential in the config file: %w", err)
 		}
 		var webhook struct {
 			URL sdk.Secret `json:"url"`
 		}
 		if err := json.Unmarshal(slots["webhook"], &webhook); err != nil {
-			return nil, fmt.Errorf("%s: the credential %q cannot be read", pingVariable, name) // the error may quote it
+			return nil, fmt.Errorf("notifier.credential in the config file: the credential %q cannot be read", name) // the error may quote it
 		}
 		return func(ctx context.Context, p runs.Ping) error {
 			if err := discord.Ping(ctx, webhook.URL, pingText(p)); err != nil {

@@ -77,7 +77,7 @@ func withoutPolicy(t *testing.T, f func(e *env)) {
 	e.conn = testdb.Engine(t, e.cfg)
 	e.q = db.New(e.conn)
 
-	e.user = val[pgtype.UUID](e, e.conn, `INSERT INTO users (username) VALUES ('admin') RETURNING id`)
+	e.user = must(e.q.InsertFirstUser(e.ctx, "admin"))
 	done(e.q.UpsertWorkflow(e.ctx, workflow))
 	v := must(e.q.InsertWorkflowVersion(e.ctx, db.InsertWorkflowVersionParams{
 		WorkflowID: workflow, Column2: []byte(`{"schema_version": "v1alpha1", "id": "disk_cleanup", "steps": []}`),
@@ -187,6 +187,9 @@ func code(err error) string {
 	}
 	return err.Error()
 }
+
+// codeOf is code for a statement that returns a row.
+func codeOf[T any](_ T, err error) string { return code(err) }
 
 // raises runs a statement and returns the SQLSTATE it raised, or "".
 func (e *env) raises(c querier, sql string, args ...any) string {
@@ -385,10 +388,27 @@ func approval(step pgtype.UUID, r *run) db.InsertApprovalParams {
 func (e *env) hold(q *db.Queries, step pgtype.UUID, r *run, input []byte) pgtype.UUID {
 	must(q.HoldStepForApproval(e.ctx, db.HoldStepForApprovalParams{ID: step, Input: input}))
 	a := approval(step, r)
-	done(q.InsertApproval(e.ctx, a))
+	must(q.InsertApproval(e.ctx, a))
 	return a.ID
 }
 
 func (e *env) decide(id pgtype.UUID, decision string, user pgtype.UUID) *db.DecideApprovalRow {
 	return maybe(e.q.DecideApproval(e.ctx, db.DecideApprovalParams{ID: id, Status: decision, DecidedBy: user}))
+}
+
+// requested does the same with a request that says more.
+func (e *env) requested(step pgtype.UUID, r *run, change func(*db.InsertApprovalParams)) pgtype.UUID {
+	must(e.q.HoldStepForApproval(e.ctx, db.HoldStepForApprovalParams{ID: step, Input: []byte(`{}`)}))
+	a := approval(step, r)
+	change(&a)
+	must(e.q.InsertApproval(e.ctx, a))
+	return a.ID
+}
+
+func (e *env) reject(step pgtype.UUID, code, message string) *db.RejectStepRow {
+	return maybe(e.q.RejectStep(e.ctx, db.RejectStepParams{ID: step, Column2: code, Column3: message}))
+}
+
+func (e *env) approvalStatus(id pgtype.UUID) string {
+	return val[string](e, e.conn, `SELECT status FROM approvals WHERE id = $1`, id)
 }

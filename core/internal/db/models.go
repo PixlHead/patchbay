@@ -24,6 +24,9 @@ type Approval struct {
 	DecidedAt    pgtype.Timestamptz
 	DecidedBy    pgtype.UUID
 	Comment      pgtype.Text
+	Agent        pgtype.Text
+	Tool         pgtype.Text
+	Remember     bool
 }
 
 type Credential struct {

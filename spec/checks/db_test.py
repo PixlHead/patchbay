@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Applies 000_roles.sql and 001_init.sql to a scratch database and exercises
+"""Applies 000_roles.sql and the migrations to a scratch database and exercises
 every statement in queries.sql against it, as the roles the engine would use."""
 
 import asyncio, json, re, secrets, subprocess, sys, uuid, time
@@ -32,10 +32,11 @@ def setup_database():
     psql_super("-d", "postgres", "-v", f"db={DB}", "-v", f"owner_password={OWNER_PW}",
                "-v", f"engine_password={ENGINE_PW}", "-f", f"{DB_DIR}/000_roles.sql")
     env = {"PGPASSWORD": OWNER_PW, "PATH": "/usr/bin:/bin"}
-    r = subprocess.run(["psql", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "wf_owner",
-                        "-d", DB, "-f", f"{DB_DIR}/001_init.sql"], capture_output=True, text=True, env=env)
-    if r.returncode != 0:
-        raise SystemExit(f"migration failed as wf_owner:\n{r.stdout}\n{r.stderr}")
+    for name in ("001_init.sql", "002_approvals.sql"):
+        r = subprocess.run(["psql", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "wf_owner",
+                            "-d", DB, "-f", f"{DB_DIR}/{name}"], capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            raise SystemExit(f"{name} failed as wf_owner:\n{r.stdout}\n{r.stderr}")
 
 
 def load_queries():
@@ -105,7 +106,8 @@ class Fx:
 
 
 async def fixtures(e):
-    Fx.user = await e.fetchval("INSERT INTO users (username) VALUES ('admin') RETURNING id")
+    Fx.user = (await q(e, "InsertFirstUser", "admin"))["id"]
+    check("there is a first user only once", await q(e, "InsertFirstUser", "someone") is None)
     await q(e, "UpsertWorkflow", Fx.wf)
     async with e.transaction():
         await q(e, "LockWorkflow", Fx.wf)
@@ -551,7 +553,7 @@ async def t_approvals(e):
         async with e.transaction():
             await q(e, "HoldStepForApproval", gated, inp)
             await q(e, "InsertApproval", appr, gated, run, True, False, ["remote.exec"], ["admin"],
-                    "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1))
+                    "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1), None, None)
             await q(e, "InsertNotification", "approval_requested", {"approval": str(appr)}, appr, run)
             raise RuntimeError("crash before commit")
     except RuntimeError:
@@ -564,7 +566,7 @@ async def t_approvals(e):
     async with e.transaction():
         await q(e, "HoldStepForApproval", gated, inp)
         await q(e, "InsertApproval", appr, gated, run, True, False, ["remote.exec"], ["admin"],
-                "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1))
+                "Run a command on db1", {"node": "ssh.exec", "with": inp}, timedelta(hours=1), None, None)
         await q(e, "InsertNotification", "approval_requested", {"approval": str(appr)}, appr, run)
         await q(e, "AppendEvent", "approval.requested", run, run, gated, "engine", None, {"approval": str(appr)})
     check("step is waiting for approval, and a ping is queued",
@@ -575,17 +577,37 @@ async def t_approvals(e):
           await raises(e, "UPDATE steps SET input = '{\"command\": \"rm -rf /\"}' WHERE id=$1", gated) == "23001")
     check("a second request for the same step refused",
           await raises(e, Q["InsertApproval"][1], uuid.uuid4(), gated, run, True, False, [], ["admin"], "again", {},
-                       timedelta(hours=1)) == "23505")
+                       timedelta(hours=1), None, None) == "23505")
 
     stranger = uuid.uuid4()
-    check("unknown user cannot decide", await q(e, "DecideApproval", appr, "approved", stranger, None) is None)
+    check("unknown user cannot decide", await q(e, "LockUser", "stranger") is None
+          and await q(e, "DecideApproval", appr, "approved", stranger, None, False) is None)
     off = await e.fetchval("INSERT INTO users (username, disabled_at) VALUES ('old_admin', now()) RETURNING id")
-    check("disabled user cannot decide", await q(e, "DecideApproval", appr, "approved", off, None) is None)
+    check("disabled user cannot decide", (await q(e, "LockUser", "old_admin"))["disabled"] is True
+          and await q(e, "DecideApproval", appr, "approved", off, None, False) is None)
     check("only approved or denied are accepted as decisions",
-          await q(e, "DecideApproval", appr, "canceled", Fx.user, None) is None)
-    d = await q(e, "DecideApproval", appr, "approved", Fx.user, "looks right")
+          await q(e, "DecideApproval", appr, "canceled", Fx.user, None, False) is None)
+    listed = await q(e, "ListPendingApprovals", 10)
+    shown = await q(e, "GetApproval", appr)
+    check("the request is listed, and shows the input of the step",
+          [r["id"] for r in listed] == [appr] and shown["input"] == inp and shown["node"] == listed[0]["node"]
+          and shown["status"] == "pending" and shown["overdue"] is False and shown["decided_by"] is None)
+    check("nothing that is shown can change while it waits",
+          await raises(e, "UPDATE steps SET node = 'ssh.other' WHERE id=$1", gated) == "23001"
+          and await raises(e, "UPDATE steps SET status = 'pending', waiting_for = NULL WHERE id=$1", gated) == "23001"
+          and await raises(e, "UPDATE approvals SET message = 'harmless' WHERE id=$1", appr) == "23001"
+          and await raises(e, "UPDATE approvals SET expires_at = now() + interval '1 year' WHERE id=$1", appr) == "23001")
+    check("only a tool call can be remembered",
+          await raises(e, Q["DecideApproval"][1], appr, "approved", Fx.user, None, True) == "23514")
+    d = await q(e, "DecideApproval", appr, "approved", Fx.user, "looks right", False)
     check("admin approves", d is not None and d["step_id"] == gated)
-    check("a second decision does not count", await q(e, "DecideApproval", appr, "denied", Fx.user, None) is None)
+    check("a second decision does not count", await q(e, "DecideApproval", appr, "denied", Fx.user, None, False) is None)
+    shown = await q(e, "GetApproval", appr)
+    check("the decision names who made it, and cannot be changed",
+          (shown["status"], shown["decided_by"], shown["comment"]) == ("approved", "admin", "looks right")
+          and shown["decided_at"] == d["decided_at"]
+          and await raises(e, "UPDATE approvals SET status = 'denied' WHERE id=$1", appr) == "23001"
+          and await raises(e, "UPDATE approvals SET decided_by = $2 WHERE id=$1", appr, off) == "23001")
     rel = await q(e, "ReleaseApprovedStep", gated)
     check("approved node step goes to the queue", rel and rel["status"] == "queued")
     c = await q(e, "ClaimStep", "w", ["default"])
@@ -596,24 +618,30 @@ async def t_approvals(e):
     s2 = await new_step(e, run, "cleanup2", status="pending")
     a2 = uuid.uuid4()
     await q(e, "HoldStepForApproval", s2, inp)
-    await q(e, "InsertApproval", a2, s2, run, False, True, [], ["admin"], "flow gate", {}, timedelta(hours=1))
-    await q(e, "DecideApproval", a2, "denied", Fx.user, "no")
-    rj = await q(e, "RejectStep", s2, "denied")
+    await q(e, "InsertApproval", a2, s2, run, False, True, [], ["admin"], "flow gate", {}, timedelta(hours=1), None, None)
+    await q(e, "DecideApproval", a2, "denied", Fx.user, "no", False)
+    rj = await q(e, "RejectStep", s2, "denied", "denied by admin: no")
     st = await e.fetchrow("SELECT status, error FROM steps WHERE id=$1", s2)
     check("denied step fails with code denied and never runs", rj is not None and st["status"] == "failed"
-          and st["error"]["code"] == "denied" and await q(e, "ClaimStep", "w", ["default"]) is None)
+          and st["error"] == {"code": "denied", "message": "denied by admin: no", "retryable": False} and await q(e, "ClaimStep", "w", ["default"]) is None)
 
     # expiry
     s3 = await new_step(e, run, "cleanup3", status="pending")
     a3 = uuid.uuid4()
     await q(e, "HoldStepForApproval", s3, inp)
-    await q(e, "InsertApproval", a3, s3, run, True, True, ["remote.exec"], ["admin"], "slow", {}, timedelta(hours=1))
-    check("not expired yet: sweep finds nothing", len(await q(e, "ExpireApprovals")) == 0)
-    await e.execute("UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id=$1", a3)
-    check("approving after the deadline does not count", await q(e, "DecideApproval", a3, "approved", Fx.user, None) is None)
-    ex = await q(e, "ExpireApprovals")
-    check("sweep marks it timed out", len(ex) == 1 and ex[0]["step_id"] == s3)
-    await q(e, "RejectStep", s3, "timed_out")
+    await q(e, "InsertApproval", a3, s3, run, True, True, ["remote.exec"], ["admin"], "slow", {}, timedelta(seconds=0.5), None, None)
+    check("not expired yet: the clock finds nothing", len(await q(e, "DueApprovals", 10)) == 0
+          and await q(e, "ExpireApproval", a3) is None)
+    await asyncio.sleep(0.6)
+    check("approving after the deadline does not count",
+          await q(e, "DecideApproval", a3, "approved", Fx.user, None, False) is None
+          and (await q(e, "GetApproval", a3))["overdue"] is True
+          and a3 not in [r["id"] for r in await q(e, "ListPendingApprovals", 10)])
+    due = await q(e, "DueApprovals", 10)
+    ex = await q(e, "ExpireApproval", a3)
+    check("the clock marks it timed out, once", [r["id"] for r in due] == [a3] and ex["step_id"] == s3
+          and await q(e, "ExpireApproval", a3) is None and len(await q(e, "DueApprovals", 10)) == 0)
+    await q(e, "RejectStep", s3, "timed_out", "nobody answered in time")
     check("timed-out step fails with code timed_out",
           (await e.fetchval("SELECT error FROM steps WHERE id=$1", s3))["code"] == "timed_out")
 
@@ -621,11 +649,11 @@ async def t_approvals(e):
     s5 = await new_step(e, run, "cleanup5", status="pending")
     a5 = uuid.uuid4()
     await q(e, "HoldStepForApproval", s5, inp)
-    await q(e, "InsertApproval", a5, s5, run, True, False, [], ["admin"], "race", {}, timedelta(hours=1))
+    await q(e, "InsertApproval", a5, s5, run, True, False, [], ["admin"], "race", {}, timedelta(hours=1), None, None)
     c1, c2 = await engine(), await engine()
     t1 = c1.transaction(); await t1.start()
-    r1 = await q(c1, "DecideApproval", a5, "approved", Fx.user, None)
-    task = asyncio.create_task(q(c2, "DecideApproval", a5, "denied", Fx.user, None))
+    r1 = await q(c1, "DecideApproval", a5, "approved", Fx.user, None, False)
+    task = asyncio.create_task(q(c2, "DecideApproval", a5, "denied", Fx.user, None, False))
     await asyncio.sleep(0.3)
     await t1.commit()
     r2 = await asyncio.wait_for(task, timeout=3)
@@ -638,15 +666,59 @@ async def t_approvals(e):
     s4 = await new_step(e, run, "confirm", kind="approval", status="pending")
     a4 = uuid.uuid4()
     await q(e, "HoldStepForApproval", s4, None)
-    await q(e, "InsertApproval", a4, s4, run, False, True, [], ["admin"], "Send the report?", {}, timedelta(hours=1))
-    await q(e, "DecideApproval", a4, "approved", Fx.user, None)
-    rel = await q(e, "ReleaseApprovedStep", s4)
-    check("an approval step succeeds when approved (it is not queued)", rel["status"] == "success")
+    await q(e, "InsertApproval", a4, s4, run, False, True, [], ["admin"], "Send the report?", {}, timedelta(hours=1), None, None)
+    await q(e, "DecideApproval", a4, "approved", Fx.user, None, False)
+    check("an approval step is never queued", await q(e, "ReleaseApprovedStep", s4) is None)
+    rel = await q(e, "FinishWaitingStep", s4, "approval", "success", {"decision": "approved"}, None)
+    check("an approval step succeeds when approved, with an output", rel is not None
+          and await e.fetchval("SELECT status || ':' || (output->>'decision') FROM steps WHERE id=$1", s4) == "success:approved")
     check("approval with neither policy nor flow as its reason refused",
           await raises(e, Q["InsertApproval"][1], uuid.uuid4(), s4, run, False, False, [], ["admin"], "x", {},
-                       timedelta(hours=1)) in ("23514", "23505"))
+                       timedelta(hours=1), None, None) in ("23514", "23505"))
+    s6 = await new_step(e, run, "nameless", status="pending")
+    a6 = uuid.uuid4()
+    await q(e, "HoldStepForApproval", s6, inp)
+    await q(e, "InsertApproval", a6, s6, run, False, True, [], ["admin"], "who?", {}, timedelta(hours=1), None, None)
     check("an approved row must name who decided",
-          await raises(e, "UPDATE approvals SET decided_by = NULL WHERE id=$1", a4) == "23514")
+          await raises(e, "UPDATE approvals SET status = 'approved', decided_at = now() WHERE id=$1", a6) == "23514")
+    await q(e, "DecideApproval", a6, "denied", Fx.user, None, False)
+    await q(e, "RejectStep", s6, "denied", "denied by admin")
+
+
+async def t_remembered(e):
+    print("Remembered approvals (D9)")
+    await clear_queue(e)
+    run = await new_run(e)
+    triage, disk = "each/triage", "run_command"
+
+    async def call(r, n, agent=triage, tool=disk, expires=timedelta(hours=1)):
+        sid = await new_step(e, r, f"{agent}_{n}".replace("/", "_"), kind="tool_call", status="waiting", waiting_for="approval")
+        aid = uuid.uuid4()
+        row = await q(e, "InsertApproval", aid, sid, r, True, False, ["remote.exec"], ["admin"], "m", {}, expires, agent, tool)
+        check(f"call {n} waits, and says until when", row["expires_at"] > datetime.now(timezone.utc))
+        return sid, aid
+
+    s1, a1 = await call(run, 1)
+    s2, a2 = await call(run, 2)
+    s3, a3 = await call(run, 3, tool="other_tool")
+    s4, a4 = await call(run, 4, agent="verify/triage")
+    asked = lambda r=run, agent=triage, tool=disk: q(e, "FindRememberedApproval", r, agent, tool)
+    check("nothing is remembered before an answer", await asked() is None)
+    await q(e, "DecideApproval", a1, "approved", Fx.user, "this once", False)
+    check("this once: the next call asks again", await asked() is None)
+    await q(e, "ReleaseApprovedStep", s1)
+    s5, a5 = await call(run, 5)
+    check("a denial cannot be remembered", await raises(e, Q["DecideApproval"][1], a5, "denied", Fx.user, None, True) == "23514")
+    await q(e, "DecideApproval", a5, "approved", Fx.user, None, True)
+    found = await asked()
+    check("for good: the next call does not ask, and its approval is known", found is not None and found["id"] == a5)
+    check("another tool, another agent and another run still ask", await asked(tool="other_tool") is None
+          and await asked(agent="verify/triage") is None and await asked(r=await new_run(e)) is None)
+    same = await q(e, "ListSameTool", run, triage, disk)
+    check("the calls of that tool that already waited are found, and no others", [r["id"] for r in same] == [a2])
+    check("an agent without a tool refused", await raises(
+        e, Q["InsertApproval"][1], uuid.uuid4(), await new_step(e, run, "odd", status="pending"), run, True, False, [], ["admin"],
+        "m", {}, timedelta(hours=1), triage, None) == "23514")
 
 
 async def t_advance(e):
@@ -879,9 +951,15 @@ async def t_concurrency_slot(e):
     async with a.transaction():
         await q(a, "LockWorkflow", "single")
         nxt = await q(a, "NextQueuedRun", "single")
-        started = await q(a, "StartQueuedRun", nxt["id"])
+        policy = (await q(a, "InsertPolicyVersion", 2, {"require_approval": {"remote.exec": "always"}}, Fx.user))["id"]
+        started = await q(a, "StartQueuedRun", nxt["id"], policy)
     check("when the first finishes, the queued run starts", nxt["id"] == queued and started is not None
           and await e.fetchval("SELECT status FROM runs WHERE id=$1", queued) == "running")
+    check("it follows the policy of now, and runs that had started keep theirs",
+          (await q(e, "ReadRun", queued))["policy_version_id"] == policy
+          and (await q(e, "LockRun", running))["policy_version_id"] == Fx.policy
+          and (await q(e, "CurrentPolicy"))["id"] == policy
+          and (await q(e, "GetPolicy", Fx.policy))["document"] == {})
     sk = await new_run(e, status="skipped", wf="single")
     check("a skipped run is recorded as finished",
           await e.fetchval("SELECT finished_at IS NOT NULL FROM runs WHERE id=$1", sk))
@@ -894,7 +972,7 @@ async def t_concurrency_slot(e):
         await q(e, "RequestCancel", waits)
         ended = await q(e, "FinishRun", waits, "canceled", None, None)
     check("a queued run that is cancelled ends at once and never starts", ended is not None
-          and await q(e, "StartQueuedRun", waits) is None and await e.fetchval("SELECT started_at IS NULL FROM runs WHERE id=$1", waits))
+          and await q(e, "StartQueuedRun", waits, Fx.policy) is None and await e.fetchval("SELECT started_at IS NULL FROM runs WHERE id=$1", waits))
     await a.close(); await b.close()
 
 
@@ -927,19 +1005,20 @@ async def t_cancel(e):
     gated = await new_step(e, run, "gated_one", status="pending")
     ap = uuid.uuid4()
     await q(e, "HoldStepForApproval", gated, {})
-    await q(e, "InsertApproval", ap, gated, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1))
+    await q(e, "InsertApproval", ap, gated, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1), None, None)
     hb = await q(e, "Heartbeat", running, "w", c["attempt"])
     check("heartbeat before the request: no cancel flag", hb is not None and hb["cancel_requested"] is False)
     async with e.transaction():
         rc = await q(e, "RequestCancel", run)
         gone = await q(e, "CancelOpenSteps", run)
-        await q(e, "CancelPendingApprovals", run)
+        shut = await q(e, "CancelPendingApprovals", run)
         await q(e, "CancelOpenScopes", run)
     check("everything not yet started is cancelled at once",
           rc is not None and {r["id"] for r in gone} == {queued, pending, gated})
     check("the pending approval is closed and can no longer be approved",
-          await e.fetchval("SELECT status FROM approvals WHERE id=$1", ap) == "canceled"
-          and await q(e, "DecideApproval", ap, "approved", Fx.user, None) is None)
+          [(r["id"], r["step_id"]) for r in shut] == [(ap, gated)]
+          and await e.fetchval("SELECT status FROM approvals WHERE id=$1", ap) == "canceled"
+          and await q(e, "DecideApproval", ap, "approved", Fx.user, None, False) is None)
     hb = await q(e, "Heartbeat", running, "w", c["attempt"])
     check("the running step is told at its next heartbeat", hb is not None and hb["cancel_requested"] is True
           and (await q(e, "CountRunningSteps", run))["running"] == 1)
@@ -1104,13 +1183,13 @@ async def t_retention(e):
     cs = await new_step(e, child, "df", path="each[0]/df", status="pending")
     ap = uuid.uuid4()
     await q(e, "HoldStepForApproval", cs, {})
-    await q(e, "InsertApproval", ap, cs, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1))
+    await q(e, "InsertApproval", ap, cs, run, True, False, [], ["admin"], "m", {}, timedelta(hours=1), None, None)
     await q(e, "InsertNotification", "approval_requested", {}, ap, run)
     await e.execute("INSERT INTO step_logs (step_id, attempt, stream, line) VALUES ($1, 1, 'stdout', 'hello')", cs)
     await q(e, "AppendEvent", "run.created", run, run, None, "user", str(Fx.user), {})
     await q(e, "AppendEvent", "approval.requested", run, child, cs, "engine", None, {})
-    await q(e, "DecideApproval", ap, "denied", Fx.user, None)
-    await q(e, "RejectStep", cs, "denied")
+    await q(e, "DecideApproval", ap, "denied", Fx.user, None, False)
+    await q(e, "RejectStep", cs, "denied", "denied by admin")
     fs = await q(e, "FinishScope", child, "failed", None, {"code": "denied"})
     cf = await q(e, "ChildFinished", cont, True)
     fw = await q(e, "FinishWaitingStep", cont, "children", "failed", None, {"code": "child_failed"})
@@ -1209,6 +1288,7 @@ async def main():
     await t_constraints(e)
     await t_no_reopen_and_frozen_input(e)
     await t_approvals(e)
+    await t_remembered(e)
     await t_advance(e)
     await t_fan_in(e)
     await t_timers(e)

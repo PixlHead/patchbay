@@ -49,7 +49,7 @@ func newEnv(t *testing.T) *env {
 	t.Parallel()
 	idle := testnodes.Idle[sdk.None]()
 	nodes := testnodes.Catalog(t, sdk.Module{Manifest: []byte(manifestOfNodes), Nodes: map[string]sdk.Node{"safe": idle, "unsafe": idle}})
-	e := &env{T: t, cfg: testdb.New(t), Config: Config{Nodes: nodes}, engine: run.New(nodes)}
+	e := &env{T: t, cfg: testdb.New(t), Config: Config{Nodes: nodes, Restarts: run.DefaultRestarts}, engine: run.New(nodes)}
 	e.conn = testdb.Engine(t, e.cfg)
 	return e
 }
@@ -172,7 +172,7 @@ func (e *env) upkeep(sender func(context.Context) (Send, error), change func(*ti
 	c.MaxConns, c.ConnConfig.DialFunc = 3, s.dial
 	pool, err := pgxpool.NewWithConfig(e.Context(), c)
 	e.ok(err)
-	u := New(Config{Pool: pool, Nodes: e.Nodes, CatchUp: e.CatchUp, Sender: sender, Say: func(format string, args ...any) {
+	u := New(Config{Pool: pool, Nodes: e.Nodes, CatchUp: e.CatchUp, Restarts: e.Restarts, Sender: sender, Say: func(format string, args ...any) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.said = append(s.said, fmt.Sprintf(format, args...))

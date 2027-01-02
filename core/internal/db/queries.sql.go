@@ -173,16 +173,47 @@ func (q *Queries) CancelOpenSteps(ctx context.Context, runID pgtype.UUID) ([]Can
 	return items, nil
 }
 
-const cancelPendingApprovals = `-- name: CancelPendingApprovals :exec
-UPDATE approvals
+const cancelPendingApprovals = `-- name: CancelPendingApprovals :many
+UPDATE approvals a
 SET status = 'canceled', decided_at = now()
-WHERE run_id = $1 AND status = 'pending'
+FROM steps s
+WHERE a.run_id = $1 AND a.status = 'pending' AND s.id = a.step_id AND s.status <> 'waiting'
+RETURNING a.id, a.step_id, s.scope_id, s.path
 `
 
+type CancelPendingApprovalsRow struct {
+	ID      pgtype.UUID
+	StepID  pgtype.UUID
+	ScopeID pgtype.UUID
+	Path    string
+}
+
+// The requests of a run whose steps do not wait any more. Follows every statement that closes
+// steps: CancelOpenSteps, StopStepsInside, and FinishWaitingStep for a step beside one that failed.
 // $1 run id
-func (q *Queries) CancelPendingApprovals(ctx context.Context, runID pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, cancelPendingApprovals, runID)
-	return err
+func (q *Queries) CancelPendingApprovals(ctx context.Context, runID pgtype.UUID) ([]CancelPendingApprovalsRow, error) {
+	rows, err := q.db.Query(ctx, cancelPendingApprovals, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CancelPendingApprovalsRow
+	for rows.Next() {
+		var i CancelPendingApprovalsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.StepID,
+			&i.ScopeID,
+			&i.Path,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const cancelStep = `-- name: CancelStep :one
@@ -634,7 +665,7 @@ func (q *Queries) DatabaseNow(ctx context.Context) (pgtype.Timestamptz, error) {
 
 const decideApproval = `-- name: DecideApproval :one
 UPDATE approvals a
-SET status = $2, decided_at = now(), decided_by = $3, comment = $4
+SET status = $2, decided_at = now(), decided_by = $3, comment = $4, remember = $5
 WHERE a.id = $1
   AND a.status = 'pending'
   AND a.expires_at > now()
@@ -642,7 +673,7 @@ WHERE a.id = $1
   AND EXISTS (SELECT 1
               FROM users u
               WHERE u.id = $3 AND u.disabled_at IS NULL AND u.role = ANY(a.approvers))
-RETURNING a.step_id, a.run_id
+RETURNING a.step_id, a.run_id, a.decided_at
 `
 
 type DecideApprovalParams struct {
@@ -650,25 +681,30 @@ type DecideApprovalParams struct {
 	Status    string
 	DecidedBy pgtype.UUID
 	Comment   pgtype.Text
+	Remember  bool
 }
 
 type DecideApprovalRow struct {
-	StepID pgtype.UUID
-	RunID  pgtype.UUID
+	StepID    pgtype.UUID
+	RunID     pgtype.UUID
+	DecidedAt pgtype.Timestamptz
 }
 
-// No row means the decision did not count: already decided, expired, or this user
-// is disabled or does not hold a role that may decide.
-// $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment
+// Call after LockRun and LockUser. No row means the decision did not count: already decided,
+// expired, or this user is disabled or does not hold a role that may decide. The time that counts
+// is when the transaction began.
+// $1 approval id, $2 decision (approved | denied), $3 user id, $4 comment, $5 whether later calls of
+// the same tool do not ask. Only for a tool call, and only if approved
 func (q *Queries) DecideApproval(ctx context.Context, arg DecideApprovalParams) (DecideApprovalRow, error) {
 	row := q.db.QueryRow(ctx, decideApproval,
 		arg.ID,
 		arg.Status,
 		arg.DecidedBy,
 		arg.Comment,
+		arg.Remember,
 	)
 	var i DecideApprovalRow
-	err := row.Scan(&i.StepID, &i.RunID)
+	err := row.Scan(&i.StepID, &i.RunID, &i.DecidedAt)
 	return i, err
 }
 
@@ -708,6 +744,51 @@ type DeleteTriggersParams struct {
 func (q *Queries) DeleteTriggers(ctx context.Context, arg DeleteTriggersParams) error {
 	_, err := q.db.Exec(ctx, deleteTriggers, arg.WorkflowID, arg.Column2)
 	return err
+}
+
+const dueApprovals = `-- name: DueApprovals :many
+SELECT a.id, a.step_id, a.run_id, s.scope_id, s.path
+FROM approvals a
+JOIN steps s ON s.id = a.step_id
+WHERE a.status = 'pending' AND a.expires_at <= now()
+ORDER BY a.expires_at
+LIMIT $1
+`
+
+type DueApprovalsRow struct {
+	ID      pgtype.UUID
+	StepID  pgtype.UUID
+	RunID   pgtype.UUID
+	ScopeID pgtype.UUID
+	Path    string
+}
+
+// No answer in time counts as a denial. Takes no lock, like DueTimers.
+// $1 batch size
+func (q *Queries) DueApprovals(ctx context.Context, limit int32) ([]DueApprovalsRow, error) {
+	rows, err := q.db.Query(ctx, dueApprovals, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DueApprovalsRow
+	for rows.Next() {
+		var i DueApprovalsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.StepID,
+			&i.RunID,
+			&i.ScopeID,
+			&i.Path,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const dueSchedules = `-- name: DueSchedules :many
@@ -870,45 +951,25 @@ func (q *Queries) EnsureEventPartitions(ctx context.Context, dollar_1 int32) (in
 	return created, err
 }
 
-const expireApprovals = `-- name: ExpireApprovals :many
-WITH due AS (
-  SELECT id
-  FROM approvals
-  WHERE status = 'pending' AND expires_at <= now()
-  FOR UPDATE SKIP LOCKED
-)
-UPDATE approvals a
+const expireApproval = `-- name: ExpireApproval :one
+UPDATE approvals
 SET status = 'timed_out', decided_at = now()
-FROM due
-WHERE a.id = due.id
-RETURNING a.id, a.step_id, a.run_id
+WHERE id = $1 AND status = 'pending' AND expires_at <= now()
+RETURNING step_id, run_id
 `
 
-type ExpireApprovalsRow struct {
-	ID     pgtype.UUID
+type ExpireApprovalRow struct {
 	StepID pgtype.UUID
 	RunID  pgtype.UUID
 }
 
-// No answer in time counts as a denial. Follow each row with RejectStep(step_id, 'timed_out').
-func (q *Queries) ExpireApprovals(ctx context.Context) ([]ExpireApprovalsRow, error) {
-	rows, err := q.db.Query(ctx, expireApprovals)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ExpireApprovalsRow
-	for rows.Next() {
-		var i ExpireApprovalsRow
-		if err := rows.Scan(&i.ID, &i.StepID, &i.RunID); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+// Call after LockRun. No row: it was answered or closed just before, or another clock was faster.
+// $1 approval id
+func (q *Queries) ExpireApproval(ctx context.Context, id pgtype.UUID) (ExpireApprovalRow, error) {
+	row := q.db.QueryRow(ctx, expireApproval, id)
+	var i ExpireApprovalRow
+	err := row.Scan(&i.StepID, &i.RunID)
+	return i, err
 }
 
 const expireOverdueSteps = `-- name: ExpireOverdueSteps :many
@@ -1077,6 +1138,28 @@ func (q *Queries) FailuresInScope(ctx context.Context, arg FailuresInScopeParams
 		return nil, err
 	}
 	return items, nil
+}
+
+const findRememberedApproval = `-- name: FindRememberedApproval :one
+SELECT id
+FROM approvals
+WHERE run_id = $1 AND agent = $2 AND tool = $3 AND remember
+LIMIT 1
+`
+
+type FindRememberedApprovalParams struct {
+	RunID pgtype.UUID
+	Agent pgtype.Text
+	Tool  pgtype.Text
+}
+
+// The answer that lets this call run without asking. No row: ask.
+// $1 run id, $2 agent, $3 tool
+func (q *Queries) FindRememberedApproval(ctx context.Context, arg FindRememberedApprovalParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, findRememberedApproval, arg.RunID, arg.Agent, arg.Tool)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const findRun = `-- name: FindRun :one
@@ -1363,6 +1446,78 @@ func (q *Queries) ForeachOutput(ctx context.Context, arg ForeachOutputParams) (F
 	return i, err
 }
 
+const getApproval = `-- name: GetApproval :one
+SELECT a.id, r.workflow_id, a.run_id, a.step_id, s.scope_id, s.path, s.kind, s.node, s.input,
+       a.by_policy, a.by_flow, a.capabilities, a.agent, a.tool, a.message, a.details, a.status,
+       a.requested_at, a.expires_at, (a.expires_at <= now())::boolean AS overdue,
+       a.decided_at, u.username AS decided_by, a.comment
+FROM approvals a
+JOIN runs r  ON r.id = a.run_id
+JOIN steps s ON s.id = a.step_id
+LEFT JOIN users u ON u.id = a.decided_by
+WHERE a.id = $1
+`
+
+type GetApprovalRow struct {
+	ID           pgtype.UUID
+	WorkflowID   string
+	RunID        pgtype.UUID
+	StepID       pgtype.UUID
+	ScopeID      pgtype.UUID
+	Path         string
+	Kind         string
+	Node         pgtype.Text
+	Input        []byte
+	ByPolicy     bool
+	ByFlow       bool
+	Capabilities []string
+	Agent        pgtype.Text
+	Tool         pgtype.Text
+	Message      string
+	Details      []byte
+	Status       string
+	RequestedAt  pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	Overdue      bool
+	DecidedAt    pgtype.Timestamptz
+	DecidedBy    pgtype.Text
+	Comment      pgtype.Text
+}
+
+// One request with what will run, which is the input of the step itself and no copy of it. Takes
+// no lock: DecideApproval says whether an answer still counts.
+// $1 approval id
+func (q *Queries) GetApproval(ctx context.Context, id pgtype.UUID) (GetApprovalRow, error) {
+	row := q.db.QueryRow(ctx, getApproval, id)
+	var i GetApprovalRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkflowID,
+		&i.RunID,
+		&i.StepID,
+		&i.ScopeID,
+		&i.Path,
+		&i.Kind,
+		&i.Node,
+		&i.Input,
+		&i.ByPolicy,
+		&i.ByFlow,
+		&i.Capabilities,
+		&i.Agent,
+		&i.Tool,
+		&i.Message,
+		&i.Details,
+		&i.Status,
+		&i.RequestedAt,
+		&i.ExpiresAt,
+		&i.Overdue,
+		&i.DecidedAt,
+		&i.DecidedBy,
+		&i.Comment,
+	)
+	return i, err
+}
+
 const getCredential = `-- name: GetCredential :one
 SELECT id, name, type, ciphertext, key_id
 FROM credentials
@@ -1389,6 +1544,26 @@ func (q *Queries) GetCredential(ctx context.Context, name string) (GetCredential
 		&i.Ciphertext,
 		&i.KeyID,
 	)
+	return i, err
+}
+
+const getPolicy = `-- name: GetPolicy :one
+SELECT version, document
+FROM policy_versions
+WHERE id = $1
+`
+
+type GetPolicyRow struct {
+	Version  int32
+	Document []byte
+}
+
+// The policy that a run follows. It never changes, so a process may keep what it has read.
+// $1 policy version id
+func (q *Queries) GetPolicy(ctx context.Context, id int64) (GetPolicyRow, error) {
+	row := q.db.QueryRow(ctx, getPolicy, id)
+	var i GetPolicyRow
+	err := row.Scan(&i.Version, &i.Document)
 	return i, err
 }
 
@@ -1432,7 +1607,8 @@ type GetWorkflowRow struct {
 }
 
 // queries.sql
-// The statements the engine runs against 001_init.sql. Reference, not a migration.
+// The statements the engine runs against 001_init.sql and 002_approvals.sql. Reference, not a
+// migration.
 //
 // Each statement is named in the form sqlc reads ("-- name: X :one|:many|:exec").
 // "make generate" writes the Go functions in core/internal/db from this file.
@@ -1448,6 +1624,8 @@ type GetWorkflowRow struct {
 //	                   One AppendEvent per change, except the layout.
 //	First policy       InsertPolicyVersion with version 1, AppendEvent if it returned a row,
 //	                   then CurrentPolicy
+//	Change the policy  CurrentPolicy, InsertPolicyVersion with the next version, AppendEvent. If
+//	                   it returned no row, begin again
 //	Start a run        GetWorkflow, and the check of the input, before the transaction. Then
 //	                   LockWorkflow, GetWorkflow again, CurrentPolicy, CountRunningRuns and
 //	                   CreateRun with the status that the limit leaves it. If it runs: ReadRun,
@@ -1456,13 +1634,13 @@ type GetWorkflowRow struct {
 //	                   change. If CreateRun returns no row, FindRun says which run it was.
 //	Start a queued     In a transaction of its own, after the one that ended a run, and whenever
 //	run                QueuesWithRoom names the workflow: LockWorkflow, GetWorkflow,
-//	                   CountRunningRuns, NextQueuedRun, StartQueuedRun, ReadRun, CreateScope,
-//	                   and so on as above
+//	                   CountRunningRuns, NextQueuedRun, CurrentPolicy, StartQueuedRun, ReadRun,
+//	                   CreateScope, and so on as above
 //	Worker loop        ClaimStep and its AppendEvent in their own short transaction. The node
 //	                   runs outside any transaction, with Heartbeat every few seconds.
 //	Report a result    ReadRun, CompleteStep or FailStep, then LockScope, ListStepsInScope,
 //	                   EnclosingScopes, and whatever follows from the definition: QueueStep,
-//	                   SkipStep, FailPendingStep, HoldStepForApproval, StartTimer, or
+//	                   SkipStep, FailPendingStep, "Ask for approval", StartTimer, or
 //	                   StartContainer with CreateScope and InsertStep for what it opens.
 //	                   ReadResults first, for the steps that an expression names. When the scope
 //	                   has no open steps left: FinishScope, then ChildFinished on the step that
@@ -1471,21 +1649,30 @@ type GetWorkflowRow struct {
 //	                   in one transaction. ReapLostSteps and ExpireOverdueSteps are followed up
 //	                   the same way, with ReadRun after them.
 //	When a step fails  SkipStep for the pending steps of its scope, StopQueuedSteps, and
-//	its scope          FinishWaitingStep for the timers and containers. For each container,
-//	                   StopStepsInside and CloseScopesInside, under LockRun. The scope ends when
+//	its scope          FinishWaitingStep for the timers, the containers and the steps that wait
+//	                   for approval. For each container, StopStepsInside and CloseScopesInside,
+//	                   under LockRun. CancelPendingApprovals after either. The scope ends when
 //	                   ListRunningInside is empty. FailuresInScope says which step was first.
-//	A container ends   StopStepsInside and CloseScopesInside if anything in it is still open,
-//	early              under LockRun: an item of a foreach has failed, or OverdueContainers
-//	                   named it. The step after it waits until ListRunningInside is empty.
+//	A container ends   StopStepsInside, CancelPendingApprovals and CloseScopesInside if anything
+//	early              in it is still open, under LockRun: an item of a foreach has failed, or
+//	                   OverdueContainers named it. The step after it waits until
+//	                   ListRunningInside is empty.
 //	Cancel a run       LockRun, RequestCancel, CancelOpenSteps, CancelPendingApprovals,
 //	                   CancelOpenScopes, CountRunningSteps, and FinishRun if none is running.
 //	                   The same for a queued run, which has no scope and no step.
 //	                   A worker that stopped a node: LockRun, CancelStep, CountRunningSteps, and
 //	                   FinishRun if it was the last. One AppendEvent per change.
-//	Ask for approval   HoldStepForApproval (or InsertStep, for a tool call), InsertApproval,
-//	                   InsertNotification, AppendEvent
-//	Decide             DecideApproval, then ReleaseApprovedStep or RejectStep, AppendEvent,
-//	                   and the same follow-up as "Report a result"
+//	Ask for approval   HoldStepForApproval, InsertApproval, InsertNotification, AppendEvent. For a
+//	                   tool call, FindRememberedApproval first. If there is one, InsertStep as
+//	                   queued. Otherwise InsertStep as waiting, and then the same
+//	Decide             GetApproval, on its own. Then LockRun, LockUser and DecideApproval. If the
+//	                   answer is yes, ReleaseApprovedStep for a node or a tool call, and
+//	                   FinishWaitingStep for an approval step. If it is no, RejectStep. If it is
+//	                   remembered, the same for each row of ListSameTool. One AppendEvent per
+//	                   change, and the same follow-up as "Report a result"
+//	Expiry             DueApprovals, on its own. Then one transaction for each row: LockRun,
+//	                   ExpireApproval, RejectStep, AppendEvent, and the same follow-up
+//	First user         InsertFirstUser, and AppendEvent if it returned a row
 //	Clock              DueSchedules on its own. Then one transaction for each slot that is run:
 //	                   LockWorkflow, LockSchedule, "Start a run" without its first lines, and
 //	                   AdvanceSchedule. One for each batch of slots that are skipped:
@@ -1516,6 +1703,9 @@ type GetWorkflowRow struct {
 //     is the only one counting.
 //   - Closing what is inside a container takes locks from the outside in. So it needs LockRun
 //     too: roll back and begin again when it turns out that there is something to close.
+//   - Answering an approval needs LockRun too, and so does its expiry. Approvals have no place in
+//     the order of the locks: whoever closes one holds its run, and LockRun keeps those out. It
+//     also keeps out a tool call that asks while the first answer for its tool is on its way.
 //   - For a timer, take the scope of the step before the step. A scope that fails holds that lock
 //     while it closes its timers. Nothing is open inside a container that waits for a timer.
 //   - Then take locks from the inside out: a scope, then the step that opened it, then that
@@ -1585,9 +1775,9 @@ type HoldStepForApprovalParams struct {
 // =====================================================================
 // Approvals
 // =====================================================================
-// The input is written here and cannot change afterwards (trigger steps_freeze_input),
-// so what the approver is shown is what will run.
-// $1 step id, $2 input with expressions resolved
+// The input is written here and cannot change afterwards, nor can the node (trigger
+// steps_freeze_input), so what the approver is shown is what will run.
+// $1 step id, $2 input with expressions resolved. NULL for an approval step, which runs nothing
 func (q *Queries) HoldStepForApproval(ctx context.Context, arg HoldStepForApprovalParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, holdStepForApproval, arg.ID, arg.Input)
 	var id pgtype.UUID
@@ -1595,11 +1785,12 @@ func (q *Queries) HoldStepForApproval(ctx context.Context, arg HoldStepForApprov
 	return id, err
 }
 
-const insertApproval = `-- name: InsertApproval :exec
+const insertApproval = `-- name: InsertApproval :one
 INSERT INTO approvals (id, step_id, run_id, by_policy, by_flow, capabilities,
-                       approvers, message, details, expires_at)
+                       approvers, message, details, expires_at, agent, tool)
 VALUES ($1, $2, $3, $4, $5, $6,
-        $7, $8, $9, now() + $10::interval)
+        $7, $8, $9, now() + $10::interval, $11, $12)
+RETURNING expires_at
 `
 
 type InsertApprovalParams struct {
@@ -1613,12 +1804,15 @@ type InsertApprovalParams struct {
 	Message      string
 	Details      []byte
 	Column10     pgtype.Interval
+	Agent        pgtype.Text
+	Tool         pgtype.Text
 }
 
 // $1 id, $2 step id, $3 run id, $4 by policy, $5 by flow, $6 capabilities,
-// $7 approvers, $8 message, $9 details, $10 how long until it expires
-func (q *Queries) InsertApproval(ctx context.Context, arg InsertApprovalParams) error {
-	_, err := q.db.Exec(ctx, insertApproval,
+// $7 approvers, $8 message, $9 details, for an approval step: otherwise the input of the step is
+// what the approver is shown, $10 how long until it expires, $11 agent and $12 tool, for a tool call
+func (q *Queries) InsertApproval(ctx context.Context, arg InsertApprovalParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, insertApproval,
 		arg.ID,
 		arg.StepID,
 		arg.RunID,
@@ -1629,8 +1823,12 @@ func (q *Queries) InsertApproval(ctx context.Context, arg InsertApprovalParams) 
 		arg.Message,
 		arg.Details,
 		arg.Column10,
+		arg.Agent,
+		arg.Tool,
 	)
-	return err
+	var expires_at pgtype.Timestamptz
+	err := row.Scan(&expires_at)
+	return expires_at, err
 }
 
 const insertCredential = `-- name: InsertCredential :one
@@ -1663,6 +1861,27 @@ func (q *Queries) InsertCredential(ctx context.Context, arg InsertCredentialPara
 		arg.KeyID,
 		arg.CreatedBy,
 	)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const insertFirstUser = `-- name: InsertFirstUser :one
+
+INSERT INTO users (username)
+SELECT $1::text
+WHERE NOT EXISTS (SELECT 1 FROM users)
+ON CONFLICT (username) DO NOTHING
+RETURNING id
+`
+
+// =====================================================================
+// Users
+// =====================================================================
+// The admin, if there is no user yet. No row: there is one.
+// $1 username
+func (q *Queries) InsertFirstUser(ctx context.Context, dollar_1 string) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, insertFirstUser, dollar_1)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err
@@ -1926,6 +2145,67 @@ func (q *Queries) ListCredentials(ctx context.Context) ([]ListCredentialsRow, er
 	return items, nil
 }
 
+const listPendingApprovals = `-- name: ListPendingApprovals :many
+SELECT a.id, r.workflow_id, a.run_id, s.path, s.kind, s.node, a.by_policy, a.by_flow,
+       a.capabilities, a.tool, a.requested_at, a.expires_at
+FROM approvals a
+JOIN runs r  ON r.id = a.run_id
+JOIN steps s ON s.id = a.step_id
+WHERE a.status = 'pending' AND a.expires_at > now()
+ORDER BY a.expires_at, a.id
+LIMIT $1
+`
+
+type ListPendingApprovalsRow struct {
+	ID           pgtype.UUID
+	WorkflowID   string
+	RunID        pgtype.UUID
+	Path         string
+	Kind         string
+	Node         pgtype.Text
+	ByPolicy     bool
+	ByFlow       bool
+	Capabilities []string
+	Tool         pgtype.Text
+	RequestedAt  pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+}
+
+// What waits for an answer, the most urgent first. Without what will run: see GetApproval.
+// $1 most rows
+func (q *Queries) ListPendingApprovals(ctx context.Context, limit int32) ([]ListPendingApprovalsRow, error) {
+	rows, err := q.db.Query(ctx, listPendingApprovals, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPendingApprovalsRow
+	for rows.Next() {
+		var i ListPendingApprovalsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkflowID,
+			&i.RunID,
+			&i.Path,
+			&i.Kind,
+			&i.Node,
+			&i.ByPolicy,
+			&i.ByFlow,
+			&i.Capabilities,
+			&i.Tool,
+			&i.RequestedAt,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunningInside = `-- name: ListRunningInside :many
 SELECT path
 FROM steps
@@ -1953,6 +2233,54 @@ func (q *Queries) ListRunningInside(ctx context.Context, arg ListRunningInsidePa
 			return nil, err
 		}
 		items = append(items, path)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSameTool = `-- name: ListSameTool :many
+SELECT a.id, a.step_id, s.scope_id, s.path
+FROM approvals a
+JOIN steps s ON s.id = a.step_id
+WHERE a.run_id = $1 AND a.agent = $2 AND a.tool = $3 AND a.status = 'pending' AND a.expires_at > now()
+ORDER BY s.seq
+`
+
+type ListSameToolParams struct {
+	RunID pgtype.UUID
+	Agent pgtype.Text
+	Tool  pgtype.Text
+}
+
+type ListSameToolRow struct {
+	ID      pgtype.UUID
+	StepID  pgtype.UUID
+	ScopeID pgtype.UUID
+	Path    string
+}
+
+// Other calls of the tool that were waiting when it was approved for good. Call under LockRun.
+// $1 run id, $2 agent, $3 tool
+func (q *Queries) ListSameTool(ctx context.Context, arg ListSameToolParams) ([]ListSameToolRow, error) {
+	rows, err := q.db.Query(ctx, listSameTool, arg.RunID, arg.Agent, arg.Tool)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSameToolRow
+	for rows.Next() {
+		var i ListSameToolRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.StepID,
+			&i.ScopeID,
+			&i.Path,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -2054,8 +2382,8 @@ func (q *Queries) ListTriggers(ctx context.Context, workflowID string) ([]ListTr
 }
 
 const lockRun = `-- name: LockRun :one
-SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
-       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+SELECT workflow_id, version_id, policy_version_id, status, lane, priority, trigger_id,
+       scheduled_for, input, started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
        now()::timestamptz AS db_now
 FROM runs
 WHERE id = $1
@@ -2065,6 +2393,7 @@ FOR UPDATE
 type LockRunRow struct {
 	WorkflowID      string
 	VersionID       int64
+	PolicyVersionID int64
 	Status          string
 	Lane            string
 	Priority        int16
@@ -2085,6 +2414,7 @@ func (q *Queries) LockRun(ctx context.Context, id pgtype.UUID) (LockRunRow, erro
 	err := row.Scan(
 		&i.WorkflowID,
 		&i.VersionID,
+		&i.PolicyVersionID,
 		&i.Status,
 		&i.Lane,
 		&i.Priority,
@@ -2154,6 +2484,29 @@ func (q *Queries) LockScope(ctx context.Context, id pgtype.UUID) (LockScopeRow, 
 		&i.Vars,
 		&i.Status,
 	)
+	return i, err
+}
+
+const lockUser = `-- name: LockUser :one
+SELECT id, role, (disabled_at IS NOT NULL)::boolean AS disabled
+FROM users
+WHERE username = $1
+FOR SHARE
+`
+
+type LockUserRow struct {
+	ID       pgtype.UUID
+	Role     string
+	Disabled bool
+}
+
+// Who decides. Whoever disables the user at this moment waits until the decision is stored, or
+// this waits for them.
+// $1 username
+func (q *Queries) LockUser(ctx context.Context, username string) (LockUserRow, error) {
+	row := q.db.QueryRow(ctx, lockUser, username)
+	var i LockUserRow
+	err := row.Scan(&i.ID, &i.Role, &i.Disabled)
 	return i, err
 }
 
@@ -2469,8 +2822,8 @@ func (q *Queries) ReadResults(ctx context.Context, arg ReadResultsParams) ([]Rea
 }
 
 const readRun = `-- name: ReadRun :one
-SELECT workflow_id, version_id, status, lane, priority, trigger_id, scheduled_for, input,
-       started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
+SELECT workflow_id, version_id, policy_version_id, status, lane, priority, trigger_id,
+       scheduled_for, input, started_at, (cancel_requested_at IS NOT NULL)::boolean AS cancel_requested,
        now()::timestamptz AS db_now
 FROM runs
 WHERE id = $1
@@ -2480,6 +2833,7 @@ FOR KEY SHARE
 type ReadRunRow struct {
 	WorkflowID      string
 	VersionID       int64
+	PolicyVersionID int64
 	Status          string
 	Lane            string
 	Priority        int16
@@ -2501,6 +2855,7 @@ func (q *Queries) ReadRun(ctx context.Context, id pgtype.UUID) (ReadRunRow, erro
 	err := row.Scan(
 		&i.WorkflowID,
 		&i.VersionID,
+		&i.PolicyVersionID,
 		&i.Status,
 		&i.Lane,
 		&i.Priority,
@@ -2622,7 +2977,7 @@ func (q *Queries) RegisterWorker(ctx context.Context, arg RegisterWorkerParams) 
 const rejectStep = `-- name: RejectStep :one
 UPDATE steps
 SET status = 'failed', waiting_for = NULL, finished_at = now(),
-    error = jsonb_build_object('code', $2::text, 'message', 'approval ' || $2::text, 'retryable', false)
+    error = jsonb_build_object('code', $2::text, 'message', $3::text, 'retryable', false)
 WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
 RETURNING scope_id, run_id, path
 `
@@ -2630,6 +2985,7 @@ RETURNING scope_id, run_id, path
 type RejectStepParams struct {
 	ID      pgtype.UUID
 	Column2 string
+	Column3 string
 }
 
 type RejectStepRow struct {
@@ -2638,9 +2994,9 @@ type RejectStepRow struct {
 	Path    string
 }
 
-// $1 step id, $2 error code (denied | timed_out)
+// $1 step id, $2 error code (denied | timed_out), $3 message
 func (q *Queries) RejectStep(ctx context.Context, arg RejectStepParams) (RejectStepRow, error) {
-	row := q.db.QueryRow(ctx, rejectStep, arg.ID, arg.Column2)
+	row := q.db.QueryRow(ctx, rejectStep, arg.ID, arg.Column2, arg.Column3)
 	var i RejectStepRow
 	err := row.Scan(&i.ScopeID, &i.RunID, &i.Path)
 	return i, err
@@ -2648,11 +3004,8 @@ func (q *Queries) RejectStep(ctx context.Context, arg RejectStepParams) (RejectS
 
 const releaseApprovedStep = `-- name: ReleaseApprovedStep :one
 UPDATE steps
-SET status      = CASE WHEN kind = 'approval' THEN 'success' ELSE 'queued' END,
-    waiting_for = NULL,
-    run_at      = now(),
-    finished_at = CASE WHEN kind = 'approval' THEN now() END
-WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval'
+SET status = 'queued', waiting_for = NULL, run_at = now()
+WHERE id = $1 AND status = 'waiting' AND waiting_for = 'approval' AND kind IN ('node', 'tool_call')
 RETURNING scope_id, run_id, path, status
 `
 
@@ -2663,7 +3016,8 @@ type ReleaseApprovedStepRow struct {
 	Status  string
 }
 
-// A gated node or tool call goes to the queue. An approval step simply succeeds.
+// A gated node or tool call goes to the queue. An approval step ends with FinishWaitingStep,
+// because it has an output.
 // $1 step id
 func (q *Queries) ReleaseApprovedStep(ctx context.Context, id pgtype.UUID) (ReleaseApprovedStepRow, error) {
 	row := q.db.QueryRow(ctx, releaseApprovedStep, id)
@@ -2841,17 +3195,23 @@ func (q *Queries) StartContainer(ctx context.Context, arg StartContainerParams) 
 }
 
 const startQueuedRun = `-- name: StartQueuedRun :one
-UPDATE runs SET status = 'running', started_at = now()
+UPDATE runs SET status = 'running', started_at = now(), policy_version_id = $2
 WHERE id = $1 AND status = 'queued'
 RETURNING id
 `
 
-// $1 run id
-func (q *Queries) StartQueuedRun(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, startQueuedRun, id)
-	var id_2 pgtype.UUID
-	err := row.Scan(&id_2)
-	return id_2, err
+type StartQueuedRunParams struct {
+	ID              pgtype.UUID
+	PolicyVersionID int64
+}
+
+// The run follows the policy of now, and not that of the time when it began to wait.
+// $1 run id, $2 policy version id
+func (q *Queries) StartQueuedRun(ctx context.Context, arg StartQueuedRunParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, startQueuedRun, arg.ID, arg.PolicyVersionID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const startTimer = `-- name: StartTimer :one
