@@ -1,6 +1,6 @@
 # Approvals, policy and the config file
 
-Design note for M6, as of 1 January 2027: who has to be asked before a step runs, how the answer gets to the step, and the one file that holds the engine's settings. The owner approved it on 1 January 2027, together with the changes to `spec/` in [m6-approvals.patch](m6-approvals.patch). Session 1 is built: [what it covers](../status/m6-config.md). Sessions 2 and 3 are not.
+Design note for M6, as of 1 January 2027: who has to be asked before a step runs, how the answer gets to the step, and the one file that holds the engine's settings. The owner approved it on 1 January 2027, together with the changes to `spec/` in [m6-approvals.patch](m6-approvals.patch). Sessions 1 and 2 are built: [the config file and the policy](../status/m6-config.md), and [asking and answering](../status/m6-approvals.md). Session 3 is not.
 
 ## In short
 

@@ -1,8 +1,8 @@
 # Status
 
-As of 1 January 2027. Each session writes its own report in `docs/status/` and adds a line here.
+As of 2 January 2027. Each session writes its own report in `docs/status/` and adds a line here.
 
-**Where things stand:** M0 to M5 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too. Runs also start by themselves, from schedules and webhooks, and a workflow can limit how many of its runs there are at once. M5's list has [its named tests](status/m5-webhooks.md#m5s-done-when-list) as well. Of M6, the config file and the policy commands are there, but **no step asks for approval yet**.
+**Where things stand:** M0 to M5 are done. Workflows of node steps run from start to end and survive a crash: `engine serve` carries out the steps, picks up those of a worker that died and sends pings to Discord. `engine worker` adds workers, `engine run` starts a run and `engine cancel` stops it. Every item on M3's "Done when" list has [a named test](status/m3-serve.md#m3s-done-when-list). `switch`, `foreach`, `loop` and `wait` run at any depth, and `engine serve` has a clock for them. M4's list has [its named tests](status/m4-foreach-loop.md#m4s-done-when-list) too. Runs also start by themselves, from schedules and webhooks, and a workflow can limit how many of its runs there are at once. M5's list has [its named tests](status/m5-webhooks.md#m5s-done-when-list) as well. Of M6, sessions 1 and 2 are done: the config file, the policy, and **steps that wait until a person has approved them**. What is left of M6 is the function for the tool calls of agents, remembered approvals, and the text and link of the ping.
 
 | Milestone | Report | What it covers |
 | --- | --- | --- |
@@ -37,6 +37,7 @@ As of 1 January 2027. Each session writes its own report in `docs/status/` and a
 | M5 | [m5-webhooks.md](status/m5-webhooks.md) | Session 3: webhooks, and M5's whole "Done when" list |
 | M6 | [m6-design.md](status/m6-design.md) | The design of approvals, policy and the config file, and a patch for `spec/`. Both approved |
 | M6 | [m6-config.md](status/m6-config.md) | Session 1: the SQL for approvals, the config file, `engine policy`, and the setting for restarts |
+| M6 | [m6-approvals.md](status/m6-approvals.md) | Session 2: gates on node steps, the approval step, answers and expiry, and `engine approvals` |
 | Spec | [spec-answers.md](status/spec-answers.md) | The owner's answers to the four questions on `spec/` from the review of 25 December |
 | Review | [review-fixes.md](status/review-fixes.md) | Fixes for the five findings most worth fixing |
 
@@ -46,7 +47,9 @@ As of 1 January 2027. Each session writes its own report in `docs/status/` and a
 - **`TestAReaperBetweenTwoReports`, at `5605d04`: the engine.** Two workers that report on steps the reaper has just taken could keep it from the run until their retries were used up. The random pause from session 3 of M4 helped only if both workers paused at the same moment. With a second between them, the reaper waited 23 seconds, 4 times out of 4. Now a report that was stopped to end a deadlock asks for the run alone the next time. It waits in line and holds nothing, so each worker loses once at most. The test now has that second between them.
 - **`TestStormOfAllTypes`: a time limit that was too short.** It had 50 seconds, and did not end in time when three suites ran at once. It has 3 minutes now.
 
-**Next:** [session 2 of M6](design/engine-config.md#the-sessions), once session 1 is merged: gates on node steps, the approval step, deciding, expiry and `engine approvals`. It also removes the line that says rules are not enforced yet (`notYetAsked` in `cmd/engine/policy.go`). M8, the HTTP API, could also begin, with a design note of its own.
+**Next:** [session 3 of M6](design/engine-config.md#the-sessions), once session 2 is merged: the function for tool calls, remembered approvals and `--once`, the text and the link of the ping, and M6's whole "Done when" list. M8, the HTTP API, could also begin, with a design note of its own.
+
+**Changed for operators in session 2 of M6:** the rules of the policy are enforced now. Runs that started before the upgrade keep the policy they started with, and it has an effect from then on. Stop every older `engine serve` and `engine worker` first, because all must be from the same build.
 
 **Changed for operators in session 1 of M6:** `PATCHBAY_CATCH_UP`, `PATCHBAY_LISTEN` and `PATCHBAY_PING_CREDENTIAL` are gone. `engine serve` refuses to start while one is set. [The config file](../README.md#the-config-file) takes their place.
 

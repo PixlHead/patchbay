@@ -55,16 +55,16 @@ It checks the file as `validate` does and then stores it. Run `make migrate` fir
 | --- | --- |
 | `engine run <workflow> --input <json>` | Starts a run of the current version and prints its id. Without `--input` the input is `{}` |
 | `engine cancel <run id>` | Cancels the run, also one that waits for its turn. A step that is running stops at its worker's next heartbeat, within 5 seconds |
-| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts the runs of schedules and those that wait for their turn, sends the engine's own pings, and receives [webhooks](#webhooks) if it has an address for them. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
+| `engine serve` | Runs everything until it is stopped: it carries out the steps of all runs, finds those whose worker died or whose time is up, starts the runs of schedules and those that wait for their turn, fails the steps that [nobody has approved](#approvals) in time, sends the engine's own pings, and receives [webhooks](#webhooks) if it has an address for them. `--slots <n>` says how many steps at once, 10 unless given. `--lanes <list>` limits it to `default` or `timed` |
 | `engine worker --lanes default,timed` | Only carries out steps. Use it to add workers beside `engine serve` |
 
-They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Everything else that `serve` can be told is in [the config file](#the-config-file). Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no schedule starts a run, no `wait` ends and no `loop` goes on after its `delay`.
+They need the settings that `apply` needs, and `serve` and `worker` also need `PATCHBAY_CREDENTIAL_KEY_FILE`. Everything else that `serve` can be told is in [the config file](#the-config-file). Start as many of both as you like, on any machine that reaches the database, but **all from the same build**. **At least one `engine serve` must run:** workers alone do not notice that another one died, and without it no schedule starts a run, no `wait` ends, no request for approval runs out of time and no `loop` goes on after its `delay`.
 
 On the first Ctrl-C or SIGTERM, `serve` and `worker` take no more steps and wait up to 30 seconds for those that are running. A second one ends them at once. `docker stop` waits only 10 seconds unless told otherwise, so raise its limit above 30.
 
 A step whose worker died is found after about 30 seconds. It runs again if its node is marked as safe to repeat, at most 3 times unless [`defaults.restarts`](#the-config-file) says otherwise. Otherwise it fails with `worker_lost`.
 
-The engine sends a ping to Discord when a step lost its worker and when a run failed. Store the webhook as a credential and name it in [the config file](#the-config-file):
+The engine sends a ping to Discord when a step lost its worker, when a run failed, and when a step needs [a person's approval](#approvals). Store the webhook as a credential and name it in [the config file](#the-config-file):
 
 ```bash
 engine credentials add ops_pings --type discord.webhook < webhook.json   # {"url": "https://discord.com/api/webhooks/..."}
@@ -74,7 +74,7 @@ PATCHBAY_CONFIG_FILE=config.json engine serve
 
 Without a `notifier` the pings wait in the database, and all go out once there is one.
 
-A workflow that uses `require_approval`, or a step of the type `agent` or `approval` can be saved but not started.
+A workflow with a step of the type `agent` can be saved but not started.
 
 The `concurrency` of a workflow limits how many runs of it there are at once. `on_limit` says what happens to a new run when the limit is reached:
 
@@ -108,7 +108,7 @@ The other slots are named in the event log, as `trigger.slots_skipped`.
 - **When the clocks change,** a nightly job runs once every night, and an hourly one every real hour. [The table](docs/design/m1-saving.md#when-the-clocks-change) has the details.
 - **The `input` must fit** the workflow's schema together with the defaults, or the definition is refused.
 - **With a `concurrency` of 1 and `on_limit: skip`,** the oldest slot that is caught up runs and the others are skipped. `catch_up: 1` runs the newest one instead.
-- **A workflow that cannot run yet,** because it uses `agent`, `approval` or `require_approval`, gives a failed run and a ping for each slot. Set `enabled` to `false` on its trigger until then. This is also true of the disk-cleanup example.
+- **A workflow that cannot run yet,** because it uses `agent`, gives a failed run and a ping for each slot. Set `enabled` to `false` on its trigger until then. This is also true of the disk-cleanup example.
 
 ### Webhooks
 
@@ -206,7 +206,7 @@ To change the key, put a new line above the old one, restart every `serve` and `
 | `config_version` | `v1alpha1` | The file is refused |
 | `policy` | [What needs a person's approval](#the-policy) | The policy in the database stays as it is, whatever it says |
 | `notifier.credential` | The name of the credential of the type `discord.webhook` that the engine's own pings go to | Without `notifier`, no pings are sent. They wait |
-| `notifier.web_url` | Where the web interface is, for links in pings about approvals. Nothing uses it yet | |
+| `notifier.web_url` | Where the web interface is, for links in pings about approvals. Nothing uses it yet: the pings name the command instead | |
 | `defaults.catch_up` | How many missed slots are run for a schedule without `catch_up`: a number, `none` or `unlimited` | 10 |
 | `defaults.restarts` | How often a step goes back to the queue because its worker died, from 0 to 20. With 0 it always fails | 3 |
 | `webhooks.listen` | Where [webhooks](#webhooks) are received, such as `127.0.0.1:8080` | Nowhere |
@@ -216,6 +216,31 @@ To change the key, put a new line above the old one, restart every `serve` and `
 - **Give every `engine serve` the same `defaults` and `policy`.** The engine can check that for the policy only.
 - **It replaces `PATCHBAY_CATCH_UP`, `PATCHBAY_LISTEN` and `PATCHBAY_PING_CREDENTIAL`.** `engine serve` refuses to start while one of them is set, and says which key takes its place.
 
+### Approvals
+
+A step can wait until a person has approved it. Three things make one wait:
+
+| What | Who wants it |
+| --- | --- |
+| [The policy](#the-policy) has the rule `always` for a capability of the step's node | Whoever runs the engine. No workflow can remove it: `"require_approval": false` changes nothing |
+| `"require_approval": true` on a node step | The author of the workflow |
+| A step of the type `approval`, with a `message` of up to 16 KiB and `details` | The author too. It runs nothing |
+
+| Command | What it does |
+| --- | --- |
+| `engine approvals list` | Lists what waits for an answer, the most urgent first |
+| `engine approvals show <id>` | Shows one request with the whole input of the step. That input is fixed: what you see is what runs |
+| `engine approvals approve <id> --comment <text>` | Lets the step run. An approval step succeeds, with `decision`, `by`, `at` and `comment` as its output. The comment can be left out |
+| `engine approvals deny <id> --comment <text>` | Fails the step with `denied`. The comment is then in its error, and so also in the ping about a run that failed |
+
+- **No answer in time counts as a no.** The step fails with `timed_out`. An approval step can set its own `timeout`. Otherwise `approval_timeout` in the policy counts, which is 24 hours unless given.
+- **A step that was not approved is not tried again.** `on_error` and `on_failure` apply as usual. Once a step is approved, another attempt does not ask again.
+- **The `timeout` of a step that waits** begins when it runs. That of a container around it counts the wait as well, and so does the limit on runs at once.
+- **In a `foreach`,** each item asks for itself.
+- **The first answer counts.** Every later one is refused, and told how the request ended.
+- **Characters that could make a text look like another one** are shown as escapes, such as `\u202e`, which changes the direction of writing.
+- **Each answer is stored as one of the user `admin`,** which the engine makes the first time. It cannot know who types the command: anyone with the password of `wf_engine` can answer.
+
 ### The policy
 
 ```json
@@ -224,15 +249,15 @@ To change the key, put a new line above the old one, restart every `serve` and `
 
 It has a rule for each capability that needs approval. `engine nodes` shows which node has which.
 
-**This version stores the policy but does not ask for approval yet.** No step waits because of a rule, and the engine says so when a policy has one. Steps of the type `approval` and `require_approval` are still refused.
+A node step whose node has such a capability [waits for a person](#approvals) before it runs, wherever it stands.
 
-| Rule | Who will have to ask |
+| Rule | What has to ask |
 | --- | --- |
 | `always` | Steps, and the tools of agents |
-| `agents` | Only the tools of agents |
-| None | Nobody. `{}` has no rules |
+| `agents` | Only the tools of agents. This version cannot run agents yet |
+| None | Nothing. `{}` has no rules |
 
-`approval_timeout` is how long a request will wait for an answer, 24 hours unless given.
+`approval_timeout` is how long a request waits for an answer, 24 hours unless given.
 
 | Command | What it does |
 | --- | --- |
@@ -243,7 +268,7 @@ A run keeps the policy that it started with. `engine serve` refuses to start if 
 
 ### Settings
 
-The Makefile gives each of these but the last two a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker`, `policy` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
+The Makefile gives each of these but the last two a default for development. The engine itself has no defaults. `apply`, `run`, `cancel`, `serve`, `worker`, `policy`, `approvals` and `credentials` sign in as `wf_engine` and need only the host, the port, the name and that role's password.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
